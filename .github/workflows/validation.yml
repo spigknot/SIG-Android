@@ -26,6 +26,13 @@ jobs:
           java-version: '21'
           cache: gradle
 
+      - name: Install ripgrep
+        # check-context-budget exige rg no PATH para provar guia oculto
+        # efetivo (fail-closed sem ele); a imagem windows-2025-vs2026
+        # nao traz ripgrep instalado.
+        shell: pwsh
+        run: choco install -y ripgrep --no-progress
+
       - name: Validate harness contracts
         shell: pwsh
         run: |
