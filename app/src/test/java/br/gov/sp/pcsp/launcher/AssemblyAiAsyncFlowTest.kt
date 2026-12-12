@@ -26,6 +26,43 @@ class AssemblyAiAsyncFlowTest {
         assertTrue(AssemblyAiAsyncFlow.shouldUseAsync(120_000L))
     }
 
+    @Test
+    fun `apos conversao preparada no limite decide async mesmo com metadata abaixo`() {
+        // Metadata do item (.opus) diz 119999, mas o probe do preparado mede 120000.
+        assertTrue(
+            AssemblyAiAsyncFlow.shouldUseAsyncForPrepared(
+                preparedProbeMs = 120_000L,
+                metadataDurationMs = 119_999L
+            )
+        )
+    }
+
+    @Test
+    fun `apos conversao preparada abaixo do limite fica sync mesmo com metadata acima`() {
+        assertTrue(
+            !AssemblyAiAsyncFlow.shouldUseAsyncForPrepared(
+                preparedProbeMs = 119_999L,
+                metadataDurationMs = 120_000L
+            )
+        )
+    }
+
+    @Test
+    fun `probe ausente cai para o metadata com os mesmos limites`() {
+        assertTrue(
+            !AssemblyAiAsyncFlow.shouldUseAsyncForPrepared(
+                preparedProbeMs = null,
+                metadataDurationMs = 119_999L
+            )
+        )
+        assertTrue(
+            AssemblyAiAsyncFlow.shouldUseAsyncForPrepared(
+                preparedProbeMs = null,
+                metadataDurationMs = 120_000L
+            )
+        )
+    }
+
     // ---------------- Polling com MockWebServer (fetch HTTP real) ----------------
 
     private fun fetchWith(server: MockWebServer): () -> Triple<String, String, String> {

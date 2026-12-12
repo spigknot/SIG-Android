@@ -41,6 +41,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Inventario exato offline (sem rede)
+        run: |
+          set -euo pipefail
+          # Um manifesto com linhas removidas/duplicadas FALHA aqui, antes de
+          # espelhar um subconjunto menor (sha256sum -c sozinho nao detecta
+          # linha ausente). Conjunto exato: 4 legadas + 28 ASR do catalogo.
+          pwsh -File "$GITHUB_WORKSPACE/scripts/check-r2-models-manifest.ps1" \
+            -ManifestPath "$GITHUB_WORKSPACE/.github/r2-models.sha256" \
+            -RepoRoot "$GITHUB_WORKSPACE"
+
       - name: Baixar do HuggingFace + verificar SHA-256
         run: |
           set -euo pipefail

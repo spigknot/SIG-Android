@@ -1,0 +1,39 @@
+{
+  "models": [
+    "servidor"
+  ],
+  "stats": [
+    [
+      "Arquivos",
+      "2"
+    ],
+    [
+      "Servidor",
+      "servidor (granite-speech-4.1-2b-nar)"
+    ]
+  ],
+  "jobs": [
+    {
+      "original_name": "áudio 'estranho' <teste> & cia.wav",
+      "upload_name": "envio.wav",
+      "cells": [
+        {
+          "text": "O'Neill disse \"aspas\" e <script>alert(1)</script> 🇧🇷\nAcentuação: coração, informação, São Paulo.\nURL_sem_espaços_https://exemplo.invalid/caminho/muito/longo/sem/quebra"
+        }
+      ]
+    },
+    {
+      "original_name": "segundo.wav",
+      "upload_name": null,
+      "cells": [
+        {
+          "text": ""
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "principal.html": "e6471480e9f5919725cb45c587d9d514a1809a605ddb71999e4b467df1e14bf6",
+    "transcricoes_com_problemas.html": "fd7052e6f1ba5dfd08d1b5272f1159dd1f5dd73be516a14c61bf2413797474a8"
+  }
+}

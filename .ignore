@@ -1,0 +1,74 @@
+# .ignore — o que a BUSCA do agente não precisa varrer.
+# Lido por ripgrep e por ferramentas que respeitam .ignore; a semântica de glob é
+# a do git (glob com CRLF quebra o casamento), conferida com:
+#   git -c core.excludesFile=.ignore check-ignore --no-index --stdin
+# Não substitui o .gitignore: nada aqui sai do repositório. Código próprio em
+# app/src/main/java|test e os docs de texto vivos seguem indexáveis de propósito.
+
+# 1. Cópias de código em evidências/relatórios de rodada. Código de produção mora
+#    em app/src/**; sob docs/ é cópia, script de rodada ou ferramenta de bancada.
+docs/**/*.py
+docs/**/*.ps1
+docs/**/*.sh
+docs/**/*.c
+docs/**/*.cpp
+docs/**/*.h
+
+# 2. Instruções aninhadas: só a raiz vale (o harness ignora as demais por contrato).
+
+# 3. Bruto de rodada: logs, dumps, capturas e cargas de notebook. Bruto é cache,
+#    não arquivo; o registro permanente é o texto do relatório/parecer/manifesto.
+docs/**/*.log
+docs/**/*.jsonl
+docs/**/*.png
+docs/**/*.zip
+
+# 4. Evidências e histórico de bancada, por campanha (TUDO sob estes prefixos sai
+#    da busca: bruto pesado E cópias pequenas). Guias vivos NÃO moram aqui — moram
+#    em AGENTS.md/UPDATE.md/MODULE-MAP.md, docs/agents/, docs/validation/ e
+#    docs/especialista/**/pareceres|relatorios|planos|... (allowlist do checker).
+#    Tabelas históricas pequenas sob evidencias/ seguem no repo e são referenciadas
+#    na doc de filtro, não via rg padrão.
+docs/npu-hymt2/**
+docs/vulkan-hymt2-fusion-round/**
+docs/opencl-hymt2/**
+
+# 4c. DADOS de auditoria/limpeza e dumps de preparação de rodada: catálogos de
+#     bytes, mapas estáticos de gráfico ORT e relatórios de limpeza em JSON. É
+#     dado de máquina, não prosa; o parecer/relatório em .md ao lado continua
+#     indexado.
+docs/especialista/whisper/npu/revisoes/**/*.json
+# 4b. NÃO há padrão por extensão de prosa aqui de propósito: parecer, relatório,
+#     manifesto e decisão são o REGISTRO permanente da rodada (o bruto é que é
+#     cache). Esconder `docs/**/*.txt|json|md` inteiro tiraria da busca justamente
+#     o texto que se quer consultar. Esses arquivos ficam na allowlist do gate
+#     `check-context-budget.ps1`, que os reconhece pelo caminho:
+#       docs/especialista/**/pareceres/**, decisoes/**, manifestos/**, selos/**,
+#       relatorios/**, planos/** e docs/agents/**, docs/validation/**
+#     Se um parecer/manifesto novo cair fora dessas pastas, o gate acusa e a
+#     allowlist cresce — nunca o ignore.
+
+# 5. Vendorizado: forks de terceiros que não se edita à mão.
+app/src/main/cpp/whisper.cpp
+app/src/main/cpp/llama
+app/src/main/cpp/vulkan-headers
+app/src/main/cpp/spirv-headers
+app/src/main/cpp/opencl-headers
+app/src/main/cpp/webrtcvad
+
+# 6. Artefatos gerados, dependências binárias e caches de ferramentas.
+build/
+.gradle/
+.kotlin/
+.external/
+native-dependencies/build/
+tools/granite/venv/
+tools/qairt/package/
+app/libs/
+.pytest_cache/
+node_modules/
+
+# Dados de limpeza da árvore oficial.
+docs/especialista/LIMPEZA-PLANO-EXECUCAO.json
+docs/especialista/RELATORIO-LIMPEZA-EXECUTADA.json
+docs/especialista/RELATORIO-LIMPEZA-SIG-READONLY.json

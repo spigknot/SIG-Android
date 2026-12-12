@@ -5,6 +5,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class SttOutputStorageTest {
+    @Test fun acceptanceCannotTouchPublicSessionsEvenWithStoragePermission() {
+        val privateRoot = File("/data/user/0/br.gov.sp.pcsp.launcher.asracceptance/files")
+        assertEquals(privateRoot, SttOutputStorage.chooseRoot(File("/sdcard/SIG"), privateRoot, true,
+            packageName = "br.gov.sp.pcsp.launcher.asracceptance"))
+    }
+
     @Test
     fun `usa a pasta publica quando o acesso foi concedido`() {
         val publicRoot = File("/storage/emulated/0/SIG/Whisper")

@@ -1,0 +1,19 @@
+TAGARELA PT-BR (Parakeet-TDT-0.6B-v3 ajustado ao português brasileiro, INT8 Sherpa-ONNX)
+
+Cadeia de origem:
+- Modelo base de ajuste fino: alexandreacff/parakeet-tdt-v3-ptBR-30s
+  (Hugging Face), licença CC BY 4.0.
+- Quantização/exportação INT8: joaorura/parakeet-tdt-0.6b-v3-ptBR-sherpa-onnx-int8
+  (Hugging Face, commit bf31b612b9ea9602c21b9faf0dec038ff2c9a3fc),
+  licença CC BY 4.0 declarada no repositório.
+- O modelo base Parakeet-TDT-0.6B-v3 é da NVIDIA (NeMo), sob CC BY 4.0
+  conforme o repositório de exportação do Qualcomm AI Hub.
+
+Licença aplicável a estes arquivos: Creative Commons Attribution 4.0
+International (CC BY 4.0) — https://creativecommons.org/licenses/by/4.0/legalcode.en
+(atribuição aos autores acima exigida nas redistribuições).
+
+Arquivos: encoder.int8.onnx, decoder.int8.onnx, joiner.int8.onnx,
+tokens.txt (bytes fixados por SHA-256 no manifesto).
+
+Esta redistribuição não implica endosso pelos autores citados.

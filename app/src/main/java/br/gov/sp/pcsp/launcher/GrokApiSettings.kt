@@ -55,7 +55,7 @@ object GrokApiSettings {
     private const val KEY_MUSE_CUSTOM = "metamuse_language_custom"
     private const val KEY_ALIBABA_LANGUAGE = "alibaba_language_mode"
     private const val KEY_ALIBABA_CUSTOM = "alibaba_language_custom"
-    private const val KEY_TRANSCRIPTION = "transcription_model"
+    internal const val KEY_TRANSCRIPTION_RAW = "transcription_model"
     private const val KEY_TEXT = "text_model"
     private const val KEY_HISTORY_TEXT = "history_text_model"
     private const val KEY_STATEMENT_TEXT = "statement_text_model"
@@ -250,19 +250,6 @@ object GrokApiSettings {
     fun hasAlibabaApiKey(): Boolean = isPlausibleAlibabaKey()
 
     fun hasApiKey(): Boolean = isPlausibleXaiKey()
-
-    fun selectedTranscription(): String = preferences().getString(
-        KEY_TRANSCRIPTION,
-        TranscriptionModelStore.SERVER_NAME
-    ).orEmpty()
-
-    fun selectTranscription(name: String) {
-        preferences().edit().putString(KEY_TRANSCRIPTION, name).apply()
-    }
-
-    fun selectTranscription(selected: Boolean) {
-        selectTranscription(if (selected) TRANSCRIPTION_NAME else TranscriptionModelStore.SERVER_NAME)
-    }
 
     fun selectedText(): String {
         val stored = preferences().getString(KEY_TEXT, IA_PROXY_NAME).orEmpty()

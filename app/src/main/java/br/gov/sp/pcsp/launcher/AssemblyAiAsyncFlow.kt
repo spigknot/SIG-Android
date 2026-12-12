@@ -30,6 +30,18 @@ object AssemblyAiAsyncFlow {
     /** Decisão sync vs async: a duração REAL do áudio preparado (ms). */
     fun shouldUseAsync(durationMs: Long): Boolean = durationMs >= ASYNC_THRESHOLD_MILLIS
 
+    /**
+     * Duracao efetiva para a decisao: o probe REAL do arquivo preparado
+     * (pos-conversao) tem precedencia; o metadata do item e so fallback.
+     * Um .opus cujo metadata diz 119999 ms mas o preparado mede 120000 ms
+     * vai para o async (e vice-versa).
+     */
+    fun effectiveDurationMs(preparedProbeMs: Long?, metadataDurationMs: Long): Long =
+        preparedProbeMs?.takeIf { it > 0L } ?: metadataDurationMs
+
+    fun shouldUseAsyncForPrepared(preparedProbeMs: Long?, metadataDurationMs: Long): Boolean =
+        shouldUseAsync(effectiveDurationMs(preparedProbeMs, metadataDurationMs))
+
     /** Loop de polling puro: toda execução termina em Completed, Failed,
      *  Cancelled ou TimedOut. Exceções do fetch PROPAGAM (falha remota). */
     fun pollUntilTerminal(

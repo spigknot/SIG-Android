@@ -19,6 +19,7 @@ class SigApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        RedMicAudio.cleanOrphans(cacheDir)
         Thread {
             AppCacheManager.cleanOlderThanOneDay(this)
             PromptTemplateStore.ensureDefaults()

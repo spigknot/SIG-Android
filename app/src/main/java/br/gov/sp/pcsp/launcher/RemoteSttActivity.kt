@@ -76,6 +76,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.InetAddress
 import java.text.SimpleDateFormat
 import java.util.Collections
@@ -95,6 +96,51 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import kotlin.math.pow
 import kotlin.random.Random
+
+/** Captura local ao vivo com aquisição protegida: falha ao criar/iniciar o gravador fecha o produtor. */
+internal fun runLocalLiveAudioLoop(
+    session: LocalAsrLiveSession,
+    createRecorder: () -> AudioRecord,
+    isActive: () -> Boolean,
+    isPaused: () -> Boolean,
+    onRejected: () -> Unit,
+    onFailure: (Exception) -> Unit,
+    onRecorderReleased: (AudioRecord?) -> Unit = {},
+    onAccepted: (ShortArray) -> Unit = {}
+) {
+    var recorder: AudioRecord? = null
+    try {
+        val activeRecorder = createRecorder().also { recorder = it }
+        activeRecorder.startRecording()
+        val buffer = ShortArray(1600)
+        while (isActive()) {
+            val read = activeRecorder.read(buffer, 0, buffer.size)
+            if (read > 0) {
+                val chunk = buffer.copyOf(read)
+                val stored = session.offer(chunk)
+                if (stored) onAccepted(chunk)
+                if (!stored && !isPaused() && isActive()) {
+                    onRejected()
+                    break
+                }
+            } else if (read < 0 && isActive()) {
+                throw IOException("Falha de leitura do microfone: $read")
+            }
+        }
+    } catch (error: Exception) {
+        if (isActive()) {
+            session.producerFailed(error)
+            onFailure(error)
+        }
+    } finally {
+        recorder?.let { activeRecorder ->
+            runCatching { activeRecorder.stop() }
+            activeRecorder.release()
+        }
+        onRecorderReleased(recorder)
+        session.producerClose()
+    }
+}
 
 /** HOTSPOT: UI e orquestracao da transcricao remota (REST) e ao vivo (WebSocket).
  *
@@ -202,7 +248,8 @@ class RemoteSttActivity : AppCompatActivity() {
 
     /** "Tempos por palavra" da Ocorrência: só existe no motor Nemotron. */
     private var checkboxLiveTimestamps: CheckBox? = null
-    private var serverModelCall: Call? = null
+    @Volatile private var serverModelCall: Call? = null
+    private val serverProbeGeneration = AtomicLong()
     private var serverModelCheckedAt = 0L
     private lateinit var buttonLiveDiarizeHelp: TextView
     private lateinit var buttonLiveDiarizeRealtimeHelp: TextView
@@ -315,9 +362,139 @@ class RemoteSttActivity : AppCompatActivity() {
     @Volatile private var alibabaTaskId: String? = null
     @Volatile private var liveDraftIntervalMillis = DEFAULT_LIVE_DRAFT_INTERVAL_MILLIS
     private var liveThread: Thread? = null
+    // ASR local (§7): sessao ao vivo do microfone vermelho e cancelamento do branco.
+    private var localLiveSession: LocalAsrLiveSession? = null
+    private var localLiveLoading = false
+    @Volatile private var batchGeneration = 0
+    private var batchModelsButton: Button? = null
+    @Volatile private var localLiveGeneration = 0
+    private val whiteLocalCancel = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var optionsChannel: SttControlPolicy.MicChannel = SttControlPolicy.MicChannel.WHITE_REST
+    @Volatile private var activeMicChannel: SttControlPolicy.MicChannel? = null
     private var liveUploadExecutor: ExecutorService? = null
     @Volatile private var liveAudioRecord: AudioRecord? = null
-    private var liveFullPcmFile: File? = null
+    private var redAudio: RedMicAudio? = null
+    private var refineButton: ImageButton? = null
+    private var refinementBackup: String? = null
+    private var refiningAudio = false
+
+    private fun resetRedAudio(start: Boolean = false) {
+        redAudio?.close()
+        redAudio = if (start && !transcriptionMode) RedMicAudio(cacheDir) else null
+        refinementBackup = null
+        refineButton?.visibility = View.GONE
+    }
+
+    private fun offerRefinement(audio: RedMicAudio?, producer: Thread? = null) {
+        if (audio == null) return
+        Thread {
+            producer?.join()
+            val ready = audio.finish() != null
+            runOnUiThread {
+                if (redAudio !== audio || isFinishing || isDestroyed) return@runOnUiThread
+                if (ready) refineButton?.visibility = View.VISIBLE
+                else Toast.makeText(this, "Áudio indisponível para refinamento.", Toast.LENGTH_SHORT).show()
+            }
+        }.start()
+    }
+
+    private fun refineRecording() {
+        if (refiningAudio) {
+            cancelRequested = true
+            synchronized(currentCalls) { currentCalls.forEach { it.cancel() } }
+            status.text = "Cancelando refinamento…"
+            return
+        }
+        if (transcriptionMode || hasRunningTaskForExit()) {
+            Toast.makeText(this, "Aguarde a conclusão da tarefa atual.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val audio = redAudio ?: return
+        val file = audio.finish() ?: run {
+            resetRedAudio()
+            status.text = "Áudio não disponível para refinamento."
+            return
+        }
+        val id = currentSttState().restId
+        val local = id in LocalAsrCatalog.OFFLINE_IDS
+        val config = if (local) null else TranscriptionModelStore.exactConfig(id)
+        if (!local && (config == null || replayPcm != null)) {
+            status.text = "Modelo offline/REST indisponível: $id"
+            return
+        }
+        val options = config?.let { captureOptions(it) }
+        if (config != null) {
+            AlertDialog.Builder(this)
+                .setTitle("Refinar pela internet?")
+                .setMessage("A gravação completa será enviada a $id (${config.modelName}) para refinar o texto. Deseja continuar?")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Enviar") { _, _ -> startRefinement(audio, file, id, config, options, id) }
+                .show()
+        } else startRefinement(audio, file, id, null, null, null)
+    }
+
+    private fun startRefinement(audio: RedMicAudio, file: File, id: String,
+                                config: TranscriptionModelStore.Config?, options: RequestOptions?, confirmedId: String?) {
+        if (isFinishing || isDestroyed || redAudio !== audio || hasRunningTaskForExit()) return
+        val settings = if (config == null) LocalOptions() else null
+        val before = liveTranscriptTextView.text.toString()
+        val edit = RefinementEdit(before, refinementBackup ?: before)
+        val app = applicationContext
+        refiningAudio = true
+        setProcessing(true)
+        buttonLiveMicStop?.isEnabled = false
+        buttonRecordingAction?.isEnabled = false
+        buttonRecoverTranscript?.isEnabled = false
+        refineButton?.setImageResource(R.drawable.ic_ffmpeg_cancel_red)
+        refineButton?.contentDescription = "Cancelar refinamento"
+        status.text = "Refinando com $id…"
+        Thread {
+            val result = try {
+                audio.readRecording { path ->
+                    check(path == file)
+                    ensureNotCancelled()
+                    refinementRoute(id, { model ->
+                    LocalAsrOperations.reserve { cancelRequested }.use {
+                        val engine = openOffline(app, model, checkNotNull(settings))
+                        val outcome = try { engine.transcribe(file, { cancelRequested }) { } }
+                            finally { engine.close() }
+                        check(outcome.status == TranscriptionOutcome.Status.SUCCESS) {
+                            outcome.message.ifBlank { "Nenhuma fala reconhecida." }
+                        }
+                        TranscriptionResult(0, file.name, outcome.text)
+                    }
+                }, {
+                    val duration = (file.length() - 44L) / 32L
+                    val item = MediaItem(Uri.fromFile(file), file.name, "audio/wav", duration)
+                    val upload = UploadFile(file, item.mime, item.name)
+                    val prepared = PreparedUpload(0, item, upload, duration, "WAV 16 kHz", "WAV 16 kHz")
+                    sendSingleToServer(prepared, 1, StringBuilder(), AtomicLong(), AtomicLong(),
+                        MutableTranscriptionRunTimings(), checkNotNull(config), checkNotNull(options))
+                    }, confirmedId)
+                }
+            } catch (_: LinkageError) { null } catch (_: Exception) { null }
+            runOnUiThread {
+                if (isFinishing || isDestroyed || redAudio !== audio) return@runOnUiThread
+                val accepted = edit.accept(result?.text.orEmpty(), liveTranscriptTextView.text.toString(), cancelRequested)
+                refiningAudio = false
+                setProcessing(false)
+                buttonLiveMicStop?.isEnabled = true
+                buttonRecordingAction?.isEnabled = true
+                buttonRecoverTranscript?.isEnabled = true
+                refineButton?.setImageResource(R.drawable.ic_refine_recording)
+                refineButton?.contentDescription = "Refinar gravação com o modelo offline/REST"
+                if (accepted == null) {
+                    status.text = if (cancelRequested) "Refinamento cancelado." else "Não foi possível refinar com $id. Texto preservado."
+                    return@runOnUiThread
+                }
+                wasDiarizationRequested = options?.diarize == true
+                val labeled = result?.timestampedText.orEmpty().ifBlank { if (wasDiarizationRequested) accepted else "" }
+                storeReceivedTranscription(if (wasDiarizationRequested) SttResponseParsers.stripDiarizationLabels(accepted) else accepted, labeled)
+                refinementBackup = edit.recover
+                status.text = "Refinado com $id. Use Recuperar transcrição para desfazer."
+            }
+        }.start()
+    }
     @Volatile private var grokLiveWebSocket: WebSocket? = null
     @Volatile private var grokConnectionState = GrokConnectionState.DISCONNECTED
     @Volatile private var grokSocketReady = false
@@ -611,7 +788,23 @@ class RemoteSttActivity : AppCompatActivity() {
         buttonRecordingAction?.setOnClickListener {
             if (!recordingActive) startMicrophoneRecording() else stopMicrophoneRecording()
         }
+        refineButton = findViewById(R.id.button_refine_recording)
+        refineButton?.setOnClickListener { refineRecording() }
         buttonLiveMicTest?.setOnClickListener { toggleMicPause() }
+        findViewById<View>(R.id.stt_config_white)?.setOnClickListener {
+            optionsChannel = SttControlPolicy.MicChannel.WHITE_REST
+            refreshGrokApiControls()
+            updateProviderOptionVisibility()
+        }
+        findViewById<View>(R.id.stt_config_red)?.setOnClickListener {
+            optionsChannel = SttControlPolicy.MicChannel.RED_STREAM
+            refreshGrokApiControls()
+            updateProviderOptionVisibility()
+        }
+        findViewById<Button>(R.id.button_batch_models)?.also { button ->
+            batchModelsButton = button
+            button.setOnClickListener { showBatchModelsDialog() }
+        }
         buttonLiveMicStop?.setOnClickListener {
             if (liveTranscribing) stopLiveMicTranscription() else startLiveMicWithOverwriteCheck()
         }
@@ -822,40 +1015,25 @@ class RemoteSttActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         handler.post(progressTicker)
-        refreshServerModelAsync()
         refreshGrokApiControls()
         updateBatchOptionVisibility()
+        refreshBatchModelsButton()
         refreshModelSummaryStatusIfIdle()
     }
 
     override fun onPause() {
         saveInMemoryDraft()
-        serverModelCall?.cancel()
-        serverModelCall = null
+        invalidateServerProbe()
         handler.removeCallbacks(progressTicker)
         pausePreview()
         setPlaybackButtonPlaying(false)
         super.onPause()
     }
 
-    /**
-     * Relê o modelo ativo do servidor local para as telas refletirem a troca
-     * de motor feita no painel do servidor. Usa a MESMA detecção do `/health`
-     * ([LocalGraniteModel]) — este app não tem outra forma de descobrir modelo.
-     */
-    private fun refreshServerModelAsync() {
+    private fun invalidateServerProbe() {
+        serverProbeGeneration.incrementAndGet()
         serverModelCall?.cancel()
-        serverModelCall = LocalGraniteModel.fetch(client) { result ->
-            result.onSuccess { modelId ->
-                TranscriptionModelStore.updateGraniteModel(modelId)
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
-                        refreshGrokApiControls()
-                        refreshModelSummaryStatusIfIdle()
-                    }
-                }
-            }
-        }
+        serverModelCall = null
     }
 
     /**
@@ -865,14 +1043,23 @@ class RemoteSttActivity : AppCompatActivity() {
      */
     private fun refreshServerModelBeforeRequest() {
         val now = SystemClock.elapsedRealtime()
-        if (now - serverModelCheckedAt < SERVER_MODEL_FRESH_MILLIS) return
-        serverModelCheckedAt = now
-        LocalGraniteModel.fetchBlocking(client)?.let(TranscriptionModelStore::updateGraniteModel)
+        if (serverModelCheckedAt != 0L && now - serverModelCheckedAt < SERVER_MODEL_FRESH_MILLIS) return
+        val generation = serverProbeGeneration.get()
+        val model = LocalGraniteModel.fetchBlocking(client) { call ->
+            serverModelCall = call
+            if (generation != serverProbeGeneration.get()) call.cancel()
+        }
+        if (generation != serverProbeGeneration.get() || isDestroyed || isFinishing) throw CancellationException()
+        if (model != null) {
+            serverModelCheckedAt = now
+            TranscriptionModelStore.updateGraniteModel(model)
+        }
     }
 
     override fun onDestroy() {
         assistantRequestGeneration += 1
         cancelRequested = true
+        whiteLocalCancel.set(true)
         saveInMemoryDraft()
         synchronized(currentCalls) {
             currentCalls.forEach { it.cancel() }
@@ -883,6 +1070,7 @@ class RemoteSttActivity : AppCompatActivity() {
             assistantCalls.clear()
         }
         stopLiveMicTranscription(generateDefinitive = false)
+        resetRedAudio()
         releaseRecorder()
         releasePreviewPlayers()
         previewSurface?.release()
@@ -1109,8 +1297,473 @@ class RemoteSttActivity : AppCompatActivity() {
         inputLiveInterval?.text = "t = $value"
     }
 
-    private fun startMicrophoneRecording() {
+    // ---------------------------------------------------------- ASR local (§7)
+
+    private fun currentSttState(): LocalAsrSettings.State {
+        val valid = TranscriptionModelStore.remoteNames() +
+            LocalAsrCatalog.OFFLINE_IDS + LocalAsrCatalog.ONLINE_IDS
+        LocalAsrSettings.ensureMigrated(valid)
+        return LocalAsrSettings.readStateRaw()
+    }
+
+    private fun isLocalRouteId(id: String): Boolean = SttRoutePolicy.isLocalId(id)
+
+    private fun updateProviderOptionVisibility() {
+        val channel = SttControlPolicy.optionsChannel(optionsChannel, activeMicChannel)
+        val state = currentSttState()
+        val routeId = if (channel == SttControlPolicy.MicChannel.WHITE_REST) {
+            state.restId
+        } else {
+            state.streamId
+        }
+        if (!isLocalRouteId(routeId)) return
+        // Local: oculta idioma/diarizacao/keywords remotos sem apagar preferencias.
+        checkboxLiveDiarize.visibility = View.GONE
+        buttonLiveDiarizeHelp.visibility = View.GONE
+        buttonLiveDiarizeRealtimeHelp.visibility = View.GONE
+        buttonLiveLanguage.visibility = View.GONE
+    }
+
+    private fun runWhiteLocalTranscription(file: File, modelId: String) {
+        whiteLocalCancel.set(false)
+        val generation = ++localLiveGeneration
+        activeMicChannel = SttControlPolicy.MicChannel.WHITE_REST
+        status.text = "Transcrevendo localmente…"
+        updateProviderOptionVisibility()
+        val options = checkNotNull(whiteLocalOptions)
+        val app = applicationContext
+        LocalAsrHost.operations().submitOnce(LocalAsrOperations.sessionKey("white-local")) {
+            val cancelled = { whiteLocalCancel.get() || generation != localLiveGeneration }
+            val outcome = try {
+                LocalAsrOperations.reserve(cancelled).use {
+                    val engine = openOffline(app, modelId, options)
+                    try {
+                        engine.transcribe(file, cancelled) { done ->
+                            runOnUiThread {
+                                if (!cancelled() && !isFinishing && !isDestroyed) {
+                                    status.text = "Transcrevendo localmente… ($done)"
+                                }
+                            }
+                        }
+                    } finally {
+                        engine.close()
+                    }
+                }
+            } catch (_: CancellationException) {
+                TranscriptionOutcome.cancelled()
+            } catch (error: LinkageError) {
+                TranscriptionOutcome.failure("load", error.javaClass.simpleName)
+            } catch (error: Exception) {
+                TranscriptionOutcome.failure("decode", error.message ?: error.javaClass.simpleName)
+            }
+            runOnUiThread {
+                if (generation != localLiveGeneration || isFinishing || isDestroyed) return@runOnUiThread
+                activeMicChannel = null
+                when (outcome.status) {
+                    TranscriptionOutcome.Status.SUCCESS -> {
+                        wasDiarizationRequested = false
+                        if (replayPcm != null) replayFinals++
+                        storeReceivedTranscription(outcome.text, "")
+                        outputActions?.visibility = View.VISIBLE
+                        status.text = ""
+                    }
+                    TranscriptionOutcome.Status.NO_SPEECH -> {
+                        transcriptionTaskState = AssistantTaskState.ERROR
+                        renderLiveProgress()
+                        status.text = "Nenhuma fala reconhecida."
+                    }
+                    TranscriptionOutcome.Status.CANCELLED -> {
+                        status.text = "Transcrição local cancelada."
+                    }
+                    TranscriptionOutcome.Status.FAILURE -> {
+                        transcriptionTaskState = AssistantTaskState.ERROR
+                        renderLiveProgress()
+                        status.text = "Falha local (${outcome.phase}): ${outcome.message}"
+                    }
+                }
+                updateProviderOptionVisibility()
+            }
+        }
+    }
+
+    private fun chunkMsForModel(modelId: String): Int = when (modelId) {
+        LocalAsrCatalog.N320_ID -> 320
+        LocalAsrCatalog.N560_ID -> 560
+        else -> 1120
+    }
+
+    private fun startLocalLiveMicTranscription(modelId: String) {
+        if (replayPcm == null && ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingAudioPermissionAction = AudioPermissionAction.LIVE_TEST
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.RECORD_AUDIO),
+                REQUEST_RECORD_AUDIO_PERMISSION
+            )
+            return
+        }
+        if (isProcessing) return
+        if (liveFinalizing) {
+            status.text = "Aguarde a transcrição definitiva terminar."
+            return
+        }
+        releaseRecorder()
+        stopMicrophonePreview()
+        clearOutputResult()
+        activeMicChannel = SttControlPolicy.MicChannel.RED_STREAM
+        wasDiarizationRequested = false
+        val generation = ++localLiveGeneration
+        prepareLiveTranscriptUi()
+        transcriptionTaskState = AssistantTaskState.RUNNING
+        refiningTaskState = AssistantTaskState.IDLE
+        renderLiveProgress()
+        status.visibility = View.VISIBLE
+        status.text = "Carregando modelo local…"
+        recordingPanel.visibility = View.VISIBLE
+        recordingTimer?.text = "00:00.000"
+        handler.removeCallbacks(recordingTicker)
+        resetRedAudio(start = true)
+        liveTranscribing = true
+        livePaused = false
+        livePausedAt = 0L
+        livePausedAccumulatedMs = 0L
+        liveFinalizing = false
+        updateTextEditorsLock()
+        buttonLiveMicTest?.visibility = View.VISIBLE
+        buttonLiveMicTest?.alpha = 1f
+        buttonLiveMicTest?.contentDescription = "Pausar transcrição ao vivo"
+        buttonLiveMicStop?.visibility = View.VISIBLE
+        buttonLiveMicStop?.setImageResource(R.drawable.ic_check_green)
+        buttonLiveMicStop?.setBackgroundResource(R.drawable.ffmpeg_outline_green_button_bg)
+        buttonLiveMicStop?.contentDescription = "Finalizar transcrição ao vivo"
+        updateProviderOptionVisibility()
+        val app = applicationContext
+        val threads = LocalAsrSettings.nemotronThreads(LocalAsrSettings.cores())
+        localLiveLoading = true
+        LocalAsrHost.operations().submitOnce(LocalAsrOperations.sessionKey("local-live-load")) {
+            var session: LocalAsrLiveSession? = null
+            var lease: LocalAsrOperations.Lease? = null
+            var loading: NemotronEngine? = null
+            val loadError = try {
+                lease = LocalAsrOperations.reserve { generation != localLiveGeneration }
+                check(LocalAsrHost.installer(app).packageInstalled(LocalAsrHost.packageForRoute(modelId), LocalAsrHost.manifest(app))) {
+                    "Pacote indisponível: $modelId"
+                }
+                val engine = LocalAsrEngines.createNemotron(
+                    LocalAsrHost.runtime(app),
+                    modelId,
+                    chunkMsForModel(modelId),
+                    threads
+                ) { stable, tail ->
+                    if (generation == localLiveGeneration) {
+                        runOnUiThread {
+                            if (generation == localLiveGeneration && !isFinishing && !isDestroyed) {
+                                val text = listOf(stable, tail)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" ")
+                                liveTranscriptTextView.setText(text)
+                            }
+                        }
+                    }
+                }
+                loading = engine
+                check(generation == localLiveGeneration) { "Sessão cancelada" }
+                val started = engine.start()
+                if (started.status == TranscriptionOutcome.Status.FAILURE) {
+                    started.message
+                } else {
+                    val spoolDir = File(app.cacheDir, "asr-local-live").apply { mkdirs() }
+                    session = LocalAsrLiveSession(engine, spoolDir, reservation = lease)
+                    null
+                }
+            } catch (error: LinkageError) {
+                error.javaClass.simpleName
+            } catch (error: Exception) {
+                error.message ?: error.javaClass.simpleName
+            } finally {
+                if (session == null) {
+                    try { loading?.close() } finally { lease?.close() }
+                }
+            }
+            runOnUiThread {
+                if (generation != localLiveGeneration || isFinishing || isDestroyed) {
+                    session?.requestCancel()
+                    return@runOnUiThread
+                }
+                localLiveLoading = false
+                val readySession = session
+                if (readySession == null) {
+                    liveTranscribing = false
+                    activeMicChannel = null
+                    resetLiveMicButtons()
+                    buttonLiveMicTest?.visibility = View.INVISIBLE
+                    status.text = "Falha ao carregar modelo local: ${loadError ?: "erro desconhecido"}"
+                    updateProviderOptionVisibility()
+                    return@runOnUiThread
+                }
+                localLiveSession = readySession
+                liveTimerStarted = true
+                recordingStartedAt = SystemClock.elapsedRealtime()
+                handler.post(recordingTicker)
+                status.text = "Ouvindo e transcrevendo localmente…"
+                liveThread = Thread { runLocalLiveMicLoop(readySession, generation) }
+                    .also { it.start() }
+            }
+        }
+    }
+
+    /** Entrada interna do APK isolado: não aceita intent, arquivo externo ou rota remota. */
+    private var replayPcm: ShortArray? = null
+    @Volatile internal var replaySamples = 0
+        private set
+    @Volatile internal var replayFinals = 0
+        private set
+
+    internal fun injectLocalReplay(samples: ShortArray) {
+        check(packageName.endsWith(".asracceptance") && samples.isNotEmpty())
+        check(!recordingActive && !liveTranscribing && !liveFinalizing)
+        replaySamples = 0
+        replayPcm = samples.copyOf()
+    }
+
+    private fun replayAudio(samples: ShortArray, active: () -> Boolean, paused: () -> Boolean, accept: (ShortArray) -> Boolean) {
+        var offset = 0
+        while (active() && offset < samples.size) {
+            if (paused()) {
+                Thread.sleep(10)
+                continue
+            }
+            val end = minOf(samples.size, offset + 1600)
+            if (accept(samples.copyOfRange(offset, end))) {
+                offset = end
+                replaySamples = offset
+            }
+            Thread.sleep(100)
+        }
+    }
+
+    private fun runLocalLiveMicLoop(session: LocalAsrLiveSession, generation: Int) {
+        replayPcm?.let { samples ->
+            try {
+                val capture = redAudio
+                replayAudio(samples, { liveTranscribing && generation == localLiveGeneration }, { livePaused }) { chunk ->
+                    session.offer(chunk).also { if (it) capture?.append(chunk) }
+                }
+            } finally { session.producerClose() }
+            return
+        }
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            runOnUiThread { status.text = "Permissão do microfone removida." }
+            stopLiveMicTranscription(generateDefinitive = false)
+            return
+        }
+        val sampleRate = 16000
+        val minBuffer = AudioRecord.getMinBufferSize(
+            sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuffer <= 0) {
+            runOnUiThread { status.text = "Microfone indisponível." }
+            stopLiveMicTranscription(generateDefinitive = false)
+            return
+        }
+        val capture = redAudio
+        runLocalLiveAudioLoop(
+            session = session,
+            onAccepted = { capture?.append(it) },
+            createRecorder = {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC, sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                    maxOf(minBuffer * 2, sampleRate * 2)
+                ).also { recorder -> liveAudioRecord = recorder }
+            },
+            isActive = { liveTranscribing && generation == localLiveGeneration },
+            isPaused = { livePaused },
+            onRejected = {
+                runOnUiThread {
+                    if (generation == localLiveGeneration) stopLocalLiveMicTranscription(true)
+                }
+            },
+            onFailure = {
+                runOnUiThread {
+                    if (generation == localLiveGeneration) stopLocalLiveMicTranscription(true)
+                }
+            },
+            onRecorderReleased = { recorder ->
+                if (liveAudioRecord == recorder) liveAudioRecord = null
+            }
+        )
+    }
+
+    private fun stopLocalLiveMicTranscription(generateDefinitive: Boolean) {
+        val session = localLiveSession ?: return
+        if (liveFinalizing) {
+            if (!generateDefinitive) session.requestCancel()
+            return
+        }
+        liveFinalizing = true
+        localLiveGeneration += 1
+        val generation = localLiveGeneration
+        val producer = liveThread
+        liveTranscribing = false
+        updateTextEditorsLock()
+        livePaused = false
+        livePausedAt = 0L
+        try {
+            liveAudioRecord?.stop()
+        } catch (_: Throwable) {
+        }
+        handler.removeCallbacks(recordingTicker)
+        resetLiveMicButtons()
+        if (!generateDefinitive) session.requestCancel()
+        Thread {
+            producer?.join()
+            val outcome = if (generateDefinitive) {
+                session.stopAndFinish()
+            } else {
+                session.cancelAndDiscard()
+            }
+            runOnUiThread {
+                if (generation != localLiveGeneration || isFinishing || isDestroyed) return@runOnUiThread
+                localLiveSession = null
+                liveThread = null
+                liveFinalizing = false
+                if (generateDefinitive) offerRefinement(redAudio) else resetRedAudio()
+                updateTextEditorsLock()
+                activeMicChannel = null
+                if (!generateDefinitive) {
+                    status.text = "Transcrição ao vivo encerrada."
+                    updateProviderOptionVisibility()
+                    return@runOnUiThread
+                }
+                when (outcome.status) {
+                    TranscriptionOutcome.Status.SUCCESS,
+                    TranscriptionOutcome.Status.NO_SPEECH -> {
+                        val text = outcome.text.trim()
+                        wasDiarizationRequested = false
+                        storeReceivedTranscription(text)
+                        if (replayPcm != null) replayFinals++
+                        if (text.isNotBlank()) {
+                            synchronized(liveTranscriptText) {
+                                liveTranscriptText.clear()
+                                liveTranscriptText.append(text)
+                            }
+                            synchronized(grokLiveFinalSegments) {
+                                grokLiveFinalSegments.clear()
+                                grokLivePartialSegment = ""
+                                grokTranscriptPrefix = ""
+                            }
+                            liveDraftText = ""
+                        }
+                        progressPhase = ProgressPhase.TRANSCRIPTION
+                        transcriptionTaskState = AssistantTaskState.DONE
+                        refiningTaskState = AssistantTaskState.DONE
+                        renderLiveProgress()
+                        status.text = ""
+                        finishLiveTranscriptOutput(null)
+                    }
+                    TranscriptionOutcome.Status.CANCELLED -> {
+                        status.text = "Transcrição ao vivo encerrada."
+                    }
+                    TranscriptionOutcome.Status.FAILURE -> {
+                        transcriptionTaskState = AssistantTaskState.ERROR
+                        renderLiveProgress()
+                        status.text = "Falha local (${outcome.phase}): ${outcome.message}"
+                    }
+                }
+                updateProviderOptionVisibility()
+            }
+        }.start()
+    }
+
+    private class RequestOptions(
+        val credentialFingerprint: ByteArray?,
+        val diarize: Boolean,
+        val timestamps: Boolean,
+        val keywords: List<String>,
+        val deepgram: String?,
+        val assemblyRest: Pair<Boolean, String?>,
+        val assemblyWs: List<String>,
+        val elevenRest: String?,
+        val elevenWs: Pair<String?, List<String>>,
+        val grok: String?,
+        val muse: List<String>,
+        val gemini: List<String>,
+        val alibaba: List<String>?,
+        val nemotron: String?,
+        val geminiTimestamps: Boolean
+    )
+
+    private fun captureOptions(config: TranscriptionModelStore.Config, streaming: Boolean = false): RequestOptions {
+        val provider = when {
+            config.isGrokApi -> "grok"
+            config.isDeepgramApi -> "deepgram"
+            config.isAssemblyaiApi -> "assemblyai"
+            config.isElevenlabsApi -> "elevenlabs"
+            config.isMetamuseApi -> "metamuse"
+            config.isGeminiApi -> "gemini"
+            config.isAlibabaApi -> "alibaba"
+            else -> null
+        }
+        val supportsDiarize = provider?.let { SttDiarization.supportsDiarize(it, isLive = streaming) }
+            ?: (config.name == TranscriptionModelStore.SERVER_NAME && !transcriptionMode)
+        return RequestOptions(
+            credentialFingerprint = routeCredential(config)?.let(::credentialFingerprint),
+            diarize = (diarizeMemory || checkboxLiveDiarize.isChecked) && supportsDiarize,
+            timestamps = isLiveTimestampsChecked(),
+            keywords = if (provider != null && SttKeywords.supportsKeywords(provider)) activeSttKeywords().toList() else emptyList(),
+            deepgram = if (config.isDeepgramApi) SttLanguageSettings.deepgramLanguageParam() else null,
+            assemblyRest = if (config.isAssemblyaiApi && !streaming) SttLanguageSettings.assemblyaiRestLanguage() else false to null,
+            assemblyWs = if (config.isAssemblyaiApi && streaming) SttLanguageSettings.assemblyaiWsLanguageCodes().toList() else emptyList(),
+            elevenRest = if (config.isElevenlabsApi && !streaming) SttLanguageSettings.elevenlabsRestLanguageCode() else null,
+            elevenWs = if (config.isElevenlabsApi && streaming) SttLanguageSettings.elevenlabsWsLanguage() else null to emptyList(),
+            grok = if (config.isGrokApi) SttLanguageSettings.grokLanguageParam() else null,
+            muse = if (config.isMetamuseApi) SttLanguageSettings.museLanguageBias().toList() else emptyList(),
+            gemini = if (config.isGeminiApi) SttLanguageSettings.geminiLanguageCodes().toList() else emptyList(),
+            alibaba = if (config.isAlibabaApi) SttLanguageSettings.alibabaLanguageHints()?.toList() else null,
+            nemotron = if (provider == null) SttLanguageSettings.nemotronLanguageParam() else null,
+            geminiTimestamps = checkboxGeminiTimestamps?.isChecked == true
+        )
+    }
+
+    private fun routeCredential(config: TranscriptionModelStore.Config): String? = when {
+        config.isGrokApi -> GrokApiSettings.apiKey()
+        config.isDeepgramApi -> GrokApiSettings.deepgramApiKey()
+        config.isAssemblyaiApi -> GrokApiSettings.assemblyaiApiKey()
+        config.isElevenlabsApi -> GrokApiSettings.elevenlabsApiKey()
+        config.isMetamuseApi -> GrokApiSettings.metamuseApiKey()
+        config.isGeminiApi -> GrokApiSettings.googleAiStudioApiKey()
+        config.isAlibabaApi -> GrokApiSettings.alibabaApiKey()
+        else -> null
+    }
+
+    private fun credentialFingerprint(value: String): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+
+    private fun routeAuthorized(config: TranscriptionModelStore.Config, options: RequestOptions): Boolean {
+        if (TranscriptionModelStore.exactConfig(config.name) == null) return false
+        val current = routeCredential(config)
+        val expected = options.credentialFingerprint
+        return if (current == null) expected == null
+        else expected != null && java.security.MessageDigest.isEqual(expected, credentialFingerprint(current))
+    }
+
+    private data class LocalOptions(
+        val backend: String = LocalAsrSettings.qualcommBackend(),
+        val qThreads: Int = LocalAsrSettings.qualcommThreads(),
+        val tagThreads: Int = LocalAsrSettings.tagarelaThreads(),
+        val cores: Int = LocalAsrSettings.cores()
+    )
+    private var whiteLocalOptions: LocalOptions? = null
+    private var whiteOptions: RequestOptions? = null
+    @Volatile private var liveOptions: RequestOptions? = null
+    private var whiteRouteId: String? = null
+    private var whiteRemoteConfig: TranscriptionModelStore.Config? = null
+    @Volatile private var liveRemoteConfig: TranscriptionModelStore.Config? = null
+
+    private fun startMicrophoneRecording() {
+        if (replayPcm != null) check(currentSttState().restId in LocalAsrCatalog.OFFLINE_IDS)
+        if (replayPcm == null && ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingAudioPermissionAction = AudioPermissionAction.RECORD_FILE
             ActivityCompat.requestPermissions(
                 this,
@@ -1119,7 +1772,18 @@ class RemoteSttActivity : AppCompatActivity() {
             )
             return
         }
+        val routeId = currentSttState().restId
+        val routeConfig = TranscriptionModelStore.exactConfig(routeId)
+        if (routeId !in LocalAsrCatalog.OFFLINE_IDS && routeConfig == null) {
+            status.text = "Modelo indisponível: $routeId — selecione outro."
+            return
+        }
+        resetRedAudio()
         releaseRecorder()
+        whiteRouteId = routeId
+        whiteRemoteConfig = routeConfig
+        whiteOptions = routeConfig?.let { captureOptions(it) }
+        whiteLocalOptions = if (routeConfig == null) LocalOptions() else null
         releasePreviewPlayers()
         clearOutputResult()
         selectedItems.clear()
@@ -1138,6 +1802,8 @@ class RemoteSttActivity : AppCompatActivity() {
         recordingFile = File(cacheDir, "granite_speech_gravacao_$stamp.wav")
         recordingPcmFile = File(cacheDir, "granite_speech_gravacao_$stamp.pcm")
         recordingActive = true
+        activeMicChannel = SttControlPolicy.MicChannel.WHITE_REST
+        updateProviderOptionVisibility()
         recordingPaused = false
         updateTextEditorsLock()
         recordingStartedAt = SystemClock.elapsedRealtime()
@@ -1193,7 +1859,13 @@ class RemoteSttActivity : AppCompatActivity() {
         renderLiveProgress()
         recordingTimer?.text = formatElapsedCompact(item.durationMs)
         status.text = ""
-        startServerTranscription()
+        val restId = whiteRouteId ?: return
+        if (restId in LocalAsrCatalog.OFFLINE_IDS) {
+            runWhiteLocalTranscription(file, restId)
+        } else {
+            activeMicChannel = null
+            startServerTranscription()
+        }
     }
 
     private fun resetRecordingButton() {
@@ -1218,6 +1890,17 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun recordWhiteMicrophonePcm() {
+        replayPcm?.let { samples ->
+            FileOutputStream(checkNotNull(recordingPcmFile)).use { output ->
+                replayAudio(samples, { recordingActive }, { recordingPaused }) { chunk ->
+                    val bytes = java.nio.ByteBuffer.allocate(chunk.size * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    bytes.asShortBuffer().put(chunk)
+                    output.write(bytes.array())
+                    true
+                }
+            }
+            return
+        }
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             runOnUiThread {
                 recordingActive = false
@@ -1305,8 +1988,21 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun startLiveMicTranscription() {
-        val transcriptionConfig = TranscriptionModelStore.selectedConfig()
-        wasDiarizationRequested = checkboxLiveDiarize.isChecked && checkboxLiveDiarize.isEnabled
+        // §7: o vermelho local ramifica antes de qualquer gate/requisito remoto.
+        val streamId = currentSttState().streamId
+        if (replayPcm != null) check(streamId in LocalAsrCatalog.ONLINE_IDS)
+        if (streamId in LocalAsrCatalog.ONLINE_IDS) {
+            liveRemoteConfig = null
+            liveOptions = null
+            startLocalLiveMicTranscription(streamId)
+            return
+        }
+        val transcriptionConfig = TranscriptionModelStore.exactConfig(streamId) ?: run {
+            status.text = "Modelo indisponível: $streamId — selecione outro."
+            return
+        }
+        val capturedOptions = captureOptions(transcriptionConfig, streaming = true)
+        wasDiarizationRequested = capturedOptions.diarize
         val useWebSocket = transcriptionConfig.isGrokApi || transcriptionConfig.isDeepgramApi ||
             transcriptionConfig.isAssemblyaiApi || transcriptionConfig.isElevenlabsApi ||
             transcriptionConfig.isMetamuseApi || transcriptionConfig.isAlibabaApi || transcriptionConfig.isGeminiApi
@@ -1372,14 +2068,18 @@ class RemoteSttActivity : AppCompatActivity() {
         releaseRecorder()
         stopMicrophonePreview()
         clearOutputResult()
-        liveFullPcmFile?.delete()
-        liveFullPcmFile = if (useWebSocket) null else File(cacheDir, "live_full_${System.currentTimeMillis()}.pcm")
+
+        liveRemoteConfig = transcriptionConfig
+        liveOptions = capturedOptions
+        activeMicChannel = SttControlPolicy.MicChannel.RED_STREAM
+        refreshGrokApiControls()
         liveUsesGrokWebSocket = useWebSocket
         liveDiagnosticContext = LiveDiagnosticContext.create(
             provider = if (useWebSocket) sttProviderName() else "server",
         ).also { it.recordState("STARTING") }
         synchronized(liveDiagnosticLock) { liveDiagnosticDir = null }
         if (useWebSocket) liveDraftIntervalMillis = grokWebSocketChunkMillis()
+        resetRedAudio(start = true)
         liveTranscribing = true
         updateTextEditorsLock()
         liveFinalizing = false
@@ -1472,6 +2172,21 @@ class RemoteSttActivity : AppCompatActivity() {
 
     private fun connectGrokLiveWebSocket(reconnecting: Boolean = false) {
         if (!liveUsesGrokWebSocket || (!liveTranscribing && !liveFinalizing)) return
+        val options = liveOptions ?: return
+        val config = liveRemoteConfig ?: return
+        val admittedKey = try {
+            SttRunPlan.RemoteAction(config, options, TranscriptionModelStore::readConfigs, ::routeAuthorized)
+                .dispatch { route, frozen ->
+                    SttRunPlan.checkedKey(frozen.credentialFingerprint, routeCredential(route).orEmpty())
+                }
+        } catch (_: IllegalStateException) {
+            runOnUiThread {
+                if (liveOptions !== options) return@runOnUiThread
+                stopLiveMicTranscription(false)
+                status.text = "Provedor indisponível: ${config.name}"
+            }
+            return
+        }
         grokReconnectRunnable?.let(handler::removeCallbacks)
         grokReconnectRunnable = null
         grokIntentionalClose = false
@@ -1482,39 +2197,39 @@ class RemoteSttActivity : AppCompatActivity() {
         )
         val requestSpec = when {
             sttIsGemini -> SttWebSocketSpec(GeminiSttProtocol.LIVE_URL,
-                SttRequestHeader("x-goog-api-key", GrokApiSettings.googleAiStudioApiKey()))
+                SttRequestHeader("x-goog-api-key", admittedKey))
             sttIsDeepgram -> SttRequestBuilders.deepgramWebSocket(
-                apiKey = GrokApiSettings.deepgramApiKey(),
-                language = SttLanguageSettings.deepgramLanguageParam(),
-                diarize = checkboxLiveDiarize.isChecked,
-                keywords = activeSttKeywords(),
+                apiKey = admittedKey,
+                language = checkNotNull(options.deepgram),
+                diarize = options.diarize,
+                keywords = options.keywords,
             )
             sttIsAssemblyai -> SttRequestBuilders.assemblyaiWebSocket(
-                apiKey = GrokApiSettings.assemblyaiApiKey(),
-                languageCodes = SttLanguageSettings.assemblyaiWsLanguageCodes(),
-                diarize = checkboxLiveDiarize.isChecked,
-                keywords = activeSttKeywords(),
+                apiKey = admittedKey,
+                languageCodes = options.assemblyWs,
+                diarize = options.diarize,
+                keywords = options.keywords,
             )
             sttIsElevenlabs -> {
-                val (primary, secondary) = SttLanguageSettings.elevenlabsWsLanguage()
+                val (primary, secondary) = options.elevenWs
                 SttRequestBuilders.elevenlabsWebSocket(
-                    apiKey = GrokApiSettings.elevenlabsApiKey(),
+                    apiKey = admittedKey,
                     primaryLanguage = primary,
                     secondaryLanguages = secondary,
-                    keywords = activeSttKeywords(),
+                    keywords = options.keywords,
                 )
             }
             sttIsMetamuse -> SttRequestBuilders.museWebSocket(
-                apiKey = GrokApiSettings.metamuseApiKey(),
+                apiKey = admittedKey,
             )
             sttIsAlibaba -> SttRequestBuilders.alibabaWebSocket(
-                apiKey = GrokApiSettings.alibabaApiKey(),
+                apiKey = admittedKey,
             )
             else -> SttRequestBuilders.grokWebSocket(
-                apiKey = GrokApiSettings.apiKey(),
-                language = SttLanguageSettings.grokLanguageParam(),
-                diarize = checkboxLiveDiarize.isChecked,
-                keywords = activeSttKeywords(),
+                apiKey = admittedKey,
+                language = options.grok,
+                diarize = options.diarize,
+                keywords = options.keywords,
             )
         }
         val request = Request.Builder()
@@ -1526,18 +2241,18 @@ class RemoteSttActivity : AppCompatActivity() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (grokLiveWebSocket !== webSocket) return
                 if (sttIsGemini) {
-                    val setup = GeminiSttProtocol.setup(SttLanguageSettings.geminiLanguageCodes(), activeSttKeywords())
+                    val setup = GeminiSttProtocol.setup(options.gemini, options.keywords)
                     if (!webSocket.send(setup)) handleGrokWebSocketDisconnect(webSocket, "não consegui enviar setup do Gemini")
                 } else if (sttIsMetamuse) {
                     // O Muse autentica DENTRO do 1º frame JSON (o header é
                     // ignorado): envia o handshake e aguarda o "session" antes
                     // de liberar o áudio (onGrokWebSocketReady).
                     val handshake = SttRequestBuilders.museHandshake(
-                        apiKey = GrokApiSettings.metamuseApiKey(),
-                        mode = SttDiarization.museMode(checkboxLiveDiarize.isChecked),
+                        apiKey = admittedKey,
+                        mode = SttDiarization.museMode(options.diarize),
                         audioEncoding = SttRequestBuilders.MUSE_AUDIO_ENCODING_LIVE_16K,
-                        languageBias = SttLanguageSettings.museLanguageBias(),
-                        keywords = activeSttKeywords(),
+                        languageBias = options.muse,
+                        keywords = options.keywords,
                     )
                     if (!webSocket.send(handshake)) {
                         handleGrokWebSocketDisconnect(webSocket, "não consegui enviar o handshake do Muse")
@@ -1559,8 +2274,8 @@ class RemoteSttActivity : AppCompatActivity() {
                     alibabaTaskId = taskId
                     val runTask = SttRequestBuilders.alibabaRunTask(
                         taskId = taskId,
-                        languageHints = SttLanguageSettings.alibabaLanguageHints(),
-                        vocabulary = SttKeywords.alibabaVocabulary(activeSttKeywords(), isLive = true),
+                        languageHints = options.alibaba,
+                        vocabulary = SttKeywords.alibabaVocabulary(options.keywords, isLive = true),
                     )
                     if (!webSocket.send(runTask)) {
                         handleGrokWebSocketDisconnect(webSocket, "não consegui enviar o run-task do Alibaba")
@@ -2129,6 +2844,7 @@ class RemoteSttActivity : AppCompatActivity() {
             return
         }
         liveAudioRecord = recorder
+        val capture = redAudio
         liveThread = Thread {
             val buffer = ByteArray(grokWebSocketChunkBytes())
             try {
@@ -2136,6 +2852,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 while (liveTranscribing && liveUsesGrokWebSocket) {
                     val read = recorder.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
                     if (read <= 0) continue
+                    if (liveTranscribing) capture?.append(buffer, read, livePaused)
                     val delayMillis = synchronized(grokAudioLock) {
                         if (grokSocketReady) grokLiveAudioFlow.delayBeforeSendMillis(read, SystemClock.elapsedRealtime()) else 0L
                     }
@@ -2502,6 +3219,7 @@ class RemoteSttActivity : AppCompatActivity() {
         if (!liveTranscribing) return
         val now = SystemClock.elapsedRealtime()
         livePaused = !livePaused
+        localLiveSession?.setPaused(livePaused)
         if (livePaused) {
             livePausedAt = now
             if (liveUsesGrokWebSocket) {
@@ -2531,7 +3249,24 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun stopLiveMicTranscription(generateDefinitive: Boolean = true) {
+        if (localLiveLoading) {
+            localLiveLoading = false
+            localLiveGeneration++
+            liveTranscribing = false
+            livePaused = false
+            activeMicChannel = null
+            handler.removeCallbacks(recordingTicker)
+            resetLiveMicButtons()
+            updateTextEditorsLock()
+            status.text = "Carregamento local cancelado."
+            return
+        }
+        if (localLiveSession != null) {
+            stopLocalLiveMicTranscription(generateDefinitive)
+            return
+        }
         if (!liveTranscribing && liveThread == null && liveUploadExecutor == null && grokLiveWebSocket == null) return
+        activeMicChannel = null
         val useGrokWebSocket = liveUsesGrokWebSocket
         liveDiagnosticContext?.recordState(if (generateDefinitive) "FINALIZING" else "STOPPED")
         liveTranscribing = false
@@ -2539,6 +3274,7 @@ class RemoteSttActivity : AppCompatActivity() {
         livePaused = false
         livePausedAt = 0L
         val recordingThread = liveThread
+        if (generateDefinitive) offerRefinement(redAudio, recordingThread) else resetRedAudio()
         recordingThread?.interrupt()
         liveThread = null
         try {
@@ -2617,11 +3353,9 @@ class RemoteSttActivity : AppCompatActivity() {
         }
         if (generateDefinitive) {
             liveFinalizing = true
-            finishDefinitiveLiveTranscript(recordingThread, liveFullPcmFile)
+            finishDefinitiveLiveTranscript(recordingThread)
         } else {
             liveFinalizing = false
-            liveFullPcmFile?.delete()
-            liveFullPcmFile = null
         }
     }
 
@@ -2666,11 +3400,10 @@ class RemoteSttActivity : AppCompatActivity() {
         val readBuffer = ByteArray(minBuffer.coerceAtMost(bytesPerSecond))
         val windowPcm = ByteArrayOutputStream(finalChunkBytes + bytesPerSecond)
         var recorder: AudioRecord? = null
-        var fullPcmOutput: FileOutputStream? = null
         var windowIndex = 1
         var lastSentDraftMillis = 0
         try {
-            fullPcmOutput = liveFullPcmFile?.let { FileOutputStream(it) }
+            val capture = redAudio
             recorder = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channelConfig, encoding, recordBufferSize)
             liveAudioRecord = recorder
             recorder.startRecording()
@@ -2678,7 +3411,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 val read = recorder.read(readBuffer, 0, readBuffer.size)
                 if (read <= 0) continue
                 if (livePaused) continue
-                fullPcmOutput?.write(readBuffer, 0, read)
+                if (liveTranscribing) capture?.append(readBuffer, read, false)
                 windowPcm.write(readBuffer, 0, read)
 
                 while (windowPcm.size() >= finalChunkBytes) {
@@ -2719,11 +3452,6 @@ class RemoteSttActivity : AppCompatActivity() {
                 }
             }
         } finally {
-            try {
-                fullPcmOutput?.flush()
-                fullPcmOutput?.close()
-            } catch (_: Throwable) {
-            }
             try {
                 recorder?.stop()
             } catch (_: Throwable) {
@@ -2777,11 +3505,12 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun sendLiveChunkToServer(uploadFile: UploadFile, isFinal: Boolean): String {
-        return sendLiveChunkToServerOnce(
-            uploadFile = uploadFile,
-            config = TranscriptionModelStore.selectedConfig(),
-            isFinal = isFinal
-        )
+        return SttRunPlan.RemoteAction(
+            checkNotNull(liveRemoteConfig), checkNotNull(liveOptions),
+            TranscriptionModelStore::readConfigs, ::routeAuthorized
+        ).dispatch { config, options ->
+            sendLiveChunkToServerOnce(uploadFile, config, options, isFinal)
+        }
     }
 
     private fun buildMultipartBody(spec: SttRequestSpec, uploadFile: UploadFile): RequestBody {
@@ -2814,25 +3543,26 @@ class RemoteSttActivity : AppCompatActivity() {
     private fun sendLiveChunkToServerOnce(
         uploadFile: UploadFile,
         config: TranscriptionModelStore.Config,
+        options: RequestOptions,
         isFinal: Boolean
     ): String {
-        if (config.isGrokApi) return sendGrokApiTranscription(uploadFile, isFinal)
-        if (config.isDeepgramApi) return sendDeepgramApiTranscription(uploadFile, isFinal)
-        if (config.isAssemblyaiApi) return sendAssemblyaiApiTranscription(uploadFile, isFinal)
-        if (config.isElevenlabsApi) return sendElevenlabsApiTranscription(uploadFile, isFinal)
-        if (config.isMetamuseApi) return sendMetamuseApiTranscription(uploadFile, isFinal)
-        if (config.isGeminiApi) return sendGeminiApiTranscription(uploadFile, isFinal)
-        if (config.isAlibabaApi) return sendAlibabaApiTranscription(uploadFile, isFinal)
+        if (config.isGrokApi) return sendGrokApiTranscription(uploadFile, options, isFinal)
+        if (config.isDeepgramApi) return sendDeepgramApiTranscription(uploadFile, options, isFinal)
+        if (config.isAssemblyaiApi) return sendAssemblyaiApiTranscription(uploadFile, options, isFinal)
+        if (config.isElevenlabsApi) return sendElevenlabsApiTranscription(uploadFile, options, isFinal)
+        if (config.isMetamuseApi) return sendMetamuseApiTranscription(uploadFile, options, isFinal)
+        if (config.isGeminiApi) return sendGeminiApiTranscription(uploadFile, options, isFinal)
+        if (config.isAlibabaApi) return sendAlibabaApiTranscription(uploadFile, options, isFinal)
         refreshServerModelBeforeRequest()
         // O servidor local muda de contrato com o motor anunciado em /health:
         // Granite -> /transcribe + `files`, sem campos avançados; Nemotron ->
         // /v1/audio/transcriptions + `file` + só o que estiver marcado.
         val nemotron = TranscriptionModelStore.nemotronActive()
-        val diarize = nemotron && checkboxLiveDiarize.isChecked && checkboxLiveDiarize.isEnabled
-        val timestamps = nemotron && isLiveTimestampsChecked()
+        val diarize = nemotron && options.diarize
+        val timestamps = nemotron && options.timestamps
         val spec = SttRequestBuilders.localServerOccurrence(
             engine = if (nemotron) LocalServerEngine.NEMOTRON else LocalServerEngine.GRANITE,
-            language = if (nemotron) SttLanguageSettings.nemotronLanguageParam() else null,
+            language = if (nemotron) options.nemotron else null,
             diarize = diarize,
             timestamps = timestamps
         )
@@ -2869,16 +3599,16 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun sendGrokApiTranscription(
-        uploadFile: UploadFile, isLiveFinal: Boolean? = null, terminalLines: StringBuilder? = null
+        uploadFile: UploadFile, options: RequestOptions, isLiveFinal: Boolean? = null, terminalLines: StringBuilder? = null
     ): String {
-        val apiKey = GrokApiSettings.apiKey()
+        val apiKey = SttRunPlan.checkedKey(options.credentialFingerprint, GrokApiSettings.apiKey())
         require(GrokApiSettings.isPlausibleXaiKey(apiKey)) { "A chave API da xAI salva nas configurações é inválida." }
         val requestSpec = SttRequestBuilders.grokRest(
             apiKey = apiKey,
             // multi/custom com vários omitem o language (detecção nativa da xAI).
-            language = SttLanguageSettings.grokLanguageParam(),
-            diarize = SttDiarization.grokRestDiarize(checkboxLiveDiarize.isChecked),
-            keywords = activeSttKeywords(),
+            language = options.grok,
+            diarize = SttDiarization.grokRestDiarize(options.diarize),
+            keywords = options.keywords,
         )
         val requestBody = buildMultipartBody(requestSpec, uploadFile)
         val request = buildPostRequest(requestSpec, requestBody)
@@ -2931,17 +3661,17 @@ class RemoteSttActivity : AppCompatActivity() {
         val payload = JSONObject(reply.value)
         val rawText = payload.optString("text").trim()
         if (rawText.isBlank()) throw IllegalStateException("O Grok retornou uma transcrição vazia.")
-        return SttResponseParsers.formatGrokDiarizedTranscript(payload, rawText, checkboxLiveDiarize.isChecked)
+        return SttResponseParsers.formatGrokDiarizedTranscript(payload, rawText, options.diarize)
     }
 
-    private fun sendDeepgramApiTranscription(uploadFile: UploadFile, isLiveFinal: Boolean? = null): String {
-        val apiKey = GrokApiSettings.deepgramApiKey()
+    private fun sendDeepgramApiTranscription(uploadFile: UploadFile, options: RequestOptions, isLiveFinal: Boolean? = null): String {
+        val apiKey = SttRunPlan.checkedKey(options.credentialFingerprint, GrokApiSettings.deepgramApiKey())
         require(GrokApiSettings.isPlausibleDeepgramKey(apiKey)) { "A chave API do Deepgram salva nas configurações é inválida." }
         val requestSpec = SttRequestBuilders.deepgramRest(
             apiKey = apiKey,
-            language = SttLanguageSettings.deepgramLanguageParam(),
-            diarize = checkboxLiveDiarize.isChecked,
-            keywords = activeSttKeywords(),
+            language = checkNotNull(options.deepgram),
+            diarize = options.diarize,
+            keywords = options.keywords,
         )
         val requestBody = uploadFile.file.asRequestBody(uploadFile.mime.toMediaType())
         var attempt = 0
@@ -2994,19 +3724,19 @@ class RemoteSttActivity : AppCompatActivity() {
         }
     }
 
-    private fun sendAssemblyaiApiTranscription(uploadFile: UploadFile, isLiveFinal: Boolean? = null): String {
-        val apiKey = GrokApiSettings.assemblyaiApiKey()
+    private fun sendAssemblyaiApiTranscription(uploadFile: UploadFile, options: RequestOptions, isLiveFinal: Boolean? = null): String {
+        val apiKey = SttRunPlan.checkedKey(options.credentialFingerprint, GrokApiSettings.assemblyaiApiKey())
         require(GrokApiSettings.isPlausibleAssemblyaiKey(apiKey)) { "A chave API da AssemblyAI salva nas configurações é inválida." }
-        val (languageDetection, languageCode) = SttLanguageSettings.assemblyaiRestLanguage()
+        val (languageDetection, languageCode) = options.assemblyRest
         val (speakerLabels, punctuate) =
-            SttDiarization.assemblyaiRest(checkboxLiveDiarize.isChecked)
+            SttDiarization.assemblyaiRest(options.diarize)
         val requestSpec = SttRequestBuilders.assemblyaiRest(
             apiKey = apiKey,
             languageDetection = languageDetection,
             languageCode = languageCode,
             speakerLabels = speakerLabels,
             punctuate = punctuate,
-            keywords = activeSttKeywords(),
+            keywords = options.keywords,
         )
         val requestBody = buildMultipartBody(requestSpec, uploadFile)
         val call = client.newCall(
@@ -3041,16 +3771,16 @@ class RemoteSttActivity : AppCompatActivity() {
         }
     }
 
-    private fun sendElevenlabsApiTranscription(uploadFile: UploadFile, isLiveFinal: Boolean? = null): String {
-        val apiKey = GrokApiSettings.elevenlabsApiKey()
+    private fun sendElevenlabsApiTranscription(uploadFile: UploadFile, options: RequestOptions, isLiveFinal: Boolean? = null): String {
+        val apiKey = SttRunPlan.checkedKey(options.credentialFingerprint, GrokApiSettings.elevenlabsApiKey())
         require(GrokApiSettings.isPlausibleElevenlabsKey(apiKey)) { "A chave API da ElevenLabs salva nas configurações é inválida." }
-        val languageCode = SttLanguageSettings.elevenlabsRestLanguageCode()
+        val languageCode = options.elevenRest
         val requestSpec = SttRequestBuilders.elevenlabsRest(
             apiKey = apiKey,
             languageCode = languageCode,
             // Scribe v2 REST: diarize=true quando a checkbox está marcada.
-            diarize = SttDiarization.elevenlabsRestDiarize(checkboxLiveDiarize.isChecked),
-            keywords = activeSttKeywords(),
+            diarize = SttDiarization.elevenlabsRestDiarize(options.diarize),
+            keywords = options.keywords,
         )
         val requestBody = buildMultipartBody(requestSpec, uploadFile)
         val call = client.newCall(
@@ -3085,15 +3815,15 @@ class RemoteSttActivity : AppCompatActivity() {
         }
     }
 
-    private fun sendMetamuseApiTranscription(uploadFile: UploadFile, isLiveFinal: Boolean? = null): String {
-        val apiKey = GrokApiSettings.metamuseApiKey()
+    private fun sendMetamuseApiTranscription(uploadFile: UploadFile, options: RequestOptions, isLiveFinal: Boolean? = null): String {
+        val apiKey = SttRunPlan.checkedKey(options.credentialFingerprint, GrokApiSettings.metamuseApiKey())
         require(GrokApiSettings.isPlausibleMetamuseKey(apiKey)) { "A chave API do Muse Voice salva nas configurações é inválida." }
-        val mode = SttDiarization.museMode(checkboxLiveDiarize.isChecked)
+        val mode = SttDiarization.museMode(options.diarize)
         val requestSpec = SttRequestBuilders.museRest(apiKey = apiKey)
         val requestJson = SttRequestBuilders.museRestRequestJson(
             mode = mode,
-            languageBias = SttLanguageSettings.museLanguageBias(),
-            keywords = activeSttKeywords(),
+            languageBias = options.muse,
+            keywords = options.keywords,
         )
         // O one-shot do Muse recebe os parâmetros como parte JSON "request"
         // (application/json) + o áudio como parte "audio" (não são form fields).
@@ -3138,13 +3868,13 @@ class RemoteSttActivity : AppCompatActivity() {
         }
     }
 
-    private fun sendGeminiApiTranscription(uploadFile: UploadFile, isLiveFinal: Boolean? = null, terminalLines: StringBuilder? = null): String {
-        val apiKey = GrokApiSettings.googleAiStudioApiKey()
+    private fun sendGeminiApiTranscription(uploadFile: UploadFile, options: RequestOptions, isLiveFinal: Boolean? = null, terminalLines: StringBuilder? = null): String {
+        val apiKey = SttRunPlan.checkedKey(options.credentialFingerprint, GrokApiSettings.googleAiStudioApiKey())
         require(GeminiSttProtocol.plausibleKey(apiKey)) { "Insira a chave API do Google AI Studio nas configurações." }
         require(uploadFile.file.length() in 1..2_000_000_000L) { "Gemini aceita arquivos de até 2 GB." }
-        val languages = SttLanguageSettings.geminiLanguageCodes()
-        val diarize = checkboxLiveDiarize.isChecked && checkboxLiveDiarize.isEnabled
-        val keywords = activeSttKeywords()
+        val languages = options.gemini
+        val diarize = options.diarize
+        val keywords = options.keywords
         // Valida incompatibilidades antes de subir o áudio.
         val timestamps = transcriptionMode && GrokApiSettings.geminiTimestamps()
         GeminiSttProtocol.restBody("", uploadFile.mime, languages, diarize, keywords, timestamps)
@@ -3239,8 +3969,8 @@ class RemoteSttActivity : AppCompatActivity() {
         }
     }
 
-    private fun sendAlibabaApiTranscription(uploadFile: UploadFile, isLiveFinal: Boolean? = null): String {
-        val apiKey = GrokApiSettings.alibabaApiKey()
+    private fun sendAlibabaApiTranscription(uploadFile: UploadFile, options: RequestOptions, isLiveFinal: Boolean? = null): String {
+        val apiKey = SttRunPlan.checkedKey(options.credentialFingerprint, GrokApiSettings.alibabaApiKey())
         require(GrokApiSettings.isPlausibleAlibabaKey(apiKey)) { "Insira a chave API do Alibaba Cloud nas configurações." }
         val requestSpec = SttRequestBuilders.alibabaRest(apiKey = apiKey)
         val wavBytes = uploadFile.file.readBytes()
@@ -3248,8 +3978,8 @@ class RemoteSttActivity : AppCompatActivity() {
             android.util.Base64.encodeToString(wavBytes, android.util.Base64.NO_WRAP)
         val requestJson = SttRequestBuilders.alibabaRestBody(
             audioDataUri = dataUri,
-            languageHints = SttLanguageSettings.alibabaLanguageHints(),
-            vocabulary = SttKeywords.alibabaVocabulary(activeSttKeywords(), isLive = false),
+            languageHints = options.alibaba,
+            vocabulary = SttKeywords.alibabaVocabulary(options.keywords, isLive = false),
         )
         val call = client.newCall(
             Request.Builder()
@@ -3322,7 +4052,7 @@ class RemoteSttActivity : AppCompatActivity() {
     private fun languageValue(label: String): String = if (label == "auto") "multi" else label
 
     private fun showLiveLanguageMenu() {
-        val config = TranscriptionModelStore.selectedConfig()
+        val config = optionsRemoteConfig() ?: return
         val apiProvider = when {
             config.isDeepgramApi -> "deepgram"
             config.isAssemblyaiApi -> "assemblyai"
@@ -3768,9 +4498,22 @@ class RemoteSttActivity : AppCompatActivity() {
         popup.show()
     }
 
+    private fun optionsRemoteConfig(): TranscriptionModelStore.Config? {
+        val state = currentSttState()
+        if (transcriptionMode) return state.batchIds.firstNotNullOfOrNull { TranscriptionModelStore.exactConfig(it) }
+        return when (SttControlPolicy.optionsChannel(optionsChannel, activeMicChannel)) {
+            SttControlPolicy.MicChannel.WHITE_REST ->
+                if (activeMicChannel == SttControlPolicy.MicChannel.WHITE_REST) whiteRemoteConfig
+                else TranscriptionModelStore.exactConfig(state.restId)
+            SttControlPolicy.MicChannel.RED_STREAM ->
+                if (activeMicChannel == SttControlPolicy.MicChannel.RED_STREAM) liveRemoteConfig
+                else TranscriptionModelStore.exactConfig(state.streamId)
+        }
+    }
+
     /** Provedor de API do modelo selecionado (null = servidor local/Granite). */
     private fun currentApiProvider(): String? {
-        val config = TranscriptionModelStore.selectedConfig()
+        val config = optionsRemoteConfig() ?: return null
         return when {
             config.isDeepgramApi -> "deepgram"
             config.isAssemblyaiApi -> "assemblyai"
@@ -3824,7 +4567,15 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun refreshGrokApiControls() {
-        val config = TranscriptionModelStore.selectedConfig()
+        val config = optionsRemoteConfig()
+        if (config == null) {
+            listOf(checkboxLiveDiarize, buttonLiveDiarizeHelp, buttonLiveDiarizeRealtimeHelp, buttonLiveLanguage,
+                buttonLiveKeywords, buttonLiveKeywordsHelp, checkboxLiveTimestamps, buttonLiveIntervalMinus,
+                inputLiveInterval, buttonLiveIntervalPlus, buttonGrokRateLimitHelp, buttonGeminiRateLimitHelp,
+                checkboxGeminiTimestamps).forEach { it?.visibility = View.GONE }
+            applyToolModeVisibility()
+            return
+        }
         buttonGrokRateLimitHelp?.visibility =
             if (GrokSttRequestPolicy.showWarning(transcriptionMode, config.isGrokApi)) View.VISIBLE else View.GONE
         buttonGeminiRateLimitHelp?.visibility =
@@ -3901,7 +4652,7 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun showDiarizationHelp() {
-        val config = TranscriptionModelStore.selectedConfig()
+        val config = optionsRemoteConfig() ?: return
         AlertDialog.Builder(this)
             .setMessage(
                 if (config.isGeminiApi && !transcriptionMode) "Gemini Transcribe Live não oferece diarização. Ela está disponível na transcrição de arquivos via REST."
@@ -3915,7 +4666,7 @@ class RemoteSttActivity : AppCompatActivity() {
 
     private fun refreshLiveLanguageButton() {
         if (::buttonLiveLanguage.isInitialized) {
-            val config = TranscriptionModelStore.selectedConfig()
+            val config = optionsRemoteConfig() ?: return
             val label = when {
                 config.isDeepgramApi -> providerLanguageLabel("deepgram")
                 config.isAssemblyaiApi -> providerLanguageLabel("assemblyai")
@@ -4015,7 +4766,7 @@ class RemoteSttActivity : AppCompatActivity() {
         }
     }
 
-    private fun finishDefinitiveLiveTranscript(recordingThread: Thread?, pcmFile: File?) {
+    private fun finishDefinitiveLiveTranscript(recordingThread: Thread?) {
         Thread {
             try {
                 recordingThread?.join(5_000)
@@ -4076,9 +4827,8 @@ class RemoteSttActivity : AppCompatActivity() {
                 }
                 finishLiveTranscriptOutput(null)
             } finally {
-                pcmFile?.delete()
-                if (liveFullPcmFile == pcmFile) liveFullPcmFile = null
                 liveFinalizing = false
+                runOnUiThread { updateTextEditorsLock() }
             }
         }.start()
     }
@@ -4210,6 +4960,7 @@ class RemoteSttActivity : AppCompatActivity() {
             terminal = terminalText?.text?.toString().orEmpty(),
             status = status.text?.toString().orEmpty(),
             lastTranscription = lastReceivedTranscription,
+            refinementBackup = refinementBackup,
             personNames = assistantNames.toList(),
             selectedPerson = buttonPersonSelector?.text?.toString().orEmpty(),
             interval = inputLiveInterval?.text?.toString().orEmpty(),
@@ -4243,6 +4994,7 @@ class RemoteSttActivity : AppCompatActivity() {
         historyTextView?.setMinLines(if (draft.history.isBlank()) 5 else 0)
         statementTextView?.setMinLines(if (draft.statement.isBlank()) 5 else 0)
         lastReceivedTranscription = draft.lastTranscription
+        refinementBackup = draft.refinementBackup
         timestampPlainTranscript = draft.lastTranscription.ifBlank { draft.transcript }
         timestampedTranscript = ""
         assistantNames = draft.personNames
@@ -4380,10 +5132,8 @@ class RemoteSttActivity : AppCompatActivity() {
     private fun updateBatchOptionVisibility() {
         if (batchOptionsRow == null) return
         val hasFiles = selectedItems.isNotEmpty()
-        val zipAllowed = selectedItems.size > 1 && !TranscriptionModelStore.selectedConfig().isGrokApi &&
-            !TranscriptionModelStore.selectedConfig().isMetamuseApi &&
-            !TranscriptionModelStore.selectedConfig().isAlibabaApi &&
-            !TranscriptionModelStore.selectedConfig().isGeminiApi
+        val zipAllowed = selectedItems.size > 1 && transcriptionMode &&
+            currentSttState().batchIds.singleOrNull()?.let { TranscriptionModelStore.exactConfig(it) }?.let(::supportsBatchZip) == true
         batchOptionsRow?.visibility = if (hasFiles) View.VISIBLE else View.GONE
         checkboxSendZip?.visibility = if (zipAllowed) View.VISIBLE else View.GONE
         if (!zipAllowed && checkboxSendZip?.isChecked == true) checkboxSendZip?.isChecked = false
@@ -4451,7 +5201,7 @@ class RemoteSttActivity : AppCompatActivity() {
 
     private fun updateAdvancedInfo() {
         if (!::advancedModel.isInitialized) return
-        advancedModel.text = "Modelo: ${TranscriptionModelStore.selectedConfig().modelName}"
+        advancedModel.text = "Modelo: ${optionsRemoteConfig()?.modelName ?: "local ou indisponível"}"
     }
 
     private fun showSinglePreview(item: MediaItem?) {
@@ -4529,7 +5279,594 @@ class RemoteSttActivity : AppCompatActivity() {
         }
     }
 
-    private fun startServerTranscription() {
+    // ------------------------------------------------------------- lote A×M (§8)
+
+    /** Marcadores rapidos de instalacao (sem hash de GB na UI). */
+    private fun quickInstalledModelIds(): Set<String> {
+        val runtime = LocalAsrHost.runtime(this)
+        fun marker(blockId: String, vararg files: String): Boolean {
+            val dir = runtime.installedBlockDir(blockId)
+            return File(dir, ".asr-valid").isFile && files.all { File(dir, it).isFile }
+        }
+        val runtimeAbis = listOf("arm64-v8a", "x86_64").filter { abi ->
+            marker("sherpa-runtime-$abi", "libsherpa-onnx-jni.so")
+        }
+        val installedBlocks = mutableSetOf<String>()
+        if (marker("qualcomm-common", "decoder.onnx", "decoder.data", "joint.onnx", "joint.data", "especiais.txt", "vocab.txt")) installedBlocks += "qualcomm-common"
+        if (marker("qualcomm-cpu", "encoder.onnx") &&
+            marker("qualcomm-cpu", "encoder.data")) {
+            installedBlocks += "qualcomm-cpu"
+        }
+        if (marker("qualcomm-npu", "encoder_ctx.onnx") &&
+            marker("qualcomm-npu", "encoder_ctx_qnn.bin")) {
+            installedBlocks += "qualcomm-npu"
+        }
+        if (marker("tagarela", "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt")) installedBlocks += "tagarela"
+        if (marker("nemotron-common", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt")) installedBlocks += "nemotron-common"
+        if (marker("nemotron-320ms", "encoder.int8.onnx")) installedBlocks += "nemotron-320ms"
+        if (marker("nemotron-560ms", "encoder.int8.onnx")) installedBlocks += "nemotron-560ms"
+        if (marker("nemotron-1120ms", "encoder.int8.onnx")) installedBlocks += "nemotron-1120ms"
+        installedBlocks += runtimeAbis.map { abi -> "sherpa-runtime-$abi" }
+        val currentAbi = LocalAsrEngines.abi()
+        return SttRoutePolicy.quickInstalledModelIds(
+            abi = currentAbi,
+            sherpaRuntimeReady = "sherpa-runtime-$currentAbi" in installedBlocks,
+            qualcommBackend = LocalAsrSettings.qualcommBackend(),
+            installedBlocks = installedBlocks
+        )
+    }
+
+    /** Modelos elegiveis no lote, na ordem do catalogo (locais prontos, depois remotos). */
+    private fun availableBatchModels(): List<SttBatchPlan.BatchModel> {
+        val installed = quickInstalledModelIds()
+        val locals = SttRoutePolicy.eligibleOffline(installed).map { descriptor ->
+            SttBatchPlan.BatchModel(
+                routeId = descriptor.id,
+                modelId = descriptor.id,
+                title = descriptor.title,
+                isLocal = true,
+                backend = LocalAsrSettings.qualcommBackend()
+            )
+        }
+        val remotes = TranscriptionModelStore.remoteDescriptors().map { descriptor ->
+            SttBatchPlan.BatchModel(
+                routeId = descriptor.id,
+                modelId = descriptor.id,
+                title = descriptor.title,
+                isLocal = false
+            )
+        }
+        return locals + remotes
+    }
+
+    private fun executableBatchIds(): List<String> {
+        val available = availableBatchModels().map { it.routeId }.toSet()
+        return SttRoutePolicy.batchExecutableIds(currentSttState().batchIds, available)
+    }
+
+    private fun refreshBatchModelsButton() {
+        val button = batchModelsButton ?: run {
+            batchModelsButton = findViewById<Button>(R.id.button_batch_models)
+            batchModelsButton
+        } ?: return
+        button.text = "Modelos: ${executableBatchIds().size} ▾"
+    }
+
+    private fun showBatchModelsDialog() {
+        val available = availableBatchModels()
+        val availableIds = available.map { it.routeId }.toSet()
+        val persistedIds = currentSttState().batchIds.distinct()
+        val unavailablePersistedIds = persistedIds.filter { it !in availableIds }
+        val checked = SttRoutePolicy.batchExecutableIds(persistedIds, availableIds).toMutableSet()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 0)
+        }
+        val scroll = ScrollView(this)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(list)
+        container.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+        if (available.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "Nenhum modelo disponível. Instale um modelo local ou configure uma chave de API."
+                setTextColor(Color.WHITE)
+            })
+        }
+        val checkboxes = mutableMapOf<String, android.widget.CheckBox>()
+        for (model in available) {
+            val label = if (model.isLocal && model.modelId == LocalAsrCatalog.QUALCOMM_ID) {
+                "${model.title} · ${if (LocalAsrSettings.qualcommBackend() == "npu") "NPU" else "CPU"}"
+            } else {
+                model.title
+            }
+            val check = android.widget.CheckBox(this).apply {
+                text = label
+                isChecked = model.routeId in checked
+                setTextColor(Color.WHITE)
+                setOnCheckedChangeListener { _, isChecked ->
+                    if (isChecked) checked += model.routeId else checked -= model.routeId
+                    val ordered = available
+                        .filter { it.routeId in checked }
+                        .map { it.routeId }
+                    LocalAsrSettings.setBatchIds((ordered + unavailablePersistedIds).distinct())
+                    refreshBatchModelsButton()
+                }
+            }
+            checkboxes[model.routeId] = check
+            list.addView(check)
+        }
+        val remotesChecked = available.filter { !it.isLocal && it.routeId in checked }
+        if (remotesChecked.isNotEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "Os arquivos também serão enviados a: " +
+                    remotesChecked.joinToString(", ") { it.title }
+                setTextColor(Color.YELLOW)
+                setPadding(0, 16, 0, 0)
+            })
+        }
+        val serialCheck = android.widget.CheckBox(this).apply {
+            text = "Um por vez"
+            isChecked = LocalAsrSettings.batchSerial()
+            setTextColor(Color.WHITE)
+            setOnCheckedChangeListener { _, isChecked ->
+                LocalAsrSettings.setBatchSerial(isChecked)
+            }
+        }
+        container.addView(serialCheck)
+        AlertDialog.Builder(this)
+            .setTitle("Modelos para os arquivos")
+            .setView(container)
+            .setPositiveButton("Concluído") { _, _ -> refreshBatchModelsButton() }
+            .setNegativeButton("Configurar…") { _, _ ->
+                val offlineModel = available.firstOrNull {
+                    it.isLocal && it.routeId in checked
+                }
+                if (offlineModel != null) {
+                    showOfflineThreadsDialog(offlineModel.modelId)
+                } else {
+                    Toast.makeText(this, "Marque um modelo local para configurar.", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .show()
+    }
+
+    private fun showOfflineThreadsDialog(modelId: String) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 32, 48, 0)
+        }
+        val backend = LocalAsrSettings.qualcommBackend()
+        val input = EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            val stored = if (modelId == LocalAsrCatalog.TAGARELA_ID) {
+                LocalAsrSettings.tagarelaThreads()
+            } else {
+                LocalAsrSettings.qualcommThreads()
+            }
+            setText(stored.toString())
+            if (modelId == LocalAsrCatalog.QUALCOMM_ID && backend == "npu") {
+                hint = "Threads da CPU"
+            }
+        }
+        val warning = TextView(this).apply {
+            setBackgroundColor(0xFFD54F.toInt())
+            setTextColor(Color.BLACK)
+            setPadding(16, 16, 16, 16)
+            visibility = View.GONE
+        }
+        input.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
+                val parsed = LocalAsrSettings.parseThreads(s?.toString().orEmpty())
+                val cores = LocalAsrSettings.cores()
+                if (parsed != null && LocalAsrSettings.needsThreadWarning(parsed, cores)) {
+                    warning.text = LocalAsrSettings.threadWarningText(cores)
+                    warning.visibility = View.VISIBLE
+                } else {
+                    warning.visibility = View.GONE
+                }
+            }
+
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+        })
+        container.addView(TextView(this).apply {
+            text = if (modelId == LocalAsrCatalog.QUALCOMM_ID && backend == "npu") {
+                "Threads da CPU:"
+            } else {
+                "Threads:"
+            }
+            setTextColor(Color.WHITE)
+        })
+        container.addView(input)
+        container.addView(warning)
+        AlertDialog.Builder(this)
+            .setTitle("Threads")
+            .setView(container)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Salvar", null)
+            .create()
+            .also { dialog ->
+                dialog.setOnShowListener {
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                        val parsed = LocalAsrSettings.parseThreads(input.text?.toString().orEmpty())
+                        if (parsed == null) {
+                            input.error = "Use um inteiro de 1 a 64"
+                        } else {
+                            val saved = if (modelId == LocalAsrCatalog.TAGARELA_ID) {
+                                LocalAsrSettings.setTagarelaThreads(parsed)
+                            } else {
+                                LocalAsrSettings.setQualcommThreads(parsed)
+                            }
+                            if (saved) dialog.dismiss()
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun sanitizeFailureDetail(message: String?): String =
+        message.orEmpty().replace(Regex("[\\r\\n]+"), " ").take(240)
+            .ifBlank { "falha" }
+
+    /**
+     * Despacha o lote A×M. Retorna false apenas para cair no fluxo legado ZIP
+     * (um unico modelo remoto, o mesmo do branco, com a opcao ZIP marcada).
+     */
+    private fun startBatchTranscription(items: List<MediaItem>): Boolean {
+        val requested = executableBatchIds()
+        if (requested.isEmpty()) {
+            status.text = "Selecione ao menos um modelo em Modelos antes de transcrever. " +
+                "Apenas converter e Apenas VAD não exigem modelo."
+            return true
+        }
+        val available = availableBatchModels()
+        val models = available.filter { it.routeId in requested }
+        if (models.isEmpty()) {
+            status.text = "Nenhum dos modelos marcados está disponível. Revise em Modelos."
+            return true
+        }
+        val sendZip = checkboxSendZip?.isChecked == true && items.size > 1
+        val remoteConfigs = models.filterNot { it.isLocal }.associate { model ->
+            model.routeId to TranscriptionModelStore.exactConfig(model.routeId)
+        }
+        val zipConfig = if (SttBatchRunner.zipAllowed(models)) remoteConfigs[models.single().routeId] else null
+        if (sendZip && zipConfig?.let(::supportsBatchZip) == true) {
+            startServerTranscription(zipConfig)
+            return true
+        }
+        val serial = LocalAsrSettings.batchSerial()
+        val remoteOptions = remoteConfigs.mapValues { (_, config) -> config?.let { captureOptions(it) } }
+        val localOptions = LocalOptions()
+        val mixed = models.any { it.isLocal } && models.any { !it.isLocal }
+        if (mixed) {
+            val remoteNames = models.filter { !it.isLocal }.joinToString(", ") { it.title }
+            AlertDialog.Builder(this)
+                .setTitle("Modelos selecionados")
+                .setMessage("Os arquivos também serão enviados a: $remoteNames\n\nContinuar?")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Continuar") { _, _ ->
+                    runBatchTranscription(items, models, remoteConfigs, remoteOptions, serial, localOptions)
+                }
+                .show()
+            return true
+        }
+        runBatchTranscription(items, models, remoteConfigs, remoteOptions, serial, localOptions)
+        return true
+    }
+
+    private fun runBatchTranscription(
+        items: List<MediaItem>,
+        models: List<SttBatchPlan.BatchModel>,
+        remoteConfigs: Map<String, TranscriptionModelStore.Config?>,
+        remoteOptions: Map<String, RequestOptions?>,
+        serial: Boolean,
+        localOptions: LocalOptions
+    ) {
+        val generation = ++batchGeneration
+        val plan = SttRunPlan.capture(
+            generation = generation.toLong(),
+            whiteId = currentSttState().restId,
+            redId = currentSttState().streamId,
+            batchIds = models.map { it.routeId },
+            language = "pt-BR",
+            diarization = checkboxLiveDiarize.isChecked && checkboxLiveDiarize.isEnabled,
+            keywords = activeSttKeywords().joinToString(", ")
+        )
+        wasDiarizationRequested = plan.diarization
+        val prepareMode = (if (whiteMicSelection) PrepareMode.ORIGINAL else selectedPrepareMode)
+            ?: PrepareMode.ORIGINAL
+        val snapshotTimelineStartMs = if (items.size == 1) timeline?.getStartMs() ?: 0L else 0L
+        val snapshotTimelineEndMs = if (items.size == 1) {
+            timeline?.getEndMs() ?: items.firstOrNull()?.durationMs?.coerceAtLeast(1L) ?: 0L
+        } else {
+            0L
+        }
+        val snapshotVadMode = selectedVadMode
+        val snapshotVadLevel = selectedVadLevel
+        clearOutputResult()
+        setProcessing(true)
+        grokBatchMetrics = GrokSttRequestPolicy.Metrics()
+        val startedAt = SystemClock.elapsedRealtime()
+        val terminalLines = newTerminalSession(
+            "$ stt-lote --modelos ${models.joinToString(",") { it.routeId }}"
+        )
+        val logLines = StringBuilder()
+        val vadStats = VadRunStats()
+        val runTimings = MutableTranscriptionRunTimings()
+        val serverStartedAt = AtomicLong(0L)
+        val serverFinishedAt = AtomicLong(0L)
+        val doneCells = java.util.concurrent.atomic.AtomicInteger(0)
+        val totalCells = items.size * models.size
+
+        Thread {
+            var sessionDir: File? = null
+            val preparedCache = SttBatchRunner.Preparation<Int, PreparedUpload>()
+            val localWavCache = SttBatchRunner.Preparation<Int, File>()
+            try {
+                sessionDir = createSessionDir()
+                val transcriptionDir = File(sessionDir, "Transcricoes").apply { mkdirs() }
+                val tempDir = File(cacheDir, "asr_batch_temp_${System.currentTimeMillis()}")
+                    .apply { mkdirs() }
+                appendTerminal(terminalLines, "output: ${sessionDir.absolutePath}")
+                TranscriptionReport.appendLog(logLines, "Pasta de saída: ${sessionDir.absolutePath}")
+                TranscriptionReport.appendLog(logLines, "Arquivos: ${items.size}")
+                TranscriptionReport.appendLog(logLines, "Modelos: ${models.joinToString(", ") { it.title }}")
+
+                fun preparedFor(index: Int): PreparedUpload = preparedCache.get(index, { cancelRequested }) {
+                    prepareUploadTask(
+                        items, prepareMode, tempDir, terminalLines, index, items[index],
+                        vadStats, runTimings,
+                        applyVad = snapshotVadMode != LocalVad.Mode.NONE,
+                        useTimeline = true,
+                        timelineStartMs = snapshotTimelineStartMs,
+                        timelineEndMs = snapshotTimelineEndMs,
+                        vadMode = snapshotVadMode,
+                        vadLevel = snapshotVadLevel
+                    ).call()
+                }
+
+                fun localWavFor(index: Int): File = localWavCache.get(index, { cancelRequested }) {
+                    val prepared = preparedFor(index)
+                    val source = prepared.uploadFile.file
+                    val isWav16Mono = LocalAsrPcm.readyForInference(source)
+                    val wav = if (isWav16Mono) {
+                        source
+                    } else {
+                        val out = File(
+                            tempDir,
+                            "local_${prepared.index}_${TranscriptionReport.safeBaseName(items[index].name)}.wav"
+                        )
+                        convertToReadyWav(
+                            source, out, items[index].name,
+                            0L, maxOf(1L, prepared.durationMs), terminalLines
+                        )
+                        out
+                    }
+                    check(LocalAsrPcm.readyForInference(wav)) { "Esperado WAV PCM16 mono 16 kHz" }
+                    wav
+                }
+
+                val factory = SttBatchRunner.ColumnFactory { model ->
+                    if (model.isLocal) {
+                        val engine = openOffline(applicationContext, model.modelId, localOptions.copy(backend = model.backend))
+                        object : SttBatchRunner.ColumnSession {
+                            override fun transcribe(
+                                inputIndex: Int, cancel: () -> Boolean
+                            ): SttBatchPlan.CellResult {
+                                val wav = try {
+                                    localWavFor(inputIndex)
+                                } catch (error: Exception) {
+                                    return SttBatchPlan.CellResult.Failure(
+                                        sanitizeFailureDetail(error.message)
+                                    )
+                                }
+                                if (cancel()) return SttBatchPlan.CellResult.Pending
+                                val outcome = engine.transcribe(wav, cancel) { }
+                                return when (outcome.status) {
+                                    TranscriptionOutcome.Status.SUCCESS ->
+                                        SttBatchPlan.CellResult.Success(outcome.text, 0L)
+                                    TranscriptionOutcome.Status.NO_SPEECH ->
+                                        SttBatchPlan.CellResult.Success("", 0L)
+                                    TranscriptionOutcome.Status.CANCELLED ->
+                                        SttBatchPlan.CellResult.Failure("cancelado")
+                                    TranscriptionOutcome.Status.FAILURE ->
+                                        SttBatchPlan.CellResult.Failure(
+                                            sanitizeFailureDetail(outcome.message)
+                                        )
+                                }
+                            }
+
+                            override fun close() = engine.close()
+                        }
+                    } else {
+                        val config = remoteConfigs[model.routeId]
+                            ?: error("Modelo indisponível: ${model.routeId}")
+                        object : SttBatchRunner.ColumnSession {
+                            override fun transcribe(
+                                inputIndex: Int, cancel: () -> Boolean
+                            ): SttBatchPlan.CellResult {
+                                if (cancel()) {
+                                    return SttBatchPlan.CellResult.Failure("cancelado")
+                                }
+                                return try {
+                                    val prepared = preparedFor(inputIndex)
+                                    val result = sendSingleToServer(
+                                        prepared, items.size, terminalLines,
+                                        serverStartedAt, serverFinishedAt, runTimings, config, checkNotNull(remoteOptions[model.routeId])
+                                    )
+                                    SttBatchPlan.CellResult.Success(
+                                        result.text,
+                                        prepared.uploadFile.file.length(),
+                                        prepared.uploadFile.file.name
+                                    )
+                                } catch (error: Exception) {
+                                    SttBatchPlan.CellResult.Failure(
+                                        sanitizeFailureDetail(error.message)
+                                    )
+                                }
+                            }
+
+                            override fun close() = Unit
+                        }
+                    }
+                }
+
+                val runner = SttBatchRunner(
+                    columnFactory = factory,
+                    serial = serial,
+                    onRow = { index, label ->
+                        runOnUiThread {
+                            if (generation == batchGeneration && !isFinishing && !isDestroyed) {
+                                updateBatchProgressLine(index + 1, label)
+                            }
+                        }
+                    },
+                    onCell = { inputIndex, model, _ ->
+                        val done = doneCells.incrementAndGet()
+                        appendTerminal(
+                            terminalLines,
+                            "celula: ${items[inputIndex].name} × ${model.title} ($done/$totalCells)"
+                        )
+                        runOnUiThread {
+                            if (generation == batchGeneration && !isFinishing && !isDestroyed) {
+                                status.text = "Transcrevendo $done/$totalCells"
+
+                                updateTerminalText(terminalLines)
+                            }
+                        }
+                    }
+                )
+                val results = runner.run(
+                    runId = "batch-$generation",
+                    inputs = items.map { it.name },
+                    models = models,
+                    cancel = { cancelRequested }
+                )
+
+                val finalText = results.exportText(transcriptionDir)
+
+                val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+                val htmlJobs = results.toHtmlJobs()
+                val vadSnapshot = vadStats.snapshot()
+                val statsInput = SttBatchHtml.BatchStatsInput(
+                    method = "Requisições individuais",
+                    fileCount = items.size,
+                    modeLabel = prepareMode.label,
+                    serverLabel = models.firstOrNull()?.title ?: "",
+                    modelLabels = models.map { it.title },
+                    multiModel = models.size > 1,
+                    parallelRequests = if (serial) 1 else 2,
+                    totalSentBytes = results.totalSentBytes(),
+                    vadSpeechText = vadSnapshot?.let { "VAD" },
+                    vadInputText = vadSnapshot?.beforeBytes?.let { DownloadSizeFormat.legivel(it) },
+                    vadOutputText = vadSnapshot?.afterBytes?.let { DownloadSizeFormat.legivel(it) },
+                    vadReductionText = vadSnapshot?.let { snap ->
+                        if (snap.beforeBytes > 0) {
+                            String.format(
+                                Locale.US, "%.1f%%",
+                                maxOf(0.0, (1.0 - snap.afterBytes.toDouble() / snap.beforeBytes) * 100.0)
+                            )
+                        } else {
+                            ""
+                        }
+                    },
+                    vadProcessingText = vadSnapshot?.elapsedMs?.let { formatElapsedCompact(it) },
+                    validCount = results.validRowCount(),
+                    problemCount = htmlJobs.size - results.validRowCount(),
+                    elapsedText = formatElapsedCompact(elapsedMs)
+                )
+                val (mainHtml, problemsHtml) = SttBatchHtml.buildDocuments(
+                    htmlJobs,
+                    models.map { it.title },
+                    SttBatchHtml.buildStats(statsInput)
+                )
+                val txtFile = File(sessionDir, "transcricoes.txt")
+                val htmlFile = File(sessionDir, "transcricoes.html")
+                val problemsFile = File(sessionDir, "transcricoes_com_problemas.html")
+                val logFile = File(sessionDir, "log.txt")
+                val terminalFile = File(sessionDir, "terminal.txt")
+                txtFile.writeText(finalText, Charsets.UTF_8)
+                htmlFile.writeText(mainHtml, Charsets.UTF_8)
+                problemsFile.writeText(problemsHtml, Charsets.UTF_8)
+                val report = "Lote concluído: ${results.validRowCount()}/${htmlJobs.size} arquivo(s) na tabela" +
+                    " · ${formatElapsedCompact(elapsedMs)}"
+                TranscriptionReport.appendLog(logLines, report)
+                logFile.writeText(logLines.toString(), Charsets.UTF_8)
+                terminalFile.writeText(snapshotText(terminalLines), Charsets.UTF_8)
+                appendTerminal(terminalLines, report)
+                tempDir.deleteRecursively()
+
+                runOnUiThread {
+                    if (generation != batchGeneration || isFinishing || isDestroyed) {
+                        return@runOnUiThread
+                    }
+                    lastSession = OutputSession(sessionDir, txtFile, htmlFile, logFile, terminalFile)
+                    status.text = if (cancelRequested) "Transcrição cancelada (parcial)." else report
+                    outputFileName?.visibility = View.GONE
+                    outputActions?.visibility = View.VISIBLE
+                    buttonOutputFolder?.visibility = View.GONE
+                    if (!whiteMicSelection) results.singleText()?.let { text ->
+                        storeReceivedTranscription(text, "")
+                        liveTranscriptTextView.visibility = View.VISIBLE
+                    }
+                    updateTerminalText(terminalLines)
+                    applyToolModeVisibility()
+                    setProcessing(false)
+                    serverScroll.post { serverScroll.fullScroll(View.FOCUS_DOWN) }
+                }
+            } catch (error: CancellationException) {
+                val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+                appendTerminal(terminalLines, "CANCELADO: transcrição cancelada pelo usuário")
+                sessionDir?.let {
+                    writeFailureFiles(it, terminalLines, logLines, "Cancelado após ${formatElapsedCompact(elapsedMs)}")
+                }
+                runOnUiThread {
+                    if (generation == batchGeneration && !isFinishing && !isDestroyed) {
+                        status.text = "Transcrição cancelada."
+                        setProcessing(false)
+                        updateTerminalText(terminalLines)
+                    }
+                }
+            } catch (error: Throwable) {
+                Log.e(TAG, "Batch transcription failed", error)
+                val message = error.message ?: "falha inesperada"
+                appendTerminal(terminalLines, "ERROR: $message")
+                sessionDir?.let {
+                    writeFailureFiles(it, terminalLines, logLines, "Erro: $message")
+                }
+                runOnUiThread {
+                    if (generation == batchGeneration && !isFinishing && !isDestroyed) {
+                        status.text = "Erro: $message"
+                        setProcessing(false)
+                        updateTerminalText(terminalLines)
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun openOffline(app: android.content.Context, modelId: String, options: LocalOptions): OfflineEngine {
+        val packageId = when (modelId) {
+            LocalAsrCatalog.QUALCOMM_ID -> "qualcomm-${options.backend}"
+            LocalAsrCatalog.TAGARELA_ID -> "tagarela"
+            else -> error("Modelo offline desconhecido: $modelId")
+        }
+        check(LocalAsrHost.installer(app).packageInstalled(packageId, LocalAsrHost.manifest(app))) {
+            "Pacote indisponível: $packageId. Instale ou repare o modelo selecionado."
+        }
+        val runtime = LocalAsrHost.runtime(app)
+        return if (modelId == LocalAsrCatalog.QUALCOMM_ID) {
+            LocalAsrEngines.createQualcomm(app, runtime, options.backend, options.qThreads, cores = options.cores)
+        } else LocalAsrEngines.createTagarela(runtime, options.tagThreads)
+    }
+
+    private fun supportsBatchZip(config: TranscriptionModelStore.Config): Boolean =
+        config.name == TranscriptionModelStore.SERVER_NAME
+
+    private fun startServerTranscription(zipConfig: TranscriptionModelStore.Config? = null) {
         val whiteRecording = whiteMicSelection
         wasDiarizationRequested = checkboxLiveDiarize.isChecked && checkboxLiveDiarize.isEnabled
         if (whiteRecording) {
@@ -4554,27 +5891,13 @@ class RemoteSttActivity : AppCompatActivity() {
             status.text = "Escolha um VAD antes de usar Apenas VAD."
             return
         }
-        if (!onlyConvert && !onlyVad && serverBaseUrl.isBlank() && !TranscriptionModelStore.selectedConfig().isGrokApi &&
-            !TranscriptionModelStore.selectedConfig().isMetamuseApi &&
-            !TranscriptionModelStore.selectedConfig().isAlibabaApi &&
-            !TranscriptionModelStore.selectedConfig().isGeminiApi) {
-            status.text = "Informe e teste o IP do servidor."
-            return
+        if (zipConfig == null && !whiteRecording && transcriptionMode && !onlyConvert && !onlyVad) {
+            if (startBatchTranscription(items)) return
         }
-        if (!onlyConvert && !onlyVad && TranscriptionModelStore.selectedConfig().isGeminiApi && !GrokApiSettings.hasGoogleAiStudioApiKey()) {
-            status.text = "Insira a chave API do Google AI Studio nas configurações."
-            return
-        }
-        if (!onlyConvert && !onlyVad && TranscriptionModelStore.selectedConfig().isGrokApi && !GrokApiSettings.hasApiKey()) {
-            status.text = "Insira a chave API do Grok nas configurações."
-            return
-        }
-        if (!onlyConvert && !onlyVad && TranscriptionModelStore.selectedConfig().isAlibabaApi && !GrokApiSettings.hasAlibabaApiKey()) {
-            status.text = "Insira a chave API do Alibaba Cloud nas configurações."
-            return
-        }
-        if (!onlyConvert && !onlyVad && TranscriptionModelStore.selectedConfig().isMetamuseApi && !GrokApiSettings.hasMetamuseApiKey()) {
-            status.text = "Insira a chave API do Muse Voice nas configurações."
+        val routeConfig = if (whiteRecording) whiteRemoteConfig else zipConfig
+        val routeOptions = if (whiteRecording) whiteOptions else zipConfig?.let { captureOptions(it) }
+        if (!onlyConvert && !onlyVad && routeConfig == null) {
+            status.text = "Rota remota indisponível."
             return
         }
         val prepareMode = (if (whiteRecording) PrepareMode.ORIGINAL else selectedPrepareMode) ?: run {
@@ -4594,7 +5917,7 @@ class RemoteSttActivity : AppCompatActivity() {
         grokBatchMetrics = GrokSttRequestPolicy.Metrics()
         val startedAt = SystemClock.elapsedRealtime()
         val terminalLines = newTerminalSession(
-            "$ stt-remoto --server ${TranscriptionModelStore.selectedConfig().url} --endpoint /transcribe"
+            "$ stt-remoto --server ${routeConfig?.url.orEmpty()} --endpoint /transcribe"
         )
         val logLines = StringBuilder()
         val results = mutableListOf<TranscriptionResult>()
@@ -4612,7 +5935,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 val tempDir = File(cacheDir, "granite_speech_temp_${System.currentTimeMillis()}").apply { mkdirs() }
                 appendTerminal(terminalLines, "output: ${sessionDir.absolutePath}")
                 appendTerminal(terminalLines, "temporários: ${tempDir.absolutePath}")
-                TranscriptionReport.appendLog(logLines, "Servidor: ${TranscriptionModelStore.selectedConfig().url}")
+                TranscriptionReport.appendLog(logLines, "Servidor: ${routeConfig?.url.orEmpty()}")
                 TranscriptionReport.appendLog(logLines, "Pasta de saída: ${sessionDir.absolutePath}")
                 TranscriptionReport.appendLog(logLines, "Pasta temporária: ${tempDir.absolutePath}")
                 TranscriptionReport.appendLog(logLines, "Arquivos: ${items.size}")
@@ -4661,7 +5984,7 @@ class RemoteSttActivity : AppCompatActivity() {
                             uploadCompletion!!.submit(
                                 uploadTask(
                                     prepared, items.size, transcriptionDir, terminalLines,
-                                    serverStartedAt, serverFinishedAt, runTimings
+                                    serverStartedAt, serverFinishedAt, runTimings, checkNotNull(routeConfig), checkNotNull(routeOptions)
                                 )
                             )
                             submittedUploads++
@@ -4679,7 +6002,7 @@ class RemoteSttActivity : AppCompatActivity() {
                         results += sendZipBatchToServer(
                             preparedUploads.sortedBy { it.index }, transcriptionDir, tempDir,
                             terminalLines, serverStartedAt, serverFinishedAt, selectedZipLevel,
-                            timings = runTimings
+                            timings = runTimings, config = checkNotNull(routeConfig), options = checkNotNull(routeOptions)
                         )
                     } else {
                         repeat(submittedUploads) {
@@ -4701,7 +6024,42 @@ class RemoteSttActivity : AppCompatActivity() {
                 val logFile = File(sessionDir, "log.txt")
                 val terminalFile = File(sessionDir, "terminal.txt")
                 txtFile.writeText(finalText, Charsets.UTF_8)
-                htmlFile.writeText(TranscriptionReport.buildHtml(orderedResults.map { TranscriptionReport.Row(it.fileName, it.text) }), Charsets.UTF_8)
+                if (transcriptionMode && !whiteRecording) {
+                    // Ferramenta Transcrição: HTML identico ao Windows (§8.2),
+                    // inclusive no caminho legado ZIP de um unico modelo remoto.
+                    val legacyJobs = orderedResults.map { result ->
+                        SttBatchPlan.HtmlJob(
+                            originalName = result.fileName,
+                            sentName = result.fileName,
+                            cells = listOf(SttBatchPlan.HtmlCell(text = result.text))
+                        )
+                    }
+                    val legacyValid = legacyJobs.count { job ->
+                        SttBatchPlan.problemReason(job.cells.single(), job.sentName).isEmpty()
+                    }
+                    val legacyStats = SttBatchHtml.buildStats(
+                        SttBatchHtml.BatchStatsInput(
+                            method = "ZIP",
+                            fileCount = items.size,
+                            modeLabel = prepareMode.label,
+                            serverLabel = checkNotNull(routeConfig).name,
+                            zipLevel = selectedZipLevel.toString(),
+                            validCount = legacyValid,
+                            problemCount = legacyJobs.size - legacyValid,
+                            elapsedText = formatElapsedCompact(elapsedMs)
+                        )
+                    )
+                    val (legacyMain, legacyProblems) = SttBatchHtml.buildDocuments(
+                        legacyJobs,
+                        listOf(checkNotNull(routeConfig).name),
+                        legacyStats
+                    )
+                    htmlFile.writeText(legacyMain, Charsets.UTF_8)
+                    File(sessionDir, "transcricoes_com_problemas.html")
+                        .writeText(legacyProblems, Charsets.UTF_8)
+                } else {
+                    htmlFile.writeText(TranscriptionReport.buildHtml(orderedResults.map { TranscriptionReport.Row(it.fileName, it.text) }), Charsets.UTF_8)
+                }
                 val serverElapsedMs = calculateServerElapsedMs(serverStartedAt, serverFinishedAt)
                 val firstRequestMs = serverStartedAt.get()
                     .takeIf { it > 0L }
@@ -4893,7 +6251,9 @@ class RemoteSttActivity : AppCompatActivity() {
         terminalLines: StringBuilder,
         serverStartedAt: AtomicLong,
         serverFinishedAt: AtomicLong,
-        timings: MutableTranscriptionRunTimings
+        timings: MutableTranscriptionRunTimings,
+        config: TranscriptionModelStore.Config,
+        options: RequestOptions
     ): Callable<TranscriptionResult> {
         return Callable {
             ensureNotCancelled()
@@ -4908,7 +6268,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 updateTerminalText(terminalLines)
             }
 
-            val result = sendSingleToServer(prepared, itemCount, terminalLines, serverStartedAt, serverFinishedAt, timings)
+            val result = sendSingleToServer(prepared, itemCount, terminalLines, serverStartedAt, serverFinishedAt, timings, config, options)
             if (result.text.isBlank()) {
                 appendTerminal(terminalLines, "transcrição vazia em ${result.fileName}")
                 throw IllegalStateException("transcrição vazia em ${result.fileName}")
@@ -4966,9 +6326,10 @@ class RemoteSttActivity : AppCompatActivity() {
         serverStartedAt: AtomicLong,
         serverFinishedAt: AtomicLong,
         compressionLevel: Int,
-        timings: MutableTranscriptionRunTimings? = null
+        timings: MutableTranscriptionRunTimings? = null,
+        config: TranscriptionModelStore.Config,
+        options: RequestOptions
     ): List<TranscriptionResult> {
-        val config = TranscriptionModelStore.selectedConfig()
         if (config.isGrokApi) throw IllegalStateException("Envio ZIP não está disponível para o Grok STT.")
         if (config.isMetamuseApi) throw IllegalStateException("Envio ZIP não está disponível para o Muse Voice.")
         if (config.isGeminiApi) throw IllegalStateException("Envio ZIP não está disponível para Gemini Transcribe.")
@@ -5015,7 +6376,7 @@ class RemoteSttActivity : AppCompatActivity() {
             } else {
                 LocalServerEngine.GRANITE
             },
-            language = SttLanguageSettings.nemotronLanguageParam()
+            language = options.nemotron
         )
         val requestBody = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
@@ -5086,29 +6447,33 @@ class RemoteSttActivity : AppCompatActivity() {
         terminalLines: StringBuilder,
         serverStartedAt: AtomicLong,
         serverFinishedAt: AtomicLong,
-        timings: MutableTranscriptionRunTimings
+        timings: MutableTranscriptionRunTimings,
+        config: TranscriptionModelStore.Config,
+        options: RequestOptions
     ): TranscriptionResult {
-        val config = TranscriptionModelStore.selectedConfig()
+        val action = SttRunPlan.RemoteAction(config, options, TranscriptionModelStore::readConfigs, ::routeAuthorized)
         // A decisão sync/async usa a duração REAL do arquivo preparado (medida
         // pelo ffprobe), não o metadata do item — que pode divergir em alguns
         // codecs (ex.: .opus do WhatsApp) e enviaria curto como async.
-        val audioDurationMs = probeDurationMs(prepared.uploadFile.file)
-            ?: prepared.item.durationMs
-        val result = if (config.isAssemblyaiApi &&
-            AssemblyAiAsyncFlow.shouldUseAsync(audioDurationMs)
-        ) {
-            // A Sync API da AssemblyAI aceita até 2 minutos: arquivos maiores
-            // vão para o fluxo assíncrono (upload + submit + polling a cada 3s).
-            sendAssemblyaiAsyncTranscription(prepared, terminalLines)
-        } else {
-            sendBatchToServerOnce(
-                preparedUploads = listOf(prepared),
-                terminalLines = terminalLines,
-                config = config,
-                serverStartedAt = serverStartedAt,
-                serverFinishedAt = serverFinishedAt,
-                timings = timings
-            ).firstOrNull() ?: TranscriptionResult(prepared.index, prepared.item.name, "")
+        val audioDurationMs = AssemblyAiAsyncFlow.effectiveDurationMs(
+            probeDurationMs(prepared.uploadFile.file),
+            prepared.item.durationMs
+        )
+        val result = action.dispatch { admitted, frozen ->
+            ensureNotCancelled()
+            if (admitted.isAssemblyaiApi && AssemblyAiAsyncFlow.shouldUseAsync(audioDurationMs)) {
+                sendAssemblyaiAsyncTranscription(prepared, terminalLines, frozen)
+            } else {
+                sendBatchToServerOnce(
+                    preparedUploads = listOf(prepared),
+                    terminalLines = terminalLines,
+                    config = admitted,
+                    options = frozen,
+                    serverStartedAt = serverStartedAt,
+                    serverFinishedAt = serverFinishedAt,
+                    timings = timings
+                ).firstOrNull() ?: TranscriptionResult(prepared.index, prepared.item.name, "")
+            }
         }
         return result.copy(index = prepared.index, fileName = prepared.item.name)
     }
@@ -5117,10 +6482,11 @@ class RemoteSttActivity : AppCompatActivity() {
      *  a cada 3 segundos), usado quando o áudio tem 2 minutos ou mais. */
     private fun sendAssemblyaiAsyncTranscription(
         prepared: PreparedUpload,
-        terminalLines: StringBuilder
+        terminalLines: StringBuilder,
+        options: RequestOptions
     ): TranscriptionResult {
         val uploadFile = prepared.uploadFile
-        val apiKey = GrokApiSettings.assemblyaiApiKey()
+        val apiKey = SttRunPlan.checkedKey(options.credentialFingerprint, GrokApiSettings.assemblyaiApiKey())
         require(GrokApiSettings.isPlausibleAssemblyaiKey(apiKey)) {
             "A chave API da AssemblyAI salva nas configurações é inválida."
         }
@@ -5149,19 +6515,19 @@ class RemoteSttActivity : AppCompatActivity() {
         }
 
         // 2) Submissão assíncrona.
-        val (languageDetection, languageCode) = SttLanguageSettings.assemblyaiRestLanguage()
+        val (languageDetection, languageCode) = options.assemblyRest
         val params = JSONObject().apply {
             put("audio_url", uploadUrl)
             put("speech_models", JSONArray().put("universal-3-5-pro").put("universal-2"))
             // AssemblyAI: `keyterms_prompt` (array JSON com os termos).
-            val keywordTerms = SttKeywords.assemblyaiPrompt(activeSttKeywords())
+            val keywordTerms = SttKeywords.assemblyaiPrompt(options.keywords)
             if (keywordTerms.isNotEmpty()) {
                 put("keyterms_prompt", JSONArray().apply { keywordTerms.forEach { put(it) } })
             }
             if (languageDetection) put("language_detection", true)
             languageCode?.let { put("language_code", it) }
             val (speakerLabels, punctuate) =
-                SttDiarization.assemblyaiRest(checkboxLiveDiarize.isChecked)
+                SttDiarization.assemblyaiRest(options.diarize)
             if (speakerLabels) {
                 put("speaker_labels", true)
                 put("punctuate", true)
@@ -5267,6 +6633,7 @@ class RemoteSttActivity : AppCompatActivity() {
         preparedUploads: List<PreparedUpload>,
         terminalLines: StringBuilder,
         config: TranscriptionModelStore.Config,
+        options: RequestOptions,
         serverStartedAt: AtomicLong? = null,
         serverFinishedAt: AtomicLong? = null,
         timings: MutableTranscriptionRunTimings? = null
@@ -5274,43 +6641,43 @@ class RemoteSttActivity : AppCompatActivity() {
         ensureNotCancelled()
         if (config.isGrokApi) {
             return preparedUploads.sortedBy { it.index }.map { prepared ->
-                val text = sendGrokApiTranscription(prepared.uploadFile, terminalLines = terminalLines)
+                val text = sendGrokApiTranscription(prepared.uploadFile, options, terminalLines = terminalLines)
                 TranscriptionResult(prepared.index, prepared.item.name, text)
             }
         }
         if (config.isDeepgramApi) {
             return preparedUploads.sortedBy { it.index }.map { prepared ->
-                val text = sendDeepgramApiTranscription(prepared.uploadFile)
+                val text = sendDeepgramApiTranscription(prepared.uploadFile, options)
                 TranscriptionResult(prepared.index, prepared.item.name, text)
             }
         }
         if (config.isAssemblyaiApi) {
             return preparedUploads.sortedBy { it.index }.map { prepared ->
-                val text = sendAssemblyaiApiTranscription(prepared.uploadFile)
+                val text = sendAssemblyaiApiTranscription(prepared.uploadFile, options)
                 TranscriptionResult(prepared.index, prepared.item.name, text)
             }
         }
         if (config.isElevenlabsApi) {
             return preparedUploads.sortedBy { it.index }.map { prepared ->
-                val text = sendElevenlabsApiTranscription(prepared.uploadFile)
+                val text = sendElevenlabsApiTranscription(prepared.uploadFile, options)
                 TranscriptionResult(prepared.index, prepared.item.name, text)
             }
         }
         if (config.isMetamuseApi) {
             return preparedUploads.sortedBy { it.index }.map { prepared ->
-                val text = sendMetamuseApiTranscription(prepared.uploadFile)
+                val text = sendMetamuseApiTranscription(prepared.uploadFile, options)
                 TranscriptionResult(prepared.index, prepared.item.name, text)
             }
         }
         if (config.isGeminiApi) {
             return preparedUploads.sortedBy { it.index }.map { prepared ->
-                val text = sendGeminiApiTranscription(prepared.uploadFile, terminalLines = terminalLines)
+                val text = sendGeminiApiTranscription(prepared.uploadFile, options, terminalLines = terminalLines)
                 TranscriptionResult(prepared.index, prepared.item.name, text)
             }
         }
         if (config.isAlibabaApi) {
             return preparedUploads.sortedBy { it.index }.map { prepared ->
-                val text = sendAlibabaApiTranscription(prepared.uploadFile)
+                val text = sendAlibabaApiTranscription(prepared.uploadFile, options)
                 TranscriptionResult(prepared.index, prepared.item.name, text)
             }
         }
@@ -5324,7 +6691,7 @@ class RemoteSttActivity : AppCompatActivity() {
             } else {
                 LocalServerEngine.GRANITE
             },
-            language = SttLanguageSettings.nemotronLanguageParam()
+            language = options.nemotron
         )
         val requestBody = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
@@ -5636,7 +7003,13 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun cancelTranscription() {
+        invalidateServerProbe()
+        if (localLiveLoading || localLiveSession != null) {
+            stopLiveMicTranscription(false)
+            return
+        }
         cancelRequested = true
+        whiteLocalCancel.set(true)
         status.text = "Cancelando..."
         synchronized(currentCalls) {
             currentCalls.forEach { it.cancel() }
@@ -5691,9 +7064,15 @@ class RemoteSttActivity : AppCompatActivity() {
             buttonTranscribe?.visibility = View.GONE
             return
         }
+        val batchReady = !transcriptionMode ||
+            checkboxOnlyConvert?.isChecked == true ||
+            checkboxOnlyVad?.isChecked == true ||
+            currentSttState().batchIds.any { id ->
+                availableBatchModels().any { it.routeId == id }
+            }
         val enabled = selectedItems.isNotEmpty() &&
             selectedItems.all { MediaTypeRules.isSupportedMedia(it.mime, it.name) } &&
-            selectedPrepareMode != null &&
+            selectedPrepareMode != null && batchReady &&
             (checkboxOnlyVad?.isChecked != true || selectedVadMode != LocalVad.Mode.NONE)
         buttonTranscribe?.visibility = if (selectedItems.isNotEmpty() && selectedItems.all { MediaTypeRules.isSupportedMedia(it.mime, it.name) }) {
             View.VISIBLE
@@ -6048,8 +7427,16 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun recoverLastTranscription() {
-        if (lastReceivedTranscription.isBlank()) return
+        if (lastReceivedTranscription.isBlank() && refinementBackup == null) return
         val restore = {
+            val original = refinementBackup
+            if (original != null) {
+                refinementBackup = null
+                lastReceivedTranscription = original
+                timestampedTranscript = ""
+                wasDiarizationRequested = false
+                status.text = "Transcrição anterior recuperada."
+            }
             timestampPlainTranscript = lastReceivedTranscription
             renderTranscriptAccordingToTimestampSelection()
         }
@@ -6466,7 +7853,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 Triple("Transcrevendo", transcriptionTaskState, null)
             )
             ProgressPhase.TRANSCRIPTION -> {
-                val graniteNar = TranscriptionModelStore.selectedConfig().name == TranscriptionModelStore.SERVER_NAME
+                val graniteNar = liveRemoteConfig?.name == TranscriptionModelStore.SERVER_NAME
                 if (graniteNar) {
                     listOf(
                         Triple("Transcrevendo", transcriptionTaskState, null),
@@ -6852,7 +8239,7 @@ class RemoteSttActivity : AppCompatActivity() {
         vadStats: VadRunStats
     ): String {
         val lines = mutableListOf(
-            "Servidor: ${TranscriptionModelStore.selectedConfig().url}",
+            "Servidor: ${liveRemoteConfig?.url.orEmpty()}",
             "Formato enviado: ${mode.reportLabel}",
             "Arquivos: $fileCount",
             "Total de áudio enviado: ${formatSeconds(totalAudioSeconds)}s"
@@ -6938,7 +8325,8 @@ class RemoteSttActivity : AppCompatActivity() {
         val preferredRoot = SttOutputStorage.chooseRoot(
             publicRoot = publicRoot,
             appSpecificRoot = appSpecificRoot,
-            publicStorageAvailable = hasPublicStorageAccess()
+            publicStorageAvailable = hasPublicStorageAccess(),
+            packageName = packageName
         )
         val candidates = if (preferredRoot == publicRoot) {
             listOf(publicRoot, appSpecificRoot)
@@ -7166,6 +8554,7 @@ class RemoteSttActivity : AppCompatActivity() {
         val terminal: String,
         val status: String,
         val lastTranscription: String,
+        val refinementBackup: String?,
         val personNames: List<String>,
         val selectedPerson: String,
         val interval: String,

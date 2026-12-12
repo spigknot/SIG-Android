@@ -1,0 +1,349 @@
+{
+  "schema": "sig-android-asr-local/v1",
+  "version": 1,
+  "bucket": "sig-android",
+  "prefix": "models/asr-local/v1/",
+  "publicBase": "https://pub-6476622beda24c82875cb84f11f660ea.r2.dev/models/asr-local/v1/",
+  "files": [
+    {
+      "id": "benchmark/bench_10s.wav",
+      "key": "benchmark/bench_10s.wav",
+      "role": "benchmark",
+      "bytes": 320044,
+      "sha256": "8cdb920d51fc1db93b3ec45c0ff9e9b32998630cd9407e29339837064161c37b"
+    },
+    {
+      "id": "licenses/benchmark/NOTICE.txt",
+      "key": "licenses/benchmark/NOTICE.txt",
+      "role": "license",
+      "bytes": 642,
+      "sha256": "6e315543137bb45efe3b00e2debbd732befb83f549b9b2c7985bee767621eac0"
+    },
+    {
+      "id": "licenses/nemotron/NOTICE.txt",
+      "key": "licenses/nemotron/NOTICE.txt",
+      "role": "license",
+      "bytes": 11726,
+      "sha256": "68ab15501d02eef311f809afa9a824852cd6a6ee2419f0be1e914107a69662b2"
+    },
+    {
+      "id": "licenses/qualcomm/NOTICE.txt",
+      "key": "licenses/qualcomm/NOTICE.txt",
+      "role": "license",
+      "bytes": 1125,
+      "sha256": "9c4cde1daf366418a1425e7ef0de5b21597a44d829b47043da04952fd7ff84dc"
+    },
+    {
+      "id": "licenses/sherpa-onnx/NOTICE.txt",
+      "key": "licenses/sherpa-onnx/NOTICE.txt",
+      "role": "license",
+      "bytes": 12494,
+      "sha256": "9acc5f72e8e3c57644db045726a4592d5297b3bf660112535c8f160fc9b80df2"
+    },
+    {
+      "id": "licenses/tagarela/NOTICE.txt",
+      "key": "licenses/tagarela/NOTICE.txt",
+      "role": "license",
+      "bytes": 962,
+      "sha256": "16297622c3ddc4adb53a1f860b4c2650abb95b8364272457cae9f7ad41c55d6b"
+    },
+    {
+      "id": "nemotron/1120ms/encoder.int8.onnx",
+      "key": "nemotron/1120ms/encoder.int8.onnx",
+      "role": "encoder",
+      "bytes": 657601521,
+      "sha256": "2fff2166acaa535bd969fb223c1f0783d71029f143cb298bc54c2afe85abf772"
+    },
+    {
+      "id": "nemotron/320ms/encoder.int8.onnx",
+      "key": "nemotron/320ms/encoder.int8.onnx",
+      "role": "encoder",
+      "bytes": 657601518,
+      "sha256": "f79c3fcc149f268b54b7d5754bdc2ba5c47c16b1fc70d15728a56f6efbf60ca5"
+    },
+    {
+      "id": "nemotron/560ms/encoder.int8.onnx",
+      "key": "nemotron/560ms/encoder.int8.onnx",
+      "role": "encoder",
+      "bytes": 657601403,
+      "sha256": "012e9321373af99021415e0b0eb3ec827b4be3153be6f30d9b448fe65e896e68"
+    },
+    {
+      "id": "nemotron/common/decoder.int8.onnx",
+      "key": "nemotron/common/decoder.int8.onnx",
+      "role": "decoder",
+      "bytes": 14978075,
+      "sha256": "19f9c98fc6d0a2c33a65a43b36fdb2e914c26c0aa9764be3aebc502a1e982fb0"
+    },
+    {
+      "id": "nemotron/common/joiner.int8.onnx",
+      "key": "nemotron/common/joiner.int8.onnx",
+      "role": "joiner",
+      "bytes": 9504438,
+      "sha256": "4101c7c679a0bc30483794b27a059e34e79232aa2068d78d51231a22c8b0d7ce"
+    },
+    {
+      "id": "nemotron/common/tokens.txt",
+      "key": "nemotron/common/tokens.txt",
+      "role": "tokens",
+      "bytes": 131440,
+      "sha256": "729cc103155bafa785f9cd45746cd41cabe97eab7182fc04d594129587958f8a"
+    },
+    {
+      "id": "qualcomm/common/decoder.data",
+      "key": "qualcomm/common/decoder.data",
+      "role": "decoder-data",
+      "bytes": 48870400,
+      "sha256": "b85453f6a1bdae960f6cd9c0b361f3f5ef6b768a6db18f0b2423ca699983afc1"
+    },
+    {
+      "id": "qualcomm/common/decoder.onnx",
+      "key": "qualcomm/common/decoder.onnx",
+      "role": "decoder",
+      "bytes": 36145,
+      "sha256": "4c64331c9a78a0c8bbf1437e37d49f97d52645da2e659f97f2beab9a9b945aad"
+    },
+    {
+      "id": "qualcomm/common/especiais.txt",
+      "key": "qualcomm/common/especiais.txt",
+      "role": "tokenizer-special",
+      "bytes": 9,
+      "sha256": "12b39eada4d0778936724fcdbf8a2948fef38d09fad5a99eda668adb449cb6fc"
+    },
+    {
+      "id": "qualcomm/common/joint.data",
+      "key": "qualcomm/common/joint.data",
+      "role": "joint-data",
+      "bytes": 21019672,
+      "sha256": "527923f493b5679307b788f91a7c469a91decc0dffc75446854fbb09588041dd"
+    },
+    {
+      "id": "qualcomm/common/joint.onnx",
+      "key": "qualcomm/common/joint.onnx",
+      "role": "joint",
+      "bytes": 6099,
+      "sha256": "4455d3bfb9d4c5cae22fe6992c01e75b10fa6fb0891b96b3af4b1af1fac9013f"
+    },
+    {
+      "id": "qualcomm/common/vocab.txt",
+      "key": "qualcomm/common/vocab.txt",
+      "role": "tokenizer",
+      "bytes": 54086,
+      "sha256": "04d756a9b6601bde84944f64609fb1d379f86731289ff083ecd9d68ddf5cdc2f"
+    },
+    {
+      "id": "qualcomm/cpu/encoder.data",
+      "key": "qualcomm/cpu/encoder.data",
+      "role": "encoder-data",
+      "bytes": 2369732120,
+      "sha256": "994019882d16cefc335c8e619c44dbb15a7bad6970761508d7f721a017ff5b12"
+    },
+    {
+      "id": "qualcomm/cpu/encoder.onnx",
+      "key": "qualcomm/cpu/encoder.onnx",
+      "role": "encoder",
+      "bytes": 2897395,
+      "sha256": "5883383d7ba7659635eda52e0653cc16d42b4b371bcbaca4159690659cf2d19c"
+    },
+    {
+      "id": "qualcomm/npu/sm8850-htp-v81/encoder_ctx.onnx",
+      "key": "qualcomm/npu/sm8850-htp-v81/encoder_ctx.onnx",
+      "role": "encoder-context",
+      "bytes": 859,
+      "sha256": "935f6d7543fb494e77ecedf1706d9ff5fd52c7d410bceb5e533555f7735ffefe",
+      "soc": "SM8850"
+    },
+    {
+      "id": "qualcomm/npu/sm8850-htp-v81/encoder_ctx_qnn.bin",
+      "key": "qualcomm/npu/sm8850-htp-v81/encoder_ctx_qnn.bin",
+      "role": "encoder-context-data",
+      "bytes": 1207386112,
+      "sha256": "182f796ed82362b71b9a3c8ec867a67d561d856e545397f6a3293bb7061eee05",
+      "soc": "SM8850"
+    },
+    {
+      "id": "runtime/sherpa-onnx/2.0.4/arm64-v8a/libsherpa-onnx-jni.so",
+      "key": "runtime/sherpa-onnx/2.0.4/arm64-v8a/libsherpa-onnx-jni.so",
+      "role": "runtime-jni",
+      "bytes": 26528000,
+      "sha256": "98d8000a40d5593fe0d1d9f513d6ef383c10a912a000a2158fd0869058d981bd",
+      "abi": "arm64-v8a"
+    },
+    {
+      "id": "runtime/sherpa-onnx/2.0.4/x86_64/libsherpa-onnx-jni.so",
+      "key": "runtime/sherpa-onnx/2.0.4/x86_64/libsherpa-onnx-jni.so",
+      "role": "runtime-jni",
+      "bytes": 29830352,
+      "sha256": "65f8f33f2631888a35a740fed1fb7f1ef561eca5e40288d0fcc799f77be91a61",
+      "abi": "x86_64"
+    },
+    {
+      "id": "tagarela/int8/decoder.int8.onnx",
+      "key": "tagarela/int8/decoder.int8.onnx",
+      "role": "decoder",
+      "bytes": 11845274,
+      "sha256": "6b77e877b1dc29ebead07c0f461a7385d1ac5f8eff5be6422fdddb390d4a9967"
+    },
+    {
+      "id": "tagarela/int8/encoder.int8.onnx",
+      "key": "tagarela/int8/encoder.int8.onnx",
+      "role": "encoder",
+      "bytes": 652282302,
+      "sha256": "260aff7bf778b016b42385e186d88a57224bd6958001993dbb6070a9a75b6690"
+    },
+    {
+      "id": "tagarela/int8/joiner.int8.onnx",
+      "key": "tagarela/int8/joiner.int8.onnx",
+      "role": "joiner",
+      "bytes": 6355277,
+      "sha256": "eb365a33945103cb787aa849b344cbf2abc093b43211e3b969ff97be3fdfc0e4"
+    },
+    {
+      "id": "tagarela/int8/tokens.txt",
+      "key": "tagarela/int8/tokens.txt",
+      "role": "tokens",
+      "bytes": 93939,
+      "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"
+    }
+  ],
+  "packages": [
+    {
+      "id": "qualcomm-cpu",
+      "backend": "qualcomm-ort-cpu",
+      "fileIds": [
+        "qualcomm/common/decoder.onnx",
+        "qualcomm/common/decoder.data",
+        "qualcomm/common/joint.onnx",
+        "qualcomm/common/joint.data",
+        "qualcomm/common/vocab.txt",
+        "qualcomm/common/especiais.txt",
+        "qualcomm/cpu/encoder.onnx",
+        "qualcomm/cpu/encoder.data"
+      ],
+      "requires": []
+    },
+    {
+      "id": "qualcomm-npu",
+      "backend": "qualcomm-ort-npu",
+      "fileIds": [
+        "qualcomm/common/decoder.onnx",
+        "qualcomm/common/decoder.data",
+        "qualcomm/common/joint.onnx",
+        "qualcomm/common/joint.data",
+        "qualcomm/common/vocab.txt",
+        "qualcomm/common/especiais.txt",
+        "qualcomm/npu/sm8850-htp-v81/encoder_ctx.onnx",
+        "qualcomm/npu/sm8850-htp-v81/encoder_ctx_qnn.bin"
+      ],
+      "requires": [
+        "qairt-htp-v81"
+      ]
+    },
+    {
+      "id": "tagarela",
+      "backend": "sherpa-offline",
+      "fileIds": [
+        "tagarela/int8/encoder.int8.onnx",
+        "tagarela/int8/decoder.int8.onnx",
+        "tagarela/int8/joiner.int8.onnx",
+        "tagarela/int8/tokens.txt"
+      ],
+      "requires": [
+        "sherpa-runtime-arm64-v8a",
+        "sherpa-runtime-x86_64"
+      ]
+    },
+    {
+      "id": "nemotron-320ms",
+      "backend": "sherpa-streaming",
+      "fileIds": [
+        "nemotron/common/decoder.int8.onnx",
+        "nemotron/common/joiner.int8.onnx",
+        "nemotron/common/tokens.txt",
+        "nemotron/320ms/encoder.int8.onnx"
+      ],
+      "requires": [
+        "sherpa-runtime-arm64-v8a",
+        "sherpa-runtime-x86_64"
+      ]
+    },
+    {
+      "id": "nemotron-560ms",
+      "backend": "sherpa-streaming",
+      "fileIds": [
+        "nemotron/common/decoder.int8.onnx",
+        "nemotron/common/joiner.int8.onnx",
+        "nemotron/common/tokens.txt",
+        "nemotron/560ms/encoder.int8.onnx"
+      ],
+      "requires": [
+        "sherpa-runtime-arm64-v8a",
+        "sherpa-runtime-x86_64"
+      ]
+    },
+    {
+      "id": "nemotron-1120ms",
+      "backend": "sherpa-streaming",
+      "fileIds": [
+        "nemotron/common/decoder.int8.onnx",
+        "nemotron/common/joiner.int8.onnx",
+        "nemotron/common/tokens.txt",
+        "nemotron/1120ms/encoder.int8.onnx"
+      ],
+      "requires": [
+        "sherpa-runtime-arm64-v8a",
+        "sherpa-runtime-x86_64"
+      ]
+    },
+    {
+      "id": "sherpa-runtime-arm64-v8a",
+      "backend": "sherpa-jni",
+      "fileIds": [
+        "runtime/sherpa-onnx/2.0.4/arm64-v8a/libsherpa-onnx-jni.so"
+      ],
+      "requires": []
+    },
+    {
+      "id": "sherpa-runtime-x86_64",
+      "backend": "sherpa-jni",
+      "fileIds": [
+        "runtime/sherpa-onnx/2.0.4/x86_64/libsherpa-onnx-jni.so"
+      ],
+      "requires": []
+    }
+  ],
+  "benchmark": {
+    "id": "benchmark/bench_10s.wav",
+    "key": "benchmark/bench_10s.wav",
+    "bytes": 320044,
+    "sha256": "8cdb920d51fc1db93b3ec45c0ff9e9b32998630cd9407e29339837064161c37b"
+  },
+  "attributions": [
+    {
+      "id": "qualcomm",
+      "license": "CC-BY-4.0",
+      "noticeKey": "licenses/qualcomm/NOTICE.txt"
+    },
+    {
+      "id": "tagarela",
+      "license": "CC-BY-4.0",
+      "noticeKey": "licenses/tagarela/NOTICE.txt"
+    },
+    {
+      "id": "nemotron",
+      "license": "NVIDIA Open Model License",
+      "noticeKey": "licenses/nemotron/NOTICE.txt"
+    },
+    {
+      "id": "sherpa-onnx",
+      "license": "Apache-2.0",
+      "noticeKey": "licenses/sherpa-onnx/NOTICE.txt"
+    },
+    {
+      "id": "benchmark",
+      "license": "projeto SIG",
+      "noticeKey": "licenses/benchmark/NOTICE.txt"
+    }
+  ],
+  "manifestSha256": "f32923d6241082fef1790606458cb52ad52358922ca034e758a6beaf83ce5c8e"
+}

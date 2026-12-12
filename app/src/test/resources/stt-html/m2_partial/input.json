@@ -1,0 +1,46 @@
+{
+  "models": [
+    "Local (Qualcomm Parakeet)",
+    "Grok STT"
+  ],
+  "stats": [
+    [
+      "Método",
+      "Requisições individuais"
+    ],
+    [
+      "Arquivos",
+      "2"
+    ]
+  ],
+  "jobs": [
+    {
+      "original_name": "a.wav",
+      "upload_name": "a.wav",
+      "cells": [
+        {
+          "text": "Texto do modelo um"
+        },
+        {
+          "error": "HTTP 401 chave invalida"
+        }
+      ]
+    },
+    {
+      "original_name": "b.wav",
+      "upload_name": "b.wav",
+      "cells": [
+        {
+          "error": "falha de rede"
+        },
+        {
+          "text": "Texto do modelo dois"
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "principal.html": "9e5aa190476de82bc3dda9dbd584c6a13886e37df5253576b19244f62d6066d4",
+    "transcricoes_com_problemas.html": "7fd3f128ec3a21149d7eeb6b5c91ece64d28d2521bb62e266dd6dbe694d7a632"
+  }
+}

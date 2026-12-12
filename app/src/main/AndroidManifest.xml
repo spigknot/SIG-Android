@@ -242,6 +242,11 @@
             android:exported="false" />
 
         <activity
+            android:name=".LocalAsrModelsActivity"
+            android:screenOrientation="portrait"
+            android:exported="false" />
+
+        <activity
             android:name=".ApiKeysSettingsActivity"
             android:screenOrientation="portrait"
             android:exported="false" />

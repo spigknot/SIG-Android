@@ -16,7 +16,8 @@ internal object SttOutputStorage {
         publicRoot: File,
         appSpecificRoot: File,
         publicStorageAvailable: Boolean,
-    ): File = if (publicStorageAvailable) publicRoot else appSpecificRoot
+        packageName: String = "",
+    ): File = if (publicStorageAvailable && !packageName.endsWith(".asracceptance")) publicRoot else appSpecificRoot
 
     /** Remove somente o log global aposentado, nas raízes históricas. Chamar fora da UI. */
     fun retireLegacyWhisperLog(publicStorage: File?, externalFiles: File?, internalFiles: File) {

@@ -77,6 +77,30 @@ APK que referencia artefato divergente.
 
 ## 3. Build (gate completo)
 
+Antes do build, **revisão semântica do mapa**: este fluxo altera recurso (tela,
+ferramenta, contrato ou dono de regra)? Então a linha da rota afetada em
+`MODULE-MAP.md#rotas-por-tarefa` precisa apontar para o arquivo e a prova ainda
+válidos. Se mudou, atualize a linha e rode, nesta ordem:
+
+```powershell
+pwsh -File scripts/check-code-map.ps1 -Sync   # espelha o bloco canônico no AGENTS.md
+pwsh -File scripts/check-code-map.ps1 -Quiet  # rotas + espelho, precisa sair 0
+pwsh -File scripts/check-module-map.ps1 -Quiet
+```
+
+`-Sync` é o único comando que escreve no `AGENTS.md` (só o bloco entre
+`code-map:begin`/`code-map:end`, conteúdo curado ≤ 900 caracteres) e é idempotente;
+o gate nunca autoedita o mapa. Falha de rota (link quebrado, id fora do kebab-case,
+coluna a menos) ou de drift do espelho bloqueia o commit: corrija a origem, nunca o
+espelho à mão.
+
+Se a mudança afetar as instruções ou a busca, rode `pwsh -File scripts/check-context-budget.ps1 -Quiet`.
+O verificador limita o `AGENTS.md` a 5.000 bytes e confere o `.ignore`; ajuste o filtro, não apague evidências para passar. Isso não substitui nenhuma etapa de release.
+
+`check-module-map.ps1` enumera `git ls-files --cached --others --exclude-standard`:
+fonte WIP **não rastreada** também precisa de linha no mapa e KDoc — não espere o
+`git add` para descobrir isso, e não cite no mapa arquivo que ainda não existe.
+
 ```bash
 cd "D:/Projetos/SIG"
 ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --console=plain
@@ -204,6 +228,8 @@ a fonte da verdade e deve evoluir com a prática.
 
 | Sintoma | Causa | Resolução |
 |---|---|---|
+| Gate falha em `code-map-consistency` | item novo/renomeado no app sem atualizar a rota, ou bloco do `AGENTS.md` editado à mão | corrigir a linha da rota em `MODULE-MAP.md#rotas-por-tarefa` e rodar `pwsh -File scripts/check-code-map.ps1 -Sync`; nunca editar o bloco do AGENTS à mão |
+| `code-map` passa no disco mas o commit falha | o gate lê o índice/working tree, e o `AGENTS.md` sincronizado ficou fora do stage | conferir `git status` do `AGENTS.md` e do `MODULE-MAP.md` antes do commit |
 | NativeDepsOfficialFixturesTest acusa fixtures de OUTRA versão | COMPONENT_VERSION avançou, mas os ZIPs ignorados de teste/classpath ainda são da versão anterior | Preservar ZIPs antigos fora do diretório de fixtures e dos recursos de build; copiar os ZIPs novos aceitos para app/src/test/resources/native-deps e repetir os três gates. Nunca desativar o teste/Assume nem publicar com a falha. |
 | Build nativo falha no embed_kernel.py com UnicodeDecodeError/charmap/cp1252 | Python no Windows usou a codificação local para kernels UTF-8 | Abrir entrada e saída explicitamente com encoding="utf-8" no gerador; saída newline="\n". Repetir build NORMAL e gates antes da publicação; não remover kernels nem mudar a pausa OpenCL para contornar o erro. |
 | `'return' is prohibited here` no Kotlin | `return` não-local dentro de lambda de `use { }` | usar `return@use` (retorno local ao lambda) |

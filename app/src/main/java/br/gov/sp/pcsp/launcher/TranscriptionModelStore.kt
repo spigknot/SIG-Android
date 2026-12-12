@@ -43,7 +43,29 @@ object TranscriptionModelStore {
             get() = if (name == SERVER_NAME) graniteModelId().ifBlank { modelName } else modelName
     }
 
-    fun readConfigs(): List<Config> {
+    /** Nomes remotos elegíveis pelas condições atuais de chave, sem escrever nada. */
+    fun remoteNames(): Set<String> = buildRemoteConfigs().map { it.name }.toSet()
+
+    /** Descritores remotos elegíveis na ordem atual de [readConfigs]. */
+    fun remoteDescriptors(): List<LocalAsrCatalog.Descriptor> = buildRemoteConfigs().map { config ->
+        LocalAsrCatalog.Descriptor(
+            id = config.name,
+            title = config.name,
+            purpose = LocalAsrCatalog.Purpose.FILES,
+            kind = if (config.name == SERVER_NAME) LocalAsrCatalog.Kind.SERVER else LocalAsrCatalog.Kind.API,
+            backend = config.name,
+            ready = true
+        )
+    }
+
+    /** Admissão pelo ID exato; indisponibilidade nunca redireciona áudio. */
+    fun exactConfig(id: String, configs: List<Config> = buildRemoteConfigs()): Config? =
+        configs.singleOrNull { it.name == id }
+
+    /** Enumeração independente das seleções por canal e da preferência de migração. */
+    fun readConfigs(): List<Config> = buildRemoteConfigs()
+
+    private fun buildRemoteConfigs(): List<Config> {
         val available = mutableListOf(
             Config(SERVER_NAME, ServiceEndpoints.GRANITE_STT_REST, JSONObject().put("model", "granite-speech-4.1-2b-nar"))
         )
@@ -99,18 +121,7 @@ object TranscriptionModelStore {
             available += Config(GrokApiSettings.GEMINI_TRANSCRIPTION_NAME, GeminiSttProtocol.REST_URL,
                 JSONObject().put("model", GeminiSttProtocol.REST_MODEL), isGeminiApi = true)
         }
-        val selected = GrokApiSettings.selectedTranscription()
-        val resolved = if (available.any { it.name == selected }) selected else available.first().name
-        if (resolved != selected) GrokApiSettings.selectTranscription(resolved)
-        return available.map { it.copy(selected = it.name == resolved) }
-    }
-
-    fun selectedConfig(): Config = readConfigs().first { it.selected }
-
-    fun select(name: String): Boolean {
-        if (readConfigs().none { it.name == name }) return false
-        GrokApiSettings.selectTranscription(name)
-        return true
+        return available
     }
 
 }

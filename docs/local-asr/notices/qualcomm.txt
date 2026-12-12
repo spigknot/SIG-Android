@@ -1,0 +1,21 @@
+Qualcomm Parakeet (Parakeet-TDT-0.6B-v3, exportação ONNX float e contexto HTP)
+
+Modelo base: Parakeet-TDT-0.6B-v3, da NVIDIA (implementação em
+https://github.com/NVIDIA/NeMo), exportação para dispositivos Qualcomm
+publicada pelo Qualcomm AI Hub Models (https://aihub.qualcomm.com/models/parakeet_tdt).
+
+Licença do modelo original: Creative Commons Attribution 4.0 International
+(CC BY 4.0) — https://creativecommons.org/licenses/by/4.0/legalcode.en
+(atribuição exigida a NVIDIA/Qualcomm AI Hub nas redistribuições).
+
+Arquivos deste pacote:
+- encoder/decoder/joint ONNX float (encoder P, decoder e joint da
+  exportação Qualcomm AI Hub parakeet_tdt-onnx-float);
+- encoder_ctx.onnx + encoder_ctx_qnn.bin: contexto HTP v81 (SM8850)
+  compilado localmente a partir do encoder P (artefato derivado, bytes
+  fixados por SHA-256 no manifesto);
+- vocab.txt/especiais.txt: tokenizer extraído do APK de bancada
+  BENCH-ANDROID t07 (assets/tokenizer/), sem conversão de texto.
+
+Esta redistribuição não implica endosso por NVIDIA ou Qualcomm.
+Qualcomm, Snapdragon e Hexagon são marcas de seus respectivos titulares.

@@ -102,6 +102,55 @@ try {
 
     New-MapFile -Fixture $fixture -Names @("Alpha.kt", "Beta.kt", "Gamma.kt")
 
+    # --- duplicata: mesma linha duas vezes no mapa (basename repetido) bloqueia ---
+    New-MapFile -Fixture $fixture -Names @("Alpha.kt", "Beta.kt", "Gamma.kt")
+    $mapWithDup = Join-Path $fixture "MODULE-MAP.md"
+    Add-Content -LiteralPath $mapWithDup -Value ('| `' + 'Alpha.kt' + '` | responsabilidade repetida |')
+    & git -C $fixture add --all *> $null
+    $dup = Invoke-Checker -RepositoryRoot $fixture -Json
+    $dupResult = $dup.Output | ConvertFrom-Json
+    if ($dup.ExitCode -ne 2 -or $dupResult.duplicateCount -lt 1 -or -not (@($dupResult.duplicate) -match '^Alpha\.kt')[0]) { throw "linha duplicada no mapa não foi bloqueada" }
+
+    # --- ausente: fonte RASTREADA removida do disco (sem stage) bloqueia ---
+    New-MapFile -Fixture $fixture -Names @("Alpha.kt", "Beta.kt", "Gamma.kt")
+    & git -C $fixture add --all *> $null
+    & git -C $fixture -c user.email="sig-tests@example.invalid" -c user.name="SIG tests" commit -qm base *> $null
+    Remove-Item -LiteralPath (Join-Path $sourceDir "Gamma.kt") -Force
+    $absent = Invoke-Checker -RepositoryRoot $fixture -Json
+    $absentResult = $absent.Output | ConvertFrom-Json
+    if ($absent.ExitCode -ne 2 -or $absentResult.absentCount -lt 1 -or @($absentResult.absent) -notcontains "Gamma.kt") { throw "fonte rastreada e fisicamente ausente não foi bloqueada" }
+    # o KDoc não pode ser a desculpa: a ausência é reportada com contagem própria
+    if ($absentResult.noKdocCount -ne 0 -and $absentResult.absentCount -lt 1) { throw "ausência reportada como KDoc" }
+    Set-Source -Dir $sourceDir -Name "Gamma.kt"
+    & git -C $fixture add --all *> $null
+    if ((Invoke-Checker -RepositoryRoot $fixture -Json).ExitCode -ne 0) { throw "fonte restaurada deveria voltar a passar" }
+
+    # --- colisão de basename (mesmo nome em dois caminhos) é AMBÍGUA, não erro de mapa ---
+    $collisionRoot = Join-Path ([IO.Path]::GetTempPath()) ("sig-map-collision-" + [Guid]::NewGuid().ToString("N"))
+    try {
+        $dirA = Join-Path $collisionRoot "app\src\main\java\br\gov\sp\pcsp\launcher"
+        $dirB = Join-Path $collisionRoot "app\src\main\java\br\gov\sp\pcsp\launcher\extra"
+        New-Item -ItemType Directory -Force -Path $dirA, $dirB | Out-Null
+        Set-Source -Dir $dirA -Name "Zeta.kt"
+        Set-Source -Dir $dirB -Name "Zeta.kt"
+        & git -C $collisionRoot init -q *> $null
+        Set-Content -LiteralPath (Join-Path $collisionRoot "MODULE-MAP.md") -Value @("# mapa", "", "| Arquivo | Responsabilidade |", "|---|---|", "| `Zeta.kt` | responsabilidade |") -Encoding ascii
+        & git -C $collisionRoot add --all *> $null
+        $collision = Invoke-Checker -RepositoryRoot $collisionRoot -Json
+        $collisionResult = $collision.Output | ConvertFrom-Json
+        if ($collision.ExitCode -ne 2 -or @($collisionResult.ambiguous) -notcontains "Zeta.kt") { throw "colisão de basename não foi sinalizada como ambígua" }
+    } finally {
+        Remove-Item -LiteralPath $collisionRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # Envelopes de sucesso continuam com o contrato antigo (não quebrar consumidores).
+    $fresh = Invoke-Checker -RepositoryRoot $fixture -Json
+    $freshResult = $fresh.Output | ConvertFrom-Json
+    foreach ($field in 'contract', 'status', 'exitCode', 'sourceCount', 'mappedCount', 'missingCount', 'staleCount', 'noKdocCount', 'comparison') {
+        if ($null -eq $freshResult.PSObject.Properties[$field]) { throw "envelope perdeu o campo $field" }
+    }
+    if ($freshResult.contract -ne "sig-module-map/v1") { throw "contrato do envelope mudou" }
+
     Remove-Item -LiteralPath (Join-Path $fixture "MODULE-MAP.md") -Force
     & git -C $fixture add --all *> $null
     $absent = Invoke-Checker -RepositoryRoot $fixture -Json

@@ -69,6 +69,12 @@ logger.lifecycle("SIG_WHISPER_DIAG=${sigWhisperDiag ? 'ON' : 'OFF'} modo=${sigWh
 // Guardada por propriedade: sem -PwhisperLab=true o módulo fica SEM flavor
 // algum — o build/APK de produto é idêntico ao de antes (sem hooks do lab).
 def whisperLab = providers.gradleProperty("whisperLab").orNull?.toBoolean() ?: false
+// ASR local §9: variante isolada de ACEITE (somente debug, opt-in). Nunca
+// combina com whisperLab; autoridades derivam do applicationId com sufixo.
+def localAsrAcceptance = providers.gradleProperty("localAsrAcceptance").orNull?.toBoolean() ?: false
+if (localAsrAcceptance && whisperLab) {
+    throw new GradleException("-PlocalAsrAcceptance=true nao pode combinar com -PwhisperLab=true")
+}
 
 tasks.register("prepareZig") {
     group = "build setup"
@@ -133,10 +139,13 @@ android {
 
     defaultConfig {
         applicationId "br.gov.sp.pcsp.launcher"
+        if (localAsrAcceptance) {
+            applicationIdSuffix '.asracceptance'
+        }
         minSdk 24
         targetSdk 35
-        versionCode 82
-        versionName "1.519"
+        versionCode 83
+        versionName "1.520"
         // R6/VACINA: teste instrumentado de contrato de locks (ANR).
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
@@ -211,6 +220,7 @@ android {
                     "**/libhta_hexagon_runtime*.so",
                     "**/libPlatformValidatorShared.so",
                     "**/libsig_npu_probe.so",
+                    "**/libsherpa-onnx-jni.so",
                 ]
             }
         }
@@ -442,6 +452,11 @@ dependencies {
         // embutido no libonnxruntime.so — não precisa compilar AAR customizado.
         implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0")
     implementation files('libs/ffmpeg-kit-api.jar')
+    // Sherpa-ONNX 2.0.4: somente o classes.jar extraido do AAR oficial
+    // sherpa-onnx-static-link-onnxruntime-2.0.4.aar (SHA-256
+    // 9a265f3a7f9e3c28aaa2f7922f4725d33b4b0b7e72f565851b841e0333dfd4b3),
+    // sem o AAR completo e sem segundo ORT (JNI estatico baixado sob demanda).
+    implementation files('libs/sherpa-onnx-2.0.4-classes.jar')
     // O FFmpegKitConfig.<clinit> referencia com.arthenica.smartexception.java.Exceptions —
     // obrigatória (já removida uma vez como "redundante" e quebrou TODAS as ferramentas ffmpeg).
     implementation("com.arthenica:smart-exception-java:0.2.1")

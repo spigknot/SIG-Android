@@ -3,16 +3,27 @@ package br.gov.sp.pcsp.launcher
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.View
 import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.RadioButton
 import android.widget.RadioGroup
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import java.io.File
+import java.util.concurrent.Executors
 import okhttp3.Call
 import okhttp3.OkHttpClient
 
@@ -31,7 +42,20 @@ class ModelSettingsActivity : AppCompatActivity() {
         val reasoningGroup: RadioGroup,
     )
 
-    private lateinit var transcriptionGroup: RadioGroup
+    private lateinit var restSelector: Spinner
+    private lateinit var streamSelector: Spinner
+    private lateinit var hardwareSelector: Spinner
+    private lateinit var threadsInput: EditText
+    private lateinit var threadsWarning: TextView
+    private lateinit var hardwareRow: View
+    private lateinit var offlineControls: View
+    private lateinit var restUnavailable: TextView
+    private lateinit var streamUnavailable: TextView
+    private lateinit var hardwareEffective: TextView
+    private var sttInstalled: Set<String> = emptySet()
+    private var sttInventoryReady = false
+    @Volatile private var sttGeneration = 0
+    private val sttExecutor = Executors.newSingleThreadExecutor()
     private lateinit var historyControls: TextModelControls
     private lateinit var statementControls: TextModelControls
     private lateinit var partsSection: View
@@ -46,7 +70,6 @@ class ModelSettingsActivity : AppCompatActivity() {
     private val modelHandler = Handler(Looper.getMainLooper())
     private val modelClient = OkHttpClient()
     private var modelCall: Call? = null
-    private var graniteModelCall: Call? = null
     private var modelRefreshGeneration = 0
     private val modelRefresh = object : Runnable {
         override fun run() {
@@ -58,17 +81,6 @@ class ModelSettingsActivity : AppCompatActivity() {
                     }
                 }
             }
-            graniteModelCall = LocalGraniteModel.fetch(modelClient) { result ->
-                runOnUiThread {
-                    if (generation == modelRefreshGeneration && !isFinishing && !isDestroyed) {
-                        val modelId = result.getOrNull() ?: return@runOnUiThread
-                        if (modelId != TranscriptionModelStore.graniteModelId()) {
-                            TranscriptionModelStore.updateGraniteModel(modelId)
-                            populateTranscription()
-                        }
-                    }
-                }
-            }
             modelHandler.postDelayed(this, 30000L)
         }
     }
@@ -77,7 +89,111 @@ class ModelSettingsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         keepContentInsideSystemBars()
         setContentView(R.layout.activity_model_settings)
-        transcriptionGroup = findViewById(R.id.radio_transcription_models)
+        restSelector = findViewById(R.id.stt_rest_selector)
+        streamSelector = findViewById(R.id.stt_stream_selector)
+        hardwareSelector = findViewById(R.id.stt_qualcomm_hardware)
+        threadsInput = findViewById(R.id.stt_threads_input)
+        threadsWarning = findViewById(R.id.stt_threads_warning)
+        hardwareRow = findViewById(R.id.stt_qualcomm_hardware_row)
+        offlineControls = findViewById(R.id.stt_offline_controls)
+        restUnavailable = findViewById(R.id.stt_rest_unavailable)
+        streamUnavailable = findViewById(R.id.stt_stream_unavailable)
+        hardwareEffective = findViewById(R.id.stt_hardware_effective)
+        hardwareSelector.adapter = spinnerAdapter(listOf("CPU", "NPU"))
+        restSelector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (populating) return
+                val descriptor = currentWhite.getOrNull(position) ?: return
+                if (descriptor.id == LocalAsrCatalog.QUALCOMM_ID &&
+                    !qualcommVariantQuickInstalled(LocalAsrSettings.qualcommBackend())
+                ) {
+                    offerLocalModels(LocalAsrModelsActivity.CATEGORY_OFFLINE)
+                    populateSttSelectors()
+                    return
+                }
+                LocalAsrSettings.setRestId(descriptor.id)
+                updateOfflineControls(descriptor.id)
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        streamSelector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (populating) return
+                val descriptor = currentRed.getOrNull(position) ?: return
+                LocalAsrSettings.setStreamId(descriptor.id)
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        hardwareSelector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (populating) return
+                val backend = if (position == 1) "npu" else "cpu"
+                if (backend == "npu") {
+                    val eligibility = npuEligibilityNow()
+                    if (!eligibility.eligible) {
+                        Toast.makeText(
+                            this@ModelSettingsActivity,
+                            eligibility.reason,
+                            Toast.LENGTH_LONG
+                        ).show()
+                        hardwareSelector.setSelection(
+                            if (LocalAsrSettings.qualcommBackend() == "npu") 1 else 0
+                        )
+                        return
+                    }
+                    if (!qualcommVariantQuickInstalled("npu")) {
+                        offerLocalModels(LocalAsrModelsActivity.CATEGORY_OFFLINE)
+                        hardwareSelector.setSelection(
+                            if (LocalAsrSettings.qualcommBackend() == "npu") 1 else 0
+                        )
+                        return
+                    }
+                }
+                LocalAsrSettings.setQualcommBackend(backend)
+                updateOfflineControls(LocalAsrCatalog.QUALCOMM_ID)
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+        findViewById<Button>(R.id.stt_add_offline).setOnClickListener {
+            offerLocalModels(LocalAsrModelsActivity.CATEGORY_OFFLINE)
+        }
+        findViewById<Button>(R.id.stt_add_stream).setOnClickListener {
+            offerLocalModels(LocalAsrModelsActivity.CATEGORY_STREAMING)
+        }
+        findViewById<Button>(R.id.stt_threads_default).setOnClickListener {
+            val modelId = LocalAsrSettings.readStateRaw().restId
+            val default = when (modelId) {
+                LocalAsrCatalog.TAGARELA_ID -> LocalAsrSettings.DEFAULT_TAGARELA_THREADS
+                else -> LocalAsrSettings.DEFAULT_QUALCOMM_THREADS
+            }
+            persistThreads(modelId, default)
+            threadsInput.setText(default.toString())
+            updateThreadsWarning(default)
+        }
+        threadsInput.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) {
+                val modelId = LocalAsrSettings.readStateRaw().restId
+                val parsed = LocalAsrSettings.parseThreads(threadsInput.text?.toString().orEmpty())
+                if (parsed == null) {
+                    threadsInput.error = "Use um inteiro de 1 a 64"
+                    threadsInput.setText(storedThreads(modelId).toString())
+                } else {
+                    persistThreads(modelId, parsed)
+                }
+            }
+        }
+        threadsInput.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
+                val parsed = LocalAsrSettings.parseThreads(s?.toString().orEmpty())
+                updateThreadsWarning(parsed)
+            }
+
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+        })
         historyControls = TextModelControls(
             modelGroup = findViewById(R.id.radio_history_models),
             proxyControls = findViewById(R.id.history_proxy_controls),
@@ -119,11 +235,16 @@ class ModelSettingsActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        sttGeneration += 1
         modelRefreshGeneration += 1
         modelHandler.removeCallbacks(modelRefresh)
         modelCall?.cancel()
-        graniteModelCall?.cancel()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        sttExecutor.shutdownNow()
+        super.onDestroy()
     }
 
     private fun populateAll() {
@@ -136,24 +257,172 @@ class ModelSettingsActivity : AppCompatActivity() {
         refreshVisibility()
     }
 
+    private var currentWhite: List<LocalAsrCatalog.Descriptor> = emptyList()
+    private var currentRed: List<LocalAsrCatalog.Descriptor> = emptyList()
+
     private fun populateTranscription() {
-        transcriptionGroup.removeAllViews()
-        TranscriptionModelStore.readConfigs().forEach { config ->
-            val label = when {
-                config.isGrokApi -> "Grok STT"
-                config.isDeepgramApi -> "Deepgram Nova 3"
-                config.isAssemblyaiApi -> "AssemblyAI Universal-3.5 Pro"
-                config.isElevenlabsApi -> "ElevenLabs Scribe v2 Realtime"
-                config.isMetamuseApi -> "Muse Voice"
-                config.isGeminiApi -> "Gemini 3.5 Transcribe"
-                config.isAlibabaApi -> "Alibaba Fun ASR/Qwen"
-                else -> "${config.name} (${config.displayModelName})"
+        refreshSttSelectorsAsync()
+    }
+
+    /** Recalcula instalados fora da UI e repopula os seletores com guarda de geracao. */
+    private fun refreshSttSelectorsAsync() {
+        val generation = ++sttGeneration
+        sttExecutor.execute {
+            val installed = runCatching {
+                val runtime = LocalAsrHost.runtime(this)
+                LocalAsrEngines.installedModelIds(
+                    runtime, LocalAsrHost.installer(this), LocalAsrHost.manifest(this)
+                )
+            }.getOrDefault(emptySet())
+            runOnUiThread {
+                if (generation == sttGeneration && !isFinishing && !isDestroyed) {
+                    sttInstalled = installed
+                    sttInventoryReady = true
+                    populateSttSelectors()
+                }
             }
-            transcriptionGroup.addView(radio(label, config.selected) {
-                TranscriptionModelStore.select(config.name)
-                refreshVisibility()
-            })
         }
+    }
+
+    private fun descriptorLabel(descriptor: LocalAsrCatalog.Descriptor): String = when {
+        descriptor.id == TranscriptionModelStore.SERVER_NAME -> {
+            val server = TranscriptionModelStore.readConfigs()
+                .firstOrNull { it.name == TranscriptionModelStore.SERVER_NAME }
+            "servidor (${server?.displayModelName ?: "granite-speech-4.1-2b-nar"})"
+        }
+        descriptor.id == LocalAsrCatalog.QUALCOMM_ID -> {
+            val backend = LocalAsrSettings.qualcommBackend()
+            "${descriptor.title} · ${if (backend == "npu") "NPU" else "CPU"}"
+        }
+        else -> descriptor.title
+    }
+
+    private fun spinnerAdapter(labels: List<String>): ArrayAdapter<String> =
+        object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, labels) {
+            override fun getDropDownView(
+                position: Int, convertView: View?, parent: ViewGroup
+            ): View {
+                val view = super.getDropDownView(position, convertView, parent)
+                (view as? TextView)?.setTextColor(Color.WHITE)
+                return view
+            }
+        }.also {
+            it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+
+    private fun populateSttSelectors() {
+        val wasPopulating = populating
+        populating = true
+        try {
+            val validNames = TranscriptionModelStore.remoteNames() +
+                LocalAsrCatalog.OFFLINE_IDS + LocalAsrCatalog.ONLINE_IDS
+            LocalAsrSettings.ensureMigrated(validNames)
+            val state = LocalAsrSettings.readStateRaw()
+            val remote = TranscriptionModelStore.remoteDescriptors()
+            currentWhite = SttRoutePolicy.eligibleForWhite(remote, sttInstalled)
+            currentRed = SttRoutePolicy.eligibleForRed(remote, sttInstalled)
+            val whiteLabels = if (!sttInventoryReady) {
+                listOf("Carregando modelos locais…")
+            } else {
+                currentWhite.map { descriptorLabel(it) }
+            }
+            val redLabels = if (!sttInventoryReady) {
+                listOf("Carregando modelos locais…")
+            } else {
+                currentRed.map { descriptorLabel(it) }
+            }
+            restSelector.adapter = spinnerAdapter(whiteLabels)
+            streamSelector.adapter = spinnerAdapter(redLabels)
+            val whiteIndex = currentWhite.indexOfFirst { it.id == state.restId }
+            val redIndex = currentRed.indexOfFirst { it.id == state.streamId }
+            restUnavailable.visibility = if (sttInventoryReady && whiteIndex < 0) View.VISIBLE else View.GONE
+            streamUnavailable.visibility = if (sttInventoryReady && redIndex < 0) View.VISIBLE else View.GONE
+            if (whiteIndex >= 0) restSelector.setSelection(whiteIndex)
+            if (redIndex >= 0) streamSelector.setSelection(redIndex)
+            val backendIndex = if (LocalAsrSettings.qualcommBackend() == "npu") 1 else 0
+            hardwareSelector.setSelection(backendIndex)
+            updateOfflineControls(state.restId)
+        } finally {
+            populating = wasPopulating
+        }
+    }
+
+    private fun updateOfflineControls(modelId: String) {
+        val isOfflineLocal = modelId == LocalAsrCatalog.QUALCOMM_ID ||
+            modelId == LocalAsrCatalog.TAGARELA_ID
+        offlineControls.visibility = if (isOfflineLocal) View.VISIBLE else View.GONE
+        hardwareRow.visibility = if (modelId == LocalAsrCatalog.QUALCOMM_ID) View.VISIBLE else View.GONE
+        if (!isOfflineLocal) return
+        val stored = storedThreads(modelId)
+        if (!threadsInput.hasFocus()) {
+            threadsInput.setText(stored.toString())
+        }
+        updateThreadsWarning(LocalAsrSettings.parseThreads(threadsInput.text?.toString().orEmpty()))
+        val backend = LocalAsrSettings.qualcommBackend()
+        hardwareEffective.text = when (modelId) {
+            LocalAsrCatalog.QUALCOMM_ID ->
+                if (backend == "npu") {
+                    "Hardware efetivo: NPU (encoder) + CPU com $stored threads"
+                } else {
+                    "Hardware efetivo: CPU com $stored threads"
+                }
+            else -> "Hardware efetivo: CPU INT8 com $stored threads"
+        }
+        findViewById<TextView>(R.id.stt_threads_label).text =
+            if (modelId == LocalAsrCatalog.QUALCOMM_ID && backend == "npu") "Threads da CPU:" else "Threads:"
+    }
+
+    private fun storedThreads(modelId: String): Int = when (modelId) {
+        LocalAsrCatalog.TAGARELA_ID -> LocalAsrSettings.tagarelaThreads()
+        else -> LocalAsrSettings.qualcommThreads()
+    }
+
+    private fun persistThreads(modelId: String, value: Int): Boolean = when (modelId) {
+        LocalAsrCatalog.TAGARELA_ID -> LocalAsrSettings.setTagarelaThreads(value)
+        LocalAsrCatalog.QUALCOMM_ID -> LocalAsrSettings.setQualcommThreads(value)
+        else -> false
+    }
+
+    private fun updateThreadsWarning(value: Int?) {
+        val cores = LocalAsrSettings.cores()
+        if (value != null && LocalAsrSettings.needsThreadWarning(value, cores)) {
+            threadsWarning.text = LocalAsrSettings.threadWarningText(cores)
+            threadsWarning.visibility = View.VISIBLE
+        } else {
+            threadsWarning.visibility = View.GONE
+        }
+    }
+
+    /** Marcador rapido de bloco (sem hash de GB na UI) para a variante escolhida. */
+    private fun qualcommVariantQuickInstalled(backend: String): Boolean {
+        val runtime = LocalAsrHost.runtime(this)
+        val blockId = if (backend == "npu") "qualcomm-npu" else "qualcomm-cpu"
+        val dir = runtime.installedBlockDir(blockId)
+        val encoderName = if (backend == "npu") "encoder_ctx.onnx" else "encoder.onnx"
+        return File(dir, ".asr-valid").isFile && File(dir, encoderName).isFile
+    }
+
+    private fun npuEligibilityNow(): LocalAsrHardwarePolicy.Eligibility {
+        val manifest = LocalAsrHost.manifest(this)
+        val npuInstalled = LocalAsrHost.installer(this).packageInstalled("qualcomm-npu", manifest)
+        return LocalAsrHardwarePolicy.npuEligibility(
+            LocalAsrHardwarePolicy.Input(
+                abi = LocalAsrEngines.abi(),
+                sdkInt = Build.VERSION.SDK_INT,
+                socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL ?: "" else "",
+                hasHtpV81Context = npuInstalled,
+                htpContextValid = npuInstalled,
+                qairtRuntimePresent = QairtDependencyManager.isInstalled(this),
+                htpStubPresent = QairtDependencyManager.htpArchitecture(this) == "81"
+            )
+        )
+    }
+
+    private fun offerLocalModels(category: String) {
+        startActivity(
+            Intent(this, LocalAsrModelsActivity::class.java)
+                .putExtra(LocalAsrModelsActivity.EXTRA_CATEGORY, category)
+        )
     }
 
     private fun populateText(purpose: TextModelPurpose, controls: TextModelControls) {

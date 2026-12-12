@@ -96,10 +96,16 @@ if (-not (Test-Path -LiteralPath $mapPath -PathType Leaf)) {
 }
 
 $mapText = Get-Content -LiteralPath $mapPath -Raw
-$mapped = @(
+# Sem Sort-Object -Unique: a segunda linha do mesmo basename precisa aparecer.
+$mappedAll = @(
     [regex]::Matches($mapText, '^\|\s*`([A-Za-z0-9_]+\.(?:kt|java))`', [System.Text.RegularExpressions.RegexOptions]::Multiline) |
         ForEach-Object { $_.Groups[1].Value }
-) | Sort-Object -Unique
+)
+$duplicate = @(
+    $mappedAll | Group-Object | Where-Object { $_.Count -gt 1 } |
+        ForEach-Object { "{0} (x{1})" -f $_.Name, $_.Count } | Sort-Object
+)
+$mapped = @($mappedAll | Sort-Object -Unique)
 
 $sourceSet = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)
 foreach ($name in $sources) { [void]$sourceSet.Add($name) }
@@ -108,6 +114,21 @@ foreach ($name in $mapped) { [void]$mappedSet.Add($name) }
 
 $missing = @($sources | Where-Object { -not $mappedSet.Contains($_) } | Sort-Object)
 $stale = @($mapped | Where-Object { -not $sourceSet.Contains($_) } | Sort-Object)
+
+# Fonte rastreada que sumiu do disco sem stage: `git ls-files --cached` continua
+# listando, então o skip de KDoc a esconderia. É ausência, não "sem KDoc".
+$absent = @(
+    $sourcePaths | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root $_) -PathType Leaf) } |
+        ForEach-Object { Split-Path -Leaf $_ } | Sort-Object
+)
+
+# Dois caminhos distintos com o mesmo basename: o mapa cita o nome, então o
+# contrato é ambíguo por construção — sinaliza em vez de fingir cobertura.
+$collisions = @(
+    $sourcePaths | Group-Object { Split-Path -Leaf $_ } |
+        Where-Object { @($_.Group | Sort-Object -Unique).Count -gt 1 }
+)
+$ambiguous = @($collisions | ForEach-Object { $_.Name } | Sort-Object)
 
 $noKdoc = @(
     @(
@@ -120,22 +141,30 @@ $noKdoc = @(
     ) | Sort-Object
 )
 
-$status = if ($missing.Count -eq 0 -and $stale.Count -eq 0 -and $noKdoc.Count -eq 0) { "pass" } else { "fail" }
-$exitCode = if ($status -eq "pass") { 0 } else { 2 }
+$ok = ($missing.Count -eq 0 -and $stale.Count -eq 0 -and $noKdoc.Count -eq 0 -and
+    $absent.Count -eq 0 -and $duplicate.Count -eq 0 -and $ambiguous.Count -eq 0)
+$status = if ($ok) { "pass" } else { "fail" }
+$exitCode = if ($ok) { 0 } else { 2 }
 
 $result = [ordered]@{
-    contract     = "sig-module-map/v1"
-    status       = $status
-    exitCode     = $exitCode
-    sourceCount  = @($sources).Count
-    mappedCount  = @($mapped).Count
-    missingCount = $missing.Count
-    staleCount   = $stale.Count
-    noKdocCount  = $noKdoc.Count
-    missing      = @($missing | Select-Object -First $preview)
-    stale        = @($stale | Select-Object -First $preview)
-    noKdoc       = @($noKdoc | Select-Object -First $preview)
-    comparison   = "production-sources-vs-MODULE-MAP.md"
+    contract       = "sig-module-map/v1"
+    status         = $status
+    exitCode       = $exitCode
+    sourceCount    = @($sources).Count
+    mappedCount    = @($mapped).Count
+    missingCount   = $missing.Count
+    staleCount     = $stale.Count
+    noKdocCount    = $noKdoc.Count
+    absentCount    = $absent.Count
+    duplicateCount = $duplicate.Count
+    ambiguousCount = $ambiguous.Count
+    missing        = @($missing | Select-Object -First $preview)
+    stale          = @($stale | Select-Object -First $preview)
+    noKdoc         = @($noKdoc | Select-Object -First $preview)
+    absent         = @($absent | Select-Object -First $preview)
+    duplicate      = @($duplicate | Select-Object -First $preview)
+    ambiguous      = @($ambiguous | Select-Object -First $preview)
+    comparison     = "production-sources-vs-MODULE-MAP.md"
 }
 
 if ($Json) {
@@ -152,6 +181,15 @@ if ($Json) {
         }
         if ($noKdoc.Count -gt 0) {
             [Console]::Error.WriteLine(("commit bloqueado: {0} fonte(s) sem KDoc acima da primeira declaração: {1}" -f $noKdoc.Count, (($noKdoc | Select-Object -First $preview) -join ", ")))
+        }
+        if ($absent.Count -gt 0) {
+            [Console]::Error.WriteLine(("commit bloqueado: {0} fonte(s) rastreado(s) sem arquivo no disco (removido sem stage): {1}" -f $absent.Count, (($absent | Select-Object -First $preview) -join ", ")))
+        }
+        if ($duplicate.Count -gt 0) {
+            [Console]::Error.WriteLine(("commit bloqueado: {0} basename(s) com linha duplicada no MODULE-MAP.md: {1}" -f $duplicate.Count, (($duplicate | Select-Object -First $preview) -join ", ")))
+        }
+        if ($ambiguous.Count -gt 0) {
+            [Console]::Error.WriteLine(("commit bloqueado: {0} basename(s) ambíguo(s) — mesmo nome em caminhos distintos: {1}" -f $ambiguous.Count, (($ambiguous | Select-Object -First $preview) -join ", ")))
         }
     }
 }

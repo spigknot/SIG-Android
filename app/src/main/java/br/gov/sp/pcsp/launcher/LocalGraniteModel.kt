@@ -71,9 +71,9 @@ internal object LocalGraniteModel {
     /** Mesma consulta de [fetch], bloqueante, para quem já está fora da UI
      *  (envio de arquivos e fatias ao vivo). Falha = null, nunca exceção: um
      *  `/health` indisponível não pode derrubar uma transcrição. */
-    fun fetchBlocking(client: OkHttpClient): String? =
+    fun fetchBlocking(client: OkHttpClient, onCall: (Call) -> Unit = {}): String? =
         runCatching {
-            metadataClient(client).newCall(request()).execute().use { response ->
+            metadataClient(client).newCall(request()).also(onCall).execute().use { response ->
                 check(response.isSuccessful) {
                     "Não foi possível consultar o modelo do servidor: HTTP ${response.code}."
                 }

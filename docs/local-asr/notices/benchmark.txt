@@ -1,0 +1,12 @@
+Amostra de benchmark bench_10s.wav (SIG Windows)
+
+Origem: arquivo gerado pelo projeto-empresa SIG (Windows), mantido em
+E:/SIG2/SIG-WIN-ASR-TEMP/bench_10s.wav — WAV PCM16 little-endian,
+16 kHz, mono, 160.000 amostras (320.044 bytes,
+SHA-256 8cdb920d51fc1db93b3ec45c0ff9e9b32998630cd9407e29339837064161c37b).
+Não é recorte do áudio de teste N3 nem contém dados pessoais ou de
+produção conhecidos; é a amostra já usada como contrato de benchmark
+(ensure_benchmark_audio) no app SIG Windows.
+
+Uso: apenas benchmark local ("Qual modelo usar?"), descarregada em
+cache privado do aparelho. Não é transcrição, não identifica pessoas.

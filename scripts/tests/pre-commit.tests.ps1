@@ -11,6 +11,8 @@ $copyPaths = @(
     "scripts\validate-agent-harness.ps1",
     "scripts\check-staged-snapshot.ps1",
     "scripts\check-module-map.ps1",
+    "scripts\check-code-map.ps1",
+    "scripts\check-context-budget.ps1",
     "scripts\lib\diagnostics.ps1"
 )
 New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
@@ -35,7 +37,9 @@ try {
         Copy-Item -LiteralPath $source -Destination $destination -Force
     }
     Set-Content -LiteralPath (Join-Path $tempRoot "tracked.txt") -Value "base" -Encoding ascii
-    Set-Content -LiteralPath (Join-Path $tempRoot "gradlew.bat") -Value @("@echo off", "exit /b 0") -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $tempRoot "AGENTS.md") -Value "# fixture" -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $tempRoot ".ignore") -Value "build/" -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $tempRoot "gradlew.bat") -Value @("@echo off", "echo ran > build_ran.flag", "exit /b 0") -Encoding ascii
     & git -C $tempRoot init -q *> $null
     & git -C $tempRoot config user.email "sig-tests@example.invalid" *> $null
     & git -C $tempRoot config user.name "SIG tests" *> $null
@@ -49,9 +53,23 @@ try {
         $ErrorActionPreference = $previousErrorActionPreference
     }
     if ($addExitCode -ne 0) { throw "git add falhou no repositório temporário" }
+    & git -C $tempRoot -c user.email="sig-tests@example.invalid" -c user.name="SIG tests" commit -qm init *> $null
+    Remove-Item -LiteralPath (Join-Path $tempRoot "build_ran.flag") -Force -ErrorAction SilentlyContinue
 
-    $clean = Invoke-Hook
-    if ($clean.ExitCode -ne 0 -or $clean.Output) { throw "hook falhou no snapshot limpo: $($clean.Output)" }
+    Add-Content -LiteralPath (Join-Path $tempRoot "tracked.txt") -Value "mudanca nao-android" -Encoding ascii
+    & git -C $tempRoot add tracked.txt *> $null
+    $nonAndroid = Invoke-Hook
+    if ($nonAndroid.ExitCode -ne 0 -or $nonAndroid.Output) { throw "hook falhou para mudanca nao-Android: $($nonAndroid.Output)" }
+    if (Test-Path -LiteralPath (Join-Path $tempRoot "build_ran.flag")) { throw "hook executou android-gates para mudanca nao-Android" }
+    & git -C $tempRoot -c user.email="sig-tests@example.invalid" -c user.name="SIG tests" commit -qm non-android *> $null
+    Remove-Item -LiteralPath (Join-Path $tempRoot "build_ran.flag") -Force -ErrorAction SilentlyContinue
+
+    New-Item -ItemType Directory -Force -Path (Join-Path $tempRoot "app") | Out-Null
+    Set-Content -LiteralPath (Join-Path $tempRoot "app\build.gradle") -Value "// fixture" -Encoding ascii
+    & git -C $tempRoot add app/build.gradle *> $null
+    $android = Invoke-Hook
+    if ($android.ExitCode -ne 0 -or $android.Output) { throw "hook falhou para mudanca Android: $($android.Output)" }
+    if (-not (Test-Path -LiteralPath (Join-Path $tempRoot "build_ran.flag"))) { throw "hook nao executou android-gates para mudanca Android" }
 
     Add-Content -LiteralPath (Join-Path $tempRoot "tracked.txt") -Value "divergencia staged"
     $blocked = Invoke-Hook

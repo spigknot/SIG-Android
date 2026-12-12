@@ -1,5 +1,32 @@
 # MODULE-MAP — inventário de arquivos do SIG Android
 
+## Rotas por tarefa
+
+| id | Pedido/sinônimos | Primeiro arquivo | Prova/teste ou guia |
+|---|---|---|---|
+| stt | Microfones, gravação, REST, WebSocket, lote | [RemoteSttActivity](app/src/main/java/br/gov/sp/pcsp/launcher/RemoteSttActivity.kt) | [Guia](docs/validation/STT_ACCEPTANCE.md) |
+| modelos | Seletores e configuração dos modelos | [ModelSettingsActivity](app/src/main/java/br/gov/sp/pcsp/launcher/ModelSettingsActivity.kt) | [Guia](docs/validation/STT_ACCEPTANCE.md) |
+| provedores | Idioma, chaves e provedores | [TranscriptionModelStore](app/src/main/java/br/gov/sp/pcsp/launcher/TranscriptionModelStore.kt) | [Guia](docs/validation/STT_ACCEPTANCE.md) |
+| relatorio | Exportação HTML e TXT | [TranscriptionReport](app/src/main/java/br/gov/sp/pcsp/launcher/TranscriptionReport.kt) | [Guia](docs/validation/STT_ACCEPTANCE.md) |
+| whisper | Whisper, áudio ao vivo, ORT, NPU | [WhisperActivity](app/src/main/java/br/gov/sp/pcsp/launcher/WhisperActivity.kt) | [Guia](docs/agents/native-package.md) |
+| granite | Granite e NAR | [GraniteActivity](app/src/main/java/br/gov/sp/pcsp/launcher/GraniteActivity.kt) | [Guia](docs/agents/native-package.md) |
+| texto | Tradução e Hy-MT2 | [TextoActivity](app/src/main/java/br/gov/sp/pcsp/launcher/TextoActivity.kt) | [Guia](docs/agents/native-package.md) |
+| ffmpeg | Conversão de mídia | [FfmpegActivity](app/src/main/java/br/gov/sp/pcsp/launcher/FfmpegActivity.kt) | [Guia](docs/agents/native-package.md) |
+| nativos | Pacotes nativos, QAIRT e R2 | [NativeDependencyManager](app/src/main/java/br/gov/sp/pcsp/launcher/NativeDependencyManager.kt) | [Guia](docs/agents/native-package.md) |
+| versao | Versão, atualização e release | [AppUpdateChecker](app/src/main/java/br/gov/sp/pcsp/launcher/AppUpdateChecker.kt) | [Guia](UPDATE.md) |
+| harness | Mapas, testes e validação | [Gate](scripts/validate-agent-harness.ps1) | [Contrato](docs/agents/validation.md) |
+
+## Manutenção do roteador
+
+<!-- code-map:begin -->
+**Mapa de código (roteador curado).** Tabela completa: [Rotas por tarefa](MODULE-MAP.md#rotas-por-tarefa). Leia só ela: heading e primeiras ~40 linhas — nunca o `MODULE-MAP.md` inteiro.
+
+- Ache a rota pelo pedido/sinônimo; abra só o primeiro arquivo e a fatia do dono/teste.
+- Confirme pelo símbolo e pela prova/teste citados na própria linha.
+- Sem rota? Inventário por área (`#a`–`#f`) e grep pelo heading ou termo, nesta ordem.
+- Manutenção: `pwsh -File scripts/check-code-map.ps1 -Sync`; o gate bloqueia drift.
+<!-- code-map:end -->
+
 Bússola do pacote `app/src/main/java/br/gov/sp/pcsp/launcher/`. O projeto é um
 **pacote plano** (sem subpastas), então o nome do arquivo é a única pista de onde
 mora o quê — este mapa é o índice que o código não tem.
@@ -30,6 +57,7 @@ também é bloqueado.
 5. **Sem arquivo genérico.** `Utils.kt`, `Helpers.kt`, `Common.kt` não entram: se
    a responsabilidade não cabe em uma linha, o arquivo está mal desenhado.
 
+<a id="a"></a>
 ## A. Telas (Activities) — UI
 
 | Arquivo | Responsabilidade |
@@ -43,6 +71,7 @@ também é bloqueado.
 | `ApiKeysSettingsActivity.kt` | Chaves de API: digitação, máscara, importação. |
 | `AdvancedSettingsActivity.kt` | Configurações avançadas: paralelismo e tabela de keywords. |
 | `ModelSettingsActivity.kt` | Servidores/modelos de texto e transcrição. |
+| `LocalAsrModelsActivity.kt` | Tela de modelos locais por categoria (offline/streaming): cards, baixar/instalar/excluir, configurar threads e assistente `Qual modelo usar?`. |
 | `PromptsSettingsActivity.kt` | PROMPTS: abas Histórico/Oitiva, editores System/User independentes, criação por +, importação e atualização R2. |
 | `RemoteSttActivity.kt` | **HOTSPOT**: transcrição remota REST + ao vivo (WS) e Ocorrência; UI e orquestração. |
 | `GraniteActivity.kt` | Transcrição/geração local com Granite (STT/TTS) + assistente. |
@@ -78,6 +107,7 @@ também é bloqueado.
 | `FfmpegCleanAudioActivity.kt` | Limpar/melhorar áudio. |
 | `TextoActivity.kt` | Ferramenta Texto: tradução Hy-MT2 no aparelho (modelos, backend, log). |
 
+<a id="b"></a>
 ## B. Views customizadas
 
 | Arquivo | Responsabilidade |
@@ -92,6 +122,7 @@ também é bloqueado.
 | `AppVersionTextView.kt` | TextView com a versão do app. |
 | `SystemBars.kt` | Extensão para system bars / edge-to-edge. |
 
+<a id="c"></a>
 ## C. Regra pura (seams sem UI/Activity)
 
 | Arquivo | Responsabilidade |
@@ -102,6 +133,22 @@ também é bloqueado.
 | `SttRequestBuilders.kt` | Contratos de requisição REST/WS por provedor (URL, header, form). |
 | `SttLanguageSettings.kt` | Regras de idioma por provedor STT. |
 | `SttDiarization.kt` | Regras de diarização por provedor/modo. |
+| `LocalAsrCatalog.kt` | Catálogo fechado ASR local/remoto por finalidade: IDs da matriz, títulos e descritores offline/online instalados. |
+| `SttRoutePolicy.kt` | Elegibilidade branco/vermelho/lote sem ping: locais instalados na ordem da matriz + remotos por chave; local nunca exige `/health`. |
+| `SttRunPlan.kt` | Plano imutável por execução: geração, IDs branco/vermelho/lote, idioma, diarização, keywords; local sem URL. |
+| `LocalAsrManifest.kt` | Manifesto R2 v1 verificado contra a âncora do APK: arquivos/pacotes com bytes Long e SHA-256, chaves hostis recusadas. |
+| `LocalAsrDownloadPolicy.kt` | Plano de download sem dupla contagem (compartilhados uma vez), decisões de retomada HTTP e redirecionamento só para a base pública. |
+| `LocalAsrHardwarePolicy.kt` | Elegibilidade NPU do Qualcomm: arm64-v8a + API 31 + SM8850 + contexto HTP v81 válido; troca sempre exige confirmação. |
+| `LocalAsrRecommendation.kt` | Estimativa sem instalados (espaço/RAM/C/ABI) e comparação medida: empates de 5%, prioridades streaming e aplicação só no canal de origem. |
+| `LocalAsrBenchmark.kt` | Benchmark no aparelho: aquecimento descartado, carga fria separada, duas passagens válidas e rajadas streaming por mudança de prévia. |
+| `SttControlPolicy.kt` | Canal por microfone (branco/vermelho), painel padrão branco/seguindo o ativo e opções ocultas nos locais sem apagar preferências. |
+| `SttBatchPlan.kt` | Matriz A×M do lote: chave `(runId, entrada, modelo)`, resultados por célula e motivos exatos de problema do relatório. |
+| `SttBatchHtml.kt` | HTML do lote idêntico ao Windows (`html_document`/`write_html_report`), com estatísticas no formato `_batch_report_stats`; sem PDF. |
+| `SttBatchRunner.kt` | Execução A×M: serial por coluna reusando sessão ou no máximo 2 workers com exclusão entre locais; falha de célula não interrompe o lote. |
+| `ParakeetTdt.kt` | Núcleo TDT (blank/duração/guarda de progresso/argmax estrito/NaN limpo) sobre stepper injetável de decoder+joint. |
+| `NemotronWordStabilizer.kt` | Prefixo estável/cauda do Nemotron: palavra confirmada só em duas parciais seguidas fora da última posição; nunca retrai. |
+| `LocalAsrEngine.kt` | Contratos dos motores locais: resultado tipado (sucesso/sem fala/cancelado/falha por fase) e interfaces offline/streaming idempotentes. |
+| `LocalAsrPcm.kt` | PCM16 LE ↔ float (`/32768f`), WAV 16 kHz mono e leitura por faixa sem carregar o arquivo inteiro. |
 | `SttKeywords.kt` | Keywords do STT: normalização, limites e parâmetro por provedor. |
 | `SttKeywordProfiles.kt` | Perfis de keywords (listas nomeadas) e a seleção ativa do app. |
 | `SttKeywordsHelp.kt` | Texto da ajuda das keywords (o que faz e o limite de cada modelo). |
@@ -112,6 +159,7 @@ também é bloqueado.
 | `WhisperApresentacaoObservador.kt` | ADENDO 26 §2: contrato assíncrono segmento→apresentação (identidade job/attempt, emissão × post executado, recusa por destroy/geração, recibo final e fases na mesma origem `compute_inicio`). |
 | `WhisperApresentacaoRegistro.kt` | ADENDO 27 §2: registro do recibo por tentativa — observador + DESTINO preso à identidade (job/attempt/entrada) + reserva de publicação única; nunca `tempSessionDir` nem "último global". |
 | `SttLiveAudioFlow.kt` | Cadência PCM, pausa com silêncio e política de replay por provedor ao vivo. |
+| `SttRefinement.kt` | Ocorrência: captura temporária do microfone vermelho e refinamento reversível offline/REST. |
 | `TranscriptionReport.kt` | Relatório HTML, log de terminal, nomes e tamanhos. |
 | `DownloadSizeFormat.kt` | Tamanhos de download: base decimal, plano por arquivo e log do download. |
 | `DownloadFileStorage.kt` | Validação de tamanho e ativação de downloads com preservação do arquivo anterior. |
@@ -197,21 +245,32 @@ também é bloqueado.
 | `sig_attempt_request.h` | R25/REQ: parser/validador puro do pedido da tentativa (`v=1;k=v;…`), com INVALID vs UNSUPPORTED, chave desconhecida/repetida recusada e identidade de 64 bits — validado antes de qualquer compute. |
 | `sig_vk_ledger.h` | R25/GPU-K1: ledger por unidade de submissão (fila, fence, geração, estado) com admissão K antes do `queue.submit`, conclusão só em SUCESSO e fence reciclada marcada STALE — em `whisper.cpp/ggml/src/ggml-vulkan/`. |
 
+<a id="d"></a>
 ## D. Motores locais (inferência)
 
 | Arquivo | Responsabilidade |
 |---|---|
 | `GraniteEngine.kt` | Motor Granite: frontend ONNX, AGC e execução. |
 | `GraniteNarEngine.kt` | Motor Granite NAR: CTC, half-float, frontend. |
+| `ParakeetFrontend.kt` | Frontend do Parakeet: mel slaney, pre-emphasis, STFT Hann e normalização por janela (porte do extractor). |
+| `ParakeetTokenizer.kt` | Vocab 8193 + especiais do Parakeet-TDT; `▁` vira espaço, IDs fora do vocab são erro. |
+| `ParakeetStitch.kt` | Janelas K1 (passo/contextos/fronteiras) + costura W2 por palavra com normalização N3; sem segunda passada. |
+| `QualcommParakeetEngine.kt` | Qualcomm CPU/HTP por janelas K1+W2: encoder por caminho, threads na CPU (auxiliar no NPU), tensores fechados por passo. |
+| `TagarelaEngine.kt` | TAGARELA Sherpa CPU em blocos ≤30 s com contexto de 1 s e corte no silêncio; palavras por timestamp ao núcleo dono, sem carregar o áudio inteiro. |
+| `NemotronEngine.kt` | Nemotron online isolado: `/32768f`, dreno sem polling, `pt-BR` todo stream, final nativo único e reset só do stream. |
+| `LocalAsrLiveSession.kt` | Sessão ao vivo local: produtor sem inferência, fila limitada com spool em disco, pausa sem contar fala e final nativo único no stop. |
 | `WhisperNative.kt` | Ponte JNI do Whisper (load/transcribe/cancel). |
 | `TranscriptAssistantClient.kt` | Cliente do assistente de texto (histórico, nomes). |
 
+<a id="e"></a>
 ## E. Estado e preferências
 
 | Arquivo | Responsabilidade |
 |---|---|
 | `ModelServerStore.kt` | Servidores/modelos configurados (texto e transcrição). |
 | `TranscriptionModelStore.kt` | Modelos de transcrição selecionados e cache em memória do modelo Granite NAR anunciado. |
+| `LocalAsrSettings.kt` | Persistência das escolhas STT separadas (branco/vermelho/lote) e migração transacional do legado; threads 1..64 e fórmula Nemotron `max(1,C-1)`. |
+| `LocalAsrInstallStore.kt` | Estados por pacote do ASR local em JSON atômico (ausente → instalado/inválido), sem UI nem download. |
 | `PromptTemplateStore.kt` | Prompts em uso da ferramenta Ocorrência + prompts legados de partes/qualificação. |
 | `GrokApiSettings.kt` | Preferências e chaves das integrações de API. |
 | `GeminiSttQuotaStore.kt` | Persistencia privada da cota Gemini por hash da chave, sem segredos. |
@@ -227,6 +286,7 @@ também é bloqueado.
 | `FfmpegRecoveryStore.kt` | Registro persistente de entradas e etapas concluídas das ferramentas FFmpeg. |
 | `FfmpegTaskTracker.kt` | Estado das tarefas FFmpeg (progresso, encoder). |
 
+<a id="f"></a>
 ## F. Sistema e dependências
 
 | Arquivo | Responsabilidade |
@@ -245,6 +305,12 @@ também é bloqueado.
 | `WhisperNpuAceiteReceipt.kt` | R102 §T01: recibo do harness de aceite (roteada/efetiva, versões, tempos, três instantes do cancelamento) com texto restrito ao arquivo do EV. |
 | `NativeDependencyPrompt.kt` | Diálogo de download do pacote nativo. |
 | `DownloadPlanDialog.kt` | Diálogo de download com lista rolável e log que acumula (todas as telas). |
+| `LocalAsrDownloader.kt` | Download HTTPS retomável do ASR local: `.part`+metadados, Range/If-Range, SHA integral, cancelamento e redirects só para a base pública. |
+| `LocalAsrInstaller.kt` | Instalação transacional por blocos compartilhados: staging validado, motor provado antes da promoção, rename com backup/rollback e GC adiada de runtime mapeado. |
+| `LocalAsrRuntime.kt` | Raízes privadas `asr-local/v1` (downloads/staging/installed/state/benchmark) e marcadores de coleta adiada. |
+| `LocalAsrOperations.kt` | Escopo de aplicação: um job por chave com registro atômico, estado observável e reconexão de tela sem cancelar operações. |
+| `LocalAsrEngines.kt` | Fábrica dos motores sobre blocos instalados, registro do JNI Sherpa, opções HTP/QAIRT e validador real de bloco em staging. |
+| `LocalAsrHost.kt` | Fiação em escopo de aplicação: runtime/installer/manifesto/operations únicos, download sem instalar e fábrica de benchmark do produto. |
 
 ## Adicionar arquivo novo
 
@@ -301,3 +367,47 @@ mora no KDoc do arquivo e nos testes, não aqui.
 | `WhisperOrtAdmission.kt` | Admissão single-flight, identidade e terminal da rota ORT. |
 | `WhisperOrtAtomicFileStore.kt` | Gravação atômica e recuperação de arquivos ORT. |
 | `WhisperOrtDownloadOwner.kt` | Posse de download por processo e cancelamento serializado com ativação. |
+
+## Hotspots e detalhe técnico
+
+### Hotspot principal: STT (`RemoteSttActivity.kt`)
+| Rota | Onde | Risco | Verificador |
+|---|---|---|---|
+| Decisão sync/async + polling AssemblyAI | `AssemblyAiAsyncFlow.kt` (seam puro) + `sendAssemblyaiAsyncTranscription` | loop sem término, perda de diagnóstico | `.\gradlew.bat :app:testDebugUnitTest` (AssemblyAiAsyncFlowTest) |
+| Parâmetros de idioma por provedor | `SttLanguageSettings.kt` | vazamento de parâmetro entre provedores | testes unitários (SttLanguageSettings/SttDiarizationTest) |
+| Diarização por provedor | `SttDiarization.kt` | parâmetro errado por provedor/modo | testes unitários (SttDiarizationTest) |
+| Contratos de requisição REST/WS | `SttRequestBuilders.kt` + `send*ApiTranscription` | erro de URL/form/header por provedor | `SttRequestBuildersTest` + gates completos |
+| Fluxo REST (arquivos) | `send*ApiTranscription` + `transcription_form_fields` | erro de form/header por provedor | testes de contrato + teste real com chave |
+| Fluxo WebSocket (ao vivo) | handlers `handleGrokLiveEvent`/Deepgram/AssemblyAI/Scribe | finalização travada, reconexão | testes de contrato + teste em campo |
+| Correlação de diagnóstico live | `LiveDiagnosticContext.kt` + `emitGrokConnectionEvent` | estado sem vínculo com resultado/diagnóstico | `LiveDiagnosticContextTest` + cenário de reconexão |
+| Regras de idioma/diarização na UI | `refreshGrokApiControls` / `showLiveLanguageMenu` | checkbox/idioma sumindo por modo | testes unitários + `.\gradlew.bat :app:lintDebug` |
+
+### Whisper e ORT
+
+Consulte WhisperActivity para a sessão, WhisperOrtPackageInstaller para a instalação e WhisperOrtHtpAdmissao para a compatibilidade. Preserve diagnóstico e provas de backend. Valide o pacote por ABI conforme docs/agents/native-package.md.
+
+### Seams puros (regra de negócio fora da Activity)
+| Seam | O que contém | Verificador |
+|---|---|---|
+| Classe `SttResponseParsers.kt` | leitura das respostas REST/SSE/WS (Granite/Grok/Metamuse/Alibaba, timestamps, diarização) | Classe `SttResponseParsersTest` |
+| Classe `TranscriptionReport.kt` | relatório HTML, log, nomes de arquivo, tamanhos | Classe `TranscriptionReportTest` |
+| Classe `SttAudioProbe.kt` | sondagem FFmpeg + parse da saída | Classe `SttAudioProbeTest` |
+| Classe `LittleEndianIo.kt` | leitura/escrita little-endian (WAV/pacotes) | Classe `LittleEndianIoTest` |
+| Classe `GraniteBinarySupport.kt` | byte↔codepoint, cadeia de erro, WAV 16k mono, floats | Classe `GraniteBinarySupportTest` |
+| Classe `MediaUriSupport.kt` | nome de arquivo de URI, permissão de pasta | usada por 8 Activities |
+| Classe `MediaTypeRules.kt` | isVideo/isAudio/isSupportedMedia/guessMime/contentMimeForUpload | Classe `MediaTypeRulesTest` |
+
+### Aceite de transcrição
+
+| Prova | Entrada controlada | Resultado obrigatório | Evidência de falha |
+|---|---|---|---|
+| REST (arquivos) | Áudio curto aprovado + provedor/chave de teste autorizados | Resposta HTTP esperada e transcrição não vazia, com form/header conforme a rota | Classe `terminal.txt`, `log.txt` e `correlation.txt` redigidos; nunca chave ou áudio |
+| WebSocket (ao vivo) | Dispositivo aprovado + microfone autorizado + provedor live | sequência de conexão, parcial/final, finalização e desconexão sem travamento; reconexão deve ser observável quando provocada | estados `RECONNECTING`, `RECONNECTED`, `RECONNECT_FAILED`, `AUDIO_LOST` e diagnóstico redigido |
+
+### Entrega de pacotes
+
+| Rota | Verificador |
+|---|---|
+| Release somente do APK | confirmar que não há mudança em `NativeDependencyManager.kt` nem no contrato dos pacotes |
+| Release do pacote nativo | Classe `.\scripts\build-android-native-dependencies.ps1 -Version <N>` (ver `native-dependencies/README.md`) |
+| Aceitação do pacote nativo | Classe `.\scripts\verify-native-dependencies.ps1 -Version <N> -OutputDir native-dependencies\build` |
