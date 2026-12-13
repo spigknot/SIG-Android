@@ -1049,6 +1049,32 @@ class LocalAsrInstallerTest {
     }
 
     @Test
+    fun packageInstalledQuick_acceptsValidMarkerAndRejectsDrift() {
+        val root = newRoot()
+        val world = World(root)
+        val entriesV1 = arrayOf(
+            "qualcomm/common/decoder.onnx" to "decoder-v1",
+            "qualcomm/cpu/encoder.onnx" to "encoder-v1"
+        )
+        entriesV1.forEach { world.put(it.first, it.second) }
+        val manifestV1 = manifestFor(*entriesV1)
+        val installer = LocalAsrInstaller(root, LocalAsrRuntime(root))
+        assertTrue(installer.install(listOf("qualcomm-cpu"), manifestV1).success)
+        assertTrue(installer.packageInstalledQuick("qualcomm-cpu", manifestV1))
+
+        // Manifesto diferente (outro sha256) e rejeitado imediatamente.
+        val manifestV2 = manifestFor(
+            "qualcomm/common/decoder.onnx" to "decoder-v1",
+            "qualcomm/cpu/encoder.onnx" to "encoder-v2"
+        )
+        assertFalse(installer.packageInstalledQuick("qualcomm-cpu", manifestV2))
+
+        // Arquivo truncado/alterado em tamanho e rejeitado.
+        File(File(root, "installed/qualcomm-cpu"), "encoder.onnx").writeText("curto")
+        assertFalse(installer.packageInstalledQuick("qualcomm-cpu", manifestV1))
+    }
+
+    @Test
     fun deferredGc_rechecksMappedUnderLock() {
         val root = newRoot()
         val world = World(root)

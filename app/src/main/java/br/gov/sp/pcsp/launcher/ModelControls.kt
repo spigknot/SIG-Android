@@ -26,7 +26,7 @@ internal fun Button.styleModelButton() {
         ColorStateList(states, intArrayOf(disabled, active, active, normal))
     val check = this is CompoundButton
     val shape = GradientDrawable().apply {
-        cornerRadius = dp(12).toFloat()
+        cornerRadius = dp(8).toFloat()
         color = colors(0xff121a20.toInt(), 0xff123944.toInt(), 0xff10232e.toInt())
         setStroke(dp(1), colors(0xff28343b.toInt(), 0xff5edaf2.toInt(), 0xff305362.toInt()))
     }
@@ -37,14 +37,15 @@ internal fun Button.styleModelButton() {
     setTextColor(colors(0xff919fa7.toInt(), 0xffbcf6ff.toInt(), 0xffedfaff.toInt()))
     if (this is CompoundButton) buttonTintList = ColorStateList.valueOf(0xff5edaf2.toInt())
     isAllCaps = false
+    includeFontPadding = false
     textSize = if (check) 11f else 12f
     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     letterSpacing = 0f
     minWidth = 0
     minimumWidth = 0
-    minHeight = dp(48)
-    minimumHeight = dp(48)
-    setPaddingRelative(dp(if (check) 4 else 12), dp(6), dp(12), dp(6))
+    minHeight = dp(32)
+    minimumHeight = dp(32)
+    setPaddingRelative(dp(if (check) 4 else 10), dp(4), dp(10), dp(4))
 }
 
 /** O Spinner conserva foco, seleção e seta nativos; o texto pode quebrar antes de CPU/NPU. */
@@ -55,16 +56,18 @@ internal fun modelSpinnerAdapter(activity: android.app.Activity, labels: List<St
         private fun row(position: Int, recycled: View?, popup: Boolean): TextView {
             val view = recycled as? TextView ?: TextView(activity).apply {
                 gravity = android.view.Gravity.CENTER_VERTICAL
-                minimumHeight = (48 * unit).roundToInt()
-                val inset = (12 * unit).roundToInt()
-                setPaddingRelative(inset, inset / 2, inset, inset / 2)
+                minimumHeight = (34 * unit).roundToInt()
+                includeFontPadding = false
+                val hInset = (10 * unit).roundToInt()
+                val vInset = (5 * unit).roundToInt()
+                setPaddingRelative(hInset, vInset, hInset, vInset)
                 textSize = 11f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             }
             view.text = getItem(position)
             view.setTextColor(if (popup) 0xffedfaff.toInt() else 0xffbcf6ff.toInt())
             view.background = GradientDrawable().apply {
-                cornerRadius = (if (popup) 0f else 12f) * unit
+                cornerRadius = (if (popup) 0f else 8f) * unit
                 setColor(if (popup) 0xff10232e.toInt() else 0xff123944.toInt())
                 setStroke(unit.roundToInt(), 0xff305362.toInt())
             }

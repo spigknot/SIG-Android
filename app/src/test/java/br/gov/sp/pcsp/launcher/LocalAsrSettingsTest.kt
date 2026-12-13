@@ -85,9 +85,17 @@ class LocalAsrSettingsTest {
     }
 
     @Test
-    fun offlineDefaults_qualcomm2Tagarela4() {
-        assertEquals(2, LocalAsrSettings.DEFAULT_QUALCOMM_THREADS)
-        assertEquals(4, LocalAsrSettings.DEFAULT_TAGARELA_THREADS)
+    fun allLocalModelsDefault_followCoresMinusOne() {
+        assertEquals(1, LocalAsrSettings.defaultThreads(1))
+        assertEquals(1, LocalAsrSettings.defaultThreads(2))
+        assertEquals(3, LocalAsrSettings.defaultThreads(4))
+        assertEquals(7, LocalAsrSettings.defaultThreads(8))
+        assertEquals(11, LocalAsrSettings.defaultThreads(12))
+        // Todos os modelos locais (offline e streaming) caem em n - 1 quando sem override válido.
+        for (id in LocalAsrCatalog.OFFLINE_IDS + LocalAsrCatalog.ONLINE_IDS) {
+            assertEquals(7, LocalAsrSettings.effectiveThreads(id, "", 0, 8))
+            assertEquals(3, LocalAsrSettings.effectiveThreads(id, "", 0, 4))
+        }
     }
 
     @Test

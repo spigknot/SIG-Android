@@ -48,9 +48,9 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:background="#88101418"
+                android:background="@drawable/local_asr_card"
                 android:orientation="vertical"
-                android:padding="8dp">
+                android:padding="14dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -63,15 +63,16 @@
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
                         android:text="Conversões paralelas"
-                        android:textColor="#FFFFFFFF" />
+                        android:textColor="#FFCFD8DC" />
 
                     <EditText
                         android:id="@+id/edit_conversion_parallelism"
                         android:layout_width="74dp"
                         android:layout_height="wrap_content"
+                        android:backgroundTint="#FF305362"
                         android:gravity="center"
                         android:inputType="number"
-                        android:textColor="#FFFFFFFF" />
+                        android:textColor="#FFEDFAFF" />
                 </LinearLayout>
 
                 <LinearLayout
@@ -85,35 +86,36 @@
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
                         android:text="Requisições paralelas"
-                        android:textColor="#FFFFFFFF" />
+                        android:textColor="#FFCFD8DC" />
 
                     <EditText
                         android:id="@+id/edit_request_parallelism"
                         android:layout_width="74dp"
                         android:layout_height="wrap_content"
+                        android:backgroundTint="#FF305362"
                         android:gravity="center"
                         android:inputType="number"
-                        android:textColor="#FFFFFFFF" />
+                        android:textColor="#FFEDFAFF" />
                 </LinearLayout>
             </LinearLayout>
 
             <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
                 <TextView style="@style/SettingsHeader" android:layout_width="0dp" android:layout_weight="1" android:text="Keywords" />
-                <TextView android:id="@+id/button_keywords_help" android:layout_width="28dp" android:layout_height="28dp" android:layout_marginTop="14dp" android:gravity="center" android:text="?" android:textColor="#FFB8F7FF" android:textSize="15sp" android:textStyle="bold" />
+                <TextView android:id="@+id/button_keywords_help" android:layout_width="28dp" android:layout_height="28dp" android:layout_marginTop="10dp" android:gravity="center" android:text="?" android:textColor="#FF80DEEA" android:textSize="15sp" android:textStyle="bold" />
             </LinearLayout>
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:background="#88101418" android:orientation="vertical" android:padding="8dp">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:background="@drawable/local_asr_card" android:orientation="vertical" android:padding="14dp">
                 <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
-                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Editando:" android:textColor="#FFFFFFFF" android:textSize="13sp" />
-                    <TextView android:id="@+id/button_keyword_profile" android:layout_width="0dp" android:layout_height="32dp" android:layout_weight="1" android:layout_marginStart="6dp" android:background="@drawable/ffmpeg_outline_button_bg" android:clickable="true" android:focusable="true" android:foreground="?attr/selectableItemBackground" android:gravity="center_vertical|start" android:paddingStart="9dp" android:paddingEnd="9dp" android:text="Perfil" android:textColor="#FFFFFFFF" android:textSize="12sp" android:textStyle="bold" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Editando:" android:textColor="#FFCFD8DC" android:textSize="13sp" />
+                    <TextView android:id="@+id/button_keyword_profile" android:layout_width="0dp" android:layout_height="32dp" android:layout_weight="1" android:layout_marginStart="6dp" android:background="@drawable/ffmpeg_outline_button_bg" android:clickable="true" android:focusable="true" android:foreground="?attr/selectableItemBackground" android:gravity="center_vertical|start" android:paddingStart="9dp" android:paddingEnd="9dp" android:text="Perfil" android:textColor="#FFEDFAFF" android:textSize="12sp" android:textStyle="bold" />
                     <ImageButton android:id="@+id/button_add_profile" android:layout_width="40dp" android:layout_height="40dp" android:layout_marginStart="8dp" android:background="@drawable/ffmpeg_outline_green_button_bg" android:contentDescription="Criar perfil de keywords" android:foreground="?attr/selectableItemBackground" android:padding="8dp" android:scaleType="fitCenter" android:src="@drawable/ic_ffmpeg_plus" app:tint="#FF2ECC71" />
                     <ImageButton android:id="@+id/button_remove_profile" android:layout_width="40dp" android:layout_height="40dp" android:layout_marginStart="6dp" android:background="@drawable/ffmpeg_outline_red_button_bg" android:contentDescription="Excluir perfil de keywords" android:foreground="?attr/selectableItemBackground" android:padding="8dp" android:scaleType="fitCenter" android:src="@drawable/ic_ffmpeg_minus" app:tint="#FFFF4A4A" />
                 </LinearLayout>
-                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
-                    <EditText android:id="@+id/input_keyword" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:hint="Digite a palavra" android:imeOptions="actionDone" android:inputType="text" android:maxLength="50" android:maxLines="1" android:textColor="#FFFFFFFF" android:textColorHint="#FF888888" android:textSize="13sp" />
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:gravity="center_vertical" android:orientation="horizontal">
+                    <EditText android:id="@+id/input_keyword" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:backgroundTint="#FF305362" android:hint="Digite a palavra" android:imeOptions="actionDone" android:inputType="text" android:maxLength="50" android:maxLines="1" android:textColor="#FFEDFAFF" android:textColorHint="#FF78909C" android:textSize="13sp" />
                     <ImageButton android:id="@+id/button_add_keyword" android:layout_width="40dp" android:layout_height="40dp" android:layout_marginStart="8dp" android:background="@drawable/ffmpeg_outline_green_button_bg" android:contentDescription="Adicionar keyword" android:foreground="?attr/selectableItemBackground" android:padding="8dp" android:scaleType="fitCenter" android:src="@drawable/ic_ffmpeg_plus" app:tint="#FF2ECC71" />
                     <ImageButton android:id="@+id/button_remove_keyword" android:layout_width="40dp" android:layout_height="40dp" android:layout_marginStart="6dp" android:background="@drawable/ffmpeg_outline_red_button_bg" android:contentDescription="Excluir keyword selecionada" android:foreground="?attr/selectableItemBackground" android:padding="8dp" android:scaleType="fitCenter" android:src="@drawable/ic_ffmpeg_minus" app:tint="#FFFF4A4A" />
                 </LinearLayout>
-                <TextView android:id="@+id/keyword_empty" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="Nenhuma keyword cadastrada." android:textColor="#FF888888" android:textSize="12sp" />
+                <TextView android:id="@+id/keyword_empty" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="Nenhuma keyword cadastrada." android:textColor="#FFB0BEC5" android:textSize="12sp" />
                 <ScrollView android:id="@+id/keyword_scroll" android:layout_width="match_parent" android:layout_height="260dp" android:layout_marginTop="6dp" android:background="@drawable/ffmpeg_outline_button_bg" android:clipToPadding="false" android:visibility="gone">
                     <LinearLayout android:id="@+id/keyword_rows" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="1dp" />
                 </ScrollView>

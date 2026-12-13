@@ -280,6 +280,40 @@ object LocalAsrRecommendation {
         )
     }
 
+    /** Recomendação de threads ideais para um modelo/rota medido. */
+    data class ThreadRecommendation(
+        val routeId: String,
+        val modelId: String,
+        val backend: String = "",
+        val threads: Int
+    )
+
+    /** Threads ideais medidas para cada modelo offline válido (sem alterar seleção). */
+    fun recommendedThreadsOffline(points: List<OfflinePoint>): List<ThreadRecommendation> =
+        bestPerRoute(points).values
+            .filter { it.threads in LocalAsrSettings.MIN_THREADS..LocalAsrSettings.MAX_THREADS }
+            .map { point ->
+                ThreadRecommendation(
+                    routeId = point.routeId,
+                    modelId = point.modelId,
+                    backend = point.backend,
+                    threads = point.threads
+                )
+            }
+
+    /** Threads ideais medidas para cada modelo streaming válido (sem alterar seleção). */
+    fun recommendedThreadsStreaming(points: List<StreamPoint>): List<ThreadRecommendation> =
+        bestStreamingPerModel(points).values
+            .filter { it.threads in LocalAsrSettings.MIN_THREADS..LocalAsrSettings.MAX_THREADS }
+            .map { point ->
+                ThreadRecommendation(
+                    routeId = point.routeId,
+                    modelId = point.modelId,
+                    backend = "",
+                    threads = point.threads
+                )
+            }
+
     /** Aplica o vencedor somente no canal de origem (modelo/rota editavel). */
     fun applyWinner(
         state: LocalAsrSettings.State,

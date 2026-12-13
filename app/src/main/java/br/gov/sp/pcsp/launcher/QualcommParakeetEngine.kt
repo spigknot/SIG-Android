@@ -150,6 +150,14 @@ class QualcommParakeetEngine(
         cancel: () -> Boolean,
         progress: (Int) -> Unit,
         onFirstText: () -> Unit
+    ): TranscriptionOutcome = transcribe(source, cancel, progress, onFirstText) { }
+
+    override fun transcribe(
+        source: File,
+        cancel: () -> Boolean,
+        progress: (Int) -> Unit,
+        onFirstText: () -> Unit,
+        onPartialText: (String) -> Unit
     ): TranscriptionOutcome {
         if (closed) return TranscriptionOutcome.failure("load", "motor fechado")
         val total = try {
@@ -171,18 +179,36 @@ class QualcommParakeetEngine(
         val env = OrtEnvironment.getEnvironment()
         val stepper = OrtStepper(env, decoder, joint)
         var firstTextSignaled = false
+        var stitchedPrefix = ""
+        val currentWindowIds = mutableListOf<Int>()
+        var lastPartialPublishedAt = 0L
+        var lastPublishedText = ""
+        fun publishPartial(force: Boolean = false) {
+            val now = System.nanoTime()
+            if (!force && now - lastPartialPublishedAt < 100_000_000L) return
+            val tail = if (currentWindowIds.isEmpty()) "" else activeTokenizer.decode(currentWindowIds).trim()
+            val combined = listOf(stitchedPrefix, tail).filter { it.isNotBlank() }.joinToString(" ")
+            if (combined.isNotBlank() && combined != lastPublishedText) {
+                lastPublishedText = combined
+                lastPartialPublishedAt = now
+                onPartialText(combined)
+            }
+        }
         val tdt = ParakeetTdt(stepper) { id ->
             // Registra a emissão no decoder, não a conclusão da janela inteira.
             if (!firstTextSignaled && activeTokenizer.decode(listOf(id)).isNotBlank()) {
                 firstTextSignaled = true
                 onFirstText()
             }
+            currentWindowIds += id
+            publishPartial()
         }
 
         val janelas = ParakeetWindows.planeja(total)
         val toksPorJanela = mutableListOf<List<ParakeetStitch.Tok>>()
         for (janela in janelas) {
             if (cancel()) return TranscriptionOutcome.cancelled()
+            currentWindowIds.clear()
             val trecho = try {
                 LocalAsrPcm.readRangeFloat(source, janela.fs.toLong(), janela.fe.toLong())
             } catch (error: Exception) {
@@ -213,6 +239,14 @@ class QualcommParakeetEngine(
             toksPorJanela += outcome.tokens.map { token ->
                 ParakeetStitch.Tok(token.id, token.frame, token.dur, activeTokenizer.idToToken(token.id))
             }
+            val doneWindows = janelas.subList(0, toksPorJanela.size)
+            val partialEnd = doneWindows.last().fe
+            val partialBorders = ParakeetWindows.fronteiras(doneWindows, partialEnd)
+            val partialArrays = doneWindows.map { intArrayOf(it.indice, it.fs, it.fe) }
+            val partialWords = ParakeetStitch.w2(partialArrays, toksPorJanela, partialBorders, partialEnd.toLong())
+            stitchedPrefix = activeTokenizer.decode(partialWords.flatMap { it.toks }).trim()
+            currentWindowIds.clear()
+            publishPartial(force = true)
             progress(janela.indice + 1)
         }
         val fronteiras = ParakeetWindows.fronteiras(janelas, total)

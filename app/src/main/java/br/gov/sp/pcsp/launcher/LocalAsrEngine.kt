@@ -43,6 +43,20 @@ interface OfflineEngine {
         onFirstText: () -> Unit
     ): TranscriptionOutcome = transcribe(source, cancel, progress)
 
+    /**
+     * Variante com prévia incremental de texto durante a transcrição.
+     * Motores que decodificam progressivamente (ex.: Qualcomm Parakeet por
+     * janelas/tokens) emitem o texto acumulado em [onPartialText]; demais
+     * motores ignoram o callback e seguem pelo caminho padrão.
+     */
+    fun transcribe(
+        source: File,
+        cancel: () -> Boolean,
+        progress: (Int) -> Unit,
+        onFirstText: () -> Unit,
+        onPartialText: (String) -> Unit
+    ): TranscriptionOutcome = transcribe(source, cancel, progress, onFirstText)
+
     /** Libera sessoes/recognizers; idempotente. */
     fun close()
 }

@@ -26,8 +26,6 @@ object LocalAsrSettings {
     // v2: separação Parakeet CPU/NPU — quem já estava em v1 com o ID legado
     // `local.qualcomm` precisa remigrar para `local.qualcomm-cpu`/`-npu`.
     const val SPLIT_VERSION = 2
-    const val DEFAULT_QUALCOMM_THREADS = 2
-    const val DEFAULT_TAGARELA_THREADS = 4
     const val MIN_THREADS = 1
     const val MAX_THREADS = 64
 
@@ -46,8 +44,11 @@ object LocalAsrSettings {
     /** Núcleos disponíveis ao processo no aparelho (`C` da matriz §0). */
     fun cores(): Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
 
+    /** Threads padrão de todos os modelos locais no Android: `max(1, C - 1)`. */
+    fun defaultThreads(cores: Int = cores()): Int = maxOf(1, cores.coerceAtLeast(1) - 1)
+
     /** Threads automáticas do Nemotron: `max(1, C-1)` quando não há override. */
-    fun nemotronThreads(cores: Int): Int = maxOf(1, cores.coerceAtLeast(1) - 1)
+    fun nemotronThreads(cores: Int): Int = defaultThreads(cores)
 
     /** É uma variante Nemotron (320/560/1120) com threads manuais próprias? */
     fun isNemotronRoute(routeId: String): Boolean = routeId in setOf(
@@ -96,9 +97,9 @@ object LocalAsrSettings {
             LocalAsrCatalog.QUALCOMM_ID, LocalAsrCatalog.QUALCOMM_CPU_ID,
             LocalAsrCatalog.QUALCOMM_NPU_ID ->
                 // CPU direta ou CPU auxiliar do modo NPU: governa a parte CPU.
-                stored.takeIf { it in MIN_THREADS..MAX_THREADS } ?: DEFAULT_QUALCOMM_THREADS
+                stored.takeIf { it in MIN_THREADS..MAX_THREADS } ?: defaultThreads(cores)
             LocalAsrCatalog.TAGARELA_ID ->
-                stored.takeIf { it in MIN_THREADS..MAX_THREADS } ?: DEFAULT_TAGARELA_THREADS
+                stored.takeIf { it in MIN_THREADS..MAX_THREADS } ?: defaultThreads(cores)
             else -> stored.coerceIn(MIN_THREADS, MAX_THREADS)
         }
     }
@@ -247,8 +248,11 @@ object LocalAsrSettings {
         }
     }
 
-    fun qualcommThreads(): Int = preferences().getInt(KEY_QUALCOMM_THREADS, DEFAULT_QUALCOMM_THREADS)
-        .takeIf { it in MIN_THREADS..MAX_THREADS } ?: DEFAULT_QUALCOMM_THREADS
+    fun qualcommThreads(): Int {
+        val prefs = preferences()
+        val stored = if (prefs.contains(KEY_QUALCOMM_THREADS)) prefs.getInt(KEY_QUALCOMM_THREADS, 0) else null
+        return stored?.takeIf { it in MIN_THREADS..MAX_THREADS } ?: defaultThreads(cores())
+    }
 
     fun setQualcommThreads(value: Int): Boolean {
         if (value !in MIN_THREADS..MAX_THREADS) return false
@@ -257,15 +261,13 @@ object LocalAsrSettings {
     }
 
     /**
-     * Threads da variante Qualcomm separada (`cpu`/`npu`), independentes:
-     * leitura da chave da variante, com fallback na preferência legada
-     * compartilhada ([qualcommThreads]) enquanto a variante nunca foi salva.
+     * Resolução pura CPU/NPU independentes: variante válida vence; senão a
+     * preferência legada compartilhada; senão o padrão do aparelho (`C - 1`).
      */
-    /** Resolução pura CPU/NPU independentes: variante válida vence; senão a legada. */
-    fun resolveQualcommThreads(variantStored: Int?, legacyStored: Int): Int =
+    fun resolveQualcommThreads(variantStored: Int?, legacyStored: Int?, cores: Int = cores()): Int =
         variantStored?.takeIf { it in MIN_THREADS..MAX_THREADS }
-            ?: legacyStored.takeIf { it in MIN_THREADS..MAX_THREADS }
-            ?: DEFAULT_QUALCOMM_THREADS
+            ?: legacyStored?.takeIf { it in MIN_THREADS..MAX_THREADS }
+            ?: defaultThreads(cores)
 
     fun qualcommThreadsFor(backend: String): Int {
         val key = when (backend) {
@@ -275,7 +277,8 @@ object LocalAsrSettings {
         }
         val prefs = preferences()
         val variant = if (prefs.contains(key)) prefs.getInt(key, 0) else null
-        return resolveQualcommThreads(variant, qualcommThreads())
+        val legacy = if (prefs.contains(KEY_QUALCOMM_THREADS)) prefs.getInt(KEY_QUALCOMM_THREADS, 0) else null
+        return resolveQualcommThreads(variant, legacy, cores())
     }
 
     /** Grava só a variante; `false` = nada gravado (backend/valor inválido). */
@@ -290,8 +293,11 @@ object LocalAsrSettings {
         return true
     }
 
-    fun tagarelaThreads(): Int = preferences().getInt(KEY_TAGARELA_THREADS, DEFAULT_TAGARELA_THREADS)
-        .takeIf { it in MIN_THREADS..MAX_THREADS } ?: DEFAULT_TAGARELA_THREADS
+    fun tagarelaThreads(): Int {
+        val prefs = preferences()
+        val stored = if (prefs.contains(KEY_TAGARELA_THREADS)) prefs.getInt(KEY_TAGARELA_THREADS, 0) else null
+        return stored?.takeIf { it in MIN_THREADS..MAX_THREADS } ?: defaultThreads(cores())
+    }
 
     fun setTagarelaThreads(value: Int): Boolean {
         if (value !in MIN_THREADS..MAX_THREADS) return false

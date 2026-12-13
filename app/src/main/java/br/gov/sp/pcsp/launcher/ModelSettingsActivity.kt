@@ -207,7 +207,7 @@ class ModelSettingsActivity : AppCompatActivity() {
         sttExecutor.execute {
             val installed = runCatching {
                 val runtime = LocalAsrHost.runtime(this)
-                LocalAsrEngines.installedModelIds(
+                LocalAsrEngines.installedModelIdsQuick(
                     runtime, LocalAsrHost.installer(this), LocalAsrHost.manifest(this)
                 )
             }.getOrDefault(emptySet())
@@ -278,7 +278,7 @@ class ModelSettingsActivity : AppCompatActivity() {
 
     private fun npuEligibilityNow(): LocalAsrHardwarePolicy.Eligibility {
         val manifest = LocalAsrHost.manifest(this)
-        val npuInstalled = LocalAsrHost.installer(this).packageInstalled("qualcomm-npu", manifest)
+        val npuInstalled = LocalAsrHost.installer(this).packageInstalledQuick("qualcomm-npu", manifest)
         return LocalAsrHardwarePolicy.npuEligibility(
             LocalAsrHardwarePolicy.Input(
                 abi = LocalAsrEngines.abi(),
@@ -471,10 +471,15 @@ class ModelSettingsActivity : AppCompatActivity() {
     }
 
     private fun radio(label: String, checked: Boolean, onSelected: () -> Unit): RadioButton = RadioButton(this).apply {
-        id = View.generateViewId(); text = label; textSize = 13f; isChecked = checked; setTextColor(Color.WHITE)
+        id = View.generateViewId(); text = label; isChecked = checked; setTextColor(Color.WHITE)
         buttonTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(Color.rgb(94, 218, 242), Color.GRAY))
-        setPadding(dp(4), dp(5), dp(8), dp(5))
-        layoutParams = RadioGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        layoutParams = RadioGroup.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = dp(3)
+            bottomMargin = dp(3)
+        }
         setOnClickListener { if (!populating) onSelected() }
         styleModelButton()
     }

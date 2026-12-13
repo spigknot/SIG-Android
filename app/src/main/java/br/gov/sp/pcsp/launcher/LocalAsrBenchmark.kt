@@ -60,6 +60,28 @@ class LocalAsrBenchmark(
         val allDelayed: Boolean
     )
 
+    /** Progresso observável da rodada de benchmark (puro, testável em JVM). */
+    data class Progress(
+        val routeIndex: Int,
+        val totalRoutes: Int,
+        val modelId: String,
+        val threads: Int,
+        val pointIndex: Int,
+        val totalPoints: Int,
+        val stage: String,
+        val completedUnits: Double,
+        val totalUnits: Double,
+        val elapsedMs: Long,
+        val estimatedRemainingMs: Long?,
+        val lastResultSummary: String = ""
+    ) {
+        val fraction: Double
+            get() = if (totalUnits > 0.0) (completedUnits / totalUnits).coerceIn(0.0, 1.0) else 0.0
+
+        val percent: Int
+            get() = kotlin.math.round(fraction * 100.0).toInt().coerceIn(0, 100)
+    }
+
     /**
      * Candidatos de threads de TODOS os modos/modelos (NPU inclusa):
      * exatamente 1 e depois pares até `C+4` (teto 64) — ex.: C=8 →
@@ -77,15 +99,52 @@ class LocalAsrBenchmark(
         return candidates
     }
 
-    fun runOffline(routes: List<Route>, cancel: () -> Boolean): OfflineRun {
+    fun runOffline(
+        routes: List<Route>,
+        cancel: () -> Boolean,
+        onProgress: (Progress) -> Unit = {}
+    ): OfflineRun {
         val totalSamples = runCatching { LocalAsrPcm.sampleCount(benchmarkWav) }.getOrDefault(0L)
         val audioSeconds = totalSamples / 16000.0
         val points = mutableListOf<LocalAsrRecommendation.OfflinePoint>()
         val loadSeconds = mutableMapOf<String, Double>()
         if (audioSeconds <= 0.0) return OfflineRun(points, null, false, loadSeconds)
-        for (route in routes) {
-            for (threads in threadCandidates(route.modelId)) {
+        val pt = java.util.Locale.forLanguageTag("pt-BR")
+        val plan = routes.map { it to threadCandidates(it.modelId) }
+        val totalRoutes = plan.size
+        val totalPoints = plan.sumOf { it.second.size }
+        val totalUnits = totalPoints * 3.0
+        val runStartNs = clockNanos()
+        var completedUnits = 0.0
+        var pointIndex = 0
+        var lastSummary = ""
+        fun emit(routeIdx: Int, modelId: String, threads: Int, stage: String) {
+            val elapsedMs = maxOf(0L, (clockNanos() - runStartNs) / 1_000_000L)
+            onProgress(
+                Progress(
+                    routeIndex = routeIdx,
+                    totalRoutes = totalRoutes,
+                    modelId = modelId,
+                    threads = threads,
+                    pointIndex = pointIndex,
+                    totalPoints = totalPoints,
+                    stage = stage,
+                    completedUnits = completedUnits,
+                    totalUnits = totalUnits,
+                    elapsedMs = elapsedMs,
+                    estimatedRemainingMs = estimateRemainingMs(elapsedMs, completedUnits, totalUnits),
+                    lastResultSummary = lastSummary
+                )
+            )
+        }
+        for ((routeIdx0, entry) in plan.withIndex()) {
+            val route = entry.first
+            val routeIdx = routeIdx0 + 1
+            for (threads in entry.second) {
                 if (cancel()) return OfflineRun(points, null, true, loadSeconds)
+                pointIndex++
+                val pointStartUnit = (pointIndex - 1) * 3.0
+                emit(routeIdx, route.modelId, threads, "Carregando motor…")
                 val engine = try {
                     factory.offline(route.routeId, route.modelId, route.backend, threads)
                 } catch (error: Exception) {
@@ -94,10 +153,14 @@ class LocalAsrBenchmark(
                         computeSeconds = 0.0, audioSeconds = audioSeconds,
                         valid = false, error = error.message ?: "fabrica falhou"
                     )
+                    completedUnits = pointIndex * 3.0
+                    lastSummary = "${LocalAsrCatalog.titleFor(route.modelId)} · $threads threads → falha"
+                    emit(routeIdx, route.modelId, threads, "Falha")
                     continue
                 }
                 try {
                     // Aquecimento descartado (carga fria medida separadamente).
+                    emit(routeIdx, route.modelId, threads, "Aquecimento")
                     val warmStart = clockNanos()
                     val warm = engine.transcribe(benchmarkWav, cancel) { }
                     val warmSeconds = (clockNanos() - warmStart) / 1e9
@@ -112,14 +175,19 @@ class LocalAsrBenchmark(
                             computeSeconds = 0.0, audioSeconds = audioSeconds,
                             valid = false, error = warm.message
                         )
+                        completedUnits = pointIndex * 3.0
+                        lastSummary = "${LocalAsrCatalog.titleFor(route.modelId)} · $threads threads → falha"
+                        emit(routeIdx, route.modelId, threads, "Falha")
                         continue
                     }
+                    completedUnits = pointStartUnit + 1.0
                     val durations = mutableListOf<Double>()
                     val firstTexts = mutableListOf<Double>()
                     var validPasses = 0
                     var failureMessage = ""
-                    repeat(2) {
+                    repeat(2) { passIdx ->
                         if (cancel()) return OfflineRun(points, null, true, loadSeconds)
+                        emit(routeIdx, route.modelId, threads, "Passada ${passIdx + 1} de 2")
                         val start = clockNanos()
                         var firstTextPass: Double? = null
                         val outcome = engine.transcribe(
@@ -143,10 +211,11 @@ class LocalAsrBenchmark(
                         } else if (outcome.status == TranscriptionOutcome.Status.FAILURE) {
                             failureMessage = outcome.message
                         }
+                        completedUnits = pointStartUnit + 2.0 + passIdx
                     }
                     if (cancel()) return OfflineRun(points, null, true, loadSeconds)
                     val valid = validPasses == 2
-                    points += LocalAsrRecommendation.OfflinePoint(
+                    val point = LocalAsrRecommendation.OfflinePoint(
                         route.routeId, route.modelId, route.backend, threads,
                         computeSeconds = if (valid) durations.average() else 0.0,
                         audioSeconds = audioSeconds,
@@ -158,6 +227,15 @@ class LocalAsrBenchmark(
                             null
                         }
                     )
+                    points += point
+                    completedUnits = pointIndex * 3.0
+                    val resultLabel = if (point.valid && point.speed > 0.0) {
+                        String.format(pt, "%.2fx", point.speed)
+                    } else {
+                        "falha"
+                    }
+                    lastSummary = "${LocalAsrCatalog.titleFor(route.modelId)} · $threads threads → $resultLabel"
+                    emit(routeIdx, route.modelId, threads, "Concluído")
                 } finally {
                     engine.close()
                 }
@@ -167,15 +245,52 @@ class LocalAsrBenchmark(
         return OfflineRun(points, LocalAsrRecommendation.compareOffline(points), false, loadSeconds)
     }
 
-    fun runStreaming(routes: List<Route>, cancel: () -> Boolean): StreamingRun {
+    fun runStreaming(
+        routes: List<Route>,
+        cancel: () -> Boolean,
+        onProgress: (Progress) -> Unit = {}
+    ): StreamingRun {
         val totalSamples = runCatching { LocalAsrPcm.sampleCount(benchmarkWav) }.getOrDefault(0L)
         val points = mutableListOf<LocalAsrRecommendation.StreamPoint>()
         if (totalSamples <= 0L) return StreamingRun(points, null, false, false)
         val audioSeconds = totalSamples / 16000.0
         val tickSamples = 1600 // 100 ms a 16 kHz
-        for (route in routes) {
-          for (threads in threadCandidates(route.modelId)) {
+        val pt = java.util.Locale.forLanguageTag("pt-BR")
+        val plan = routes.map { it to threadCandidates(it.modelId) }
+        val totalRoutes = plan.size
+        val totalPoints = plan.sumOf { it.second.size }
+        val totalUnits = totalPoints.toDouble()
+        val runStartNs = clockNanos()
+        var completedUnits = 0.0
+        var pointIndex = 0
+        var lastSummary = ""
+        fun emit(routeIdx: Int, modelId: String, threads: Int, stage: String) {
+            val elapsedMs = maxOf(0L, (clockNanos() - runStartNs) / 1_000_000L)
+            onProgress(
+                Progress(
+                    routeIndex = routeIdx,
+                    totalRoutes = totalRoutes,
+                    modelId = modelId,
+                    threads = threads,
+                    pointIndex = pointIndex,
+                    totalPoints = totalPoints,
+                    stage = stage,
+                    completedUnits = completedUnits,
+                    totalUnits = totalUnits,
+                    elapsedMs = elapsedMs,
+                    estimatedRemainingMs = estimateRemainingMs(elapsedMs, completedUnits, totalUnits),
+                    lastResultSummary = lastSummary
+                )
+            )
+        }
+        for ((routeIdx0, entry) in plan.withIndex()) {
+          val route = entry.first
+          val routeIdx = routeIdx0 + 1
+          for (threads in entry.second) {
             if (cancel()) return StreamingRun(points, null, true, false)
+            pointIndex++
+            val pointStartUnit = (pointIndex - 1).toDouble()
+            emit(routeIdx, route.modelId, threads, "Carregando motor…")
             val handle = try {
                 factory.streaming(route.routeId, route.modelId, threads)
             } catch (error: Exception) {
@@ -185,6 +300,9 @@ class LocalAsrBenchmark(
                     valid = false, error = error.message ?: "fabrica falhou",
                     threads = threads, audioSeconds = audioSeconds
                 )
+                completedUnits = pointIndex.toDouble()
+                lastSummary = "${LocalAsrCatalog.titleFor(route.modelId)} · $threads threads → falha"
+                emit(routeIdx, route.modelId, threads, "Falha")
                 continue
             }
             try {
@@ -227,10 +345,17 @@ class LocalAsrBenchmark(
                     pace(remainingMs, 0.0)
                     offset = end
                     tickIndex++
+                    if (tickIndex == 1L || tickIndex % 10L == 0L || offset >= totalSamples) {
+                        val innerFraction = (offset.toDouble() / totalSamples.toDouble()).coerceIn(0.0, 1.0)
+                        completedUnits = pointStartUnit + innerFraction * 0.95
+                        val innerPct = kotlin.math.round(innerFraction * 100.0).toInt().coerceIn(0, 100)
+                        emit(routeIdx, route.modelId, threads, "Streaming ($innerPct%)")
+                    }
                 }
                 if (cancelledNow || cancel()) {
                     return StreamingRun(points, null, true, false)
                 }
+                emit(routeIdx, route.modelId, threads, "Finalizando…")
                 val bursts = handle.burstsMs()
                 if (cancel()) return StreamingRun(points, null, true, false)
                 // Custo do finish medido à parte: a velocidade streaming soma
@@ -250,7 +375,7 @@ class LocalAsrBenchmark(
                 }
                 val valid = outcome.status == TranscriptionOutcome.Status.SUCCESS &&
                     bursts.isNotEmpty() && outcome.text.isNotBlank()
-                points += LocalAsrRecommendation.StreamPoint(
+                val point = LocalAsrRecommendation.StreamPoint(
                     route.routeId, route.modelId, route.chunkMs,
                     burstsMs = bursts,
                     firstPreviewMs = firstPreviewMs.takeIf { it >= 0.0 },
@@ -262,6 +387,15 @@ class LocalAsrBenchmark(
                     audioSeconds = audioSeconds,
                     finishComputeMs = finishComputeMs
                 )
+                points += point
+                completedUnits = pointIndex.toDouble()
+                val resultLabel = if (point.valid && point.speed > 0.0) {
+                    String.format(pt, "%.0f%% no prazo · %.2fx", point.onTimePct, point.speed)
+                } else {
+                    "falha"
+                }
+                lastSummary = "${LocalAsrCatalog.titleFor(route.modelId)} · $threads threads → $resultLabel"
+                emit(routeIdx, route.modelId, threads, "Concluído")
             } catch (error: Exception) {
                 points += LocalAsrRecommendation.StreamPoint(
                     route.routeId, route.modelId, route.chunkMs,
@@ -269,6 +403,9 @@ class LocalAsrBenchmark(
                     valid = false, error = error.message ?: error.javaClass.simpleName,
                     threads = threads, audioSeconds = audioSeconds
                 )
+                completedUnits = pointIndex.toDouble()
+                lastSummary = "${LocalAsrCatalog.titleFor(route.modelId)} · $threads threads → falha"
+                emit(routeIdx, route.modelId, threads, "Falha")
             } finally {
                 handle.close()
             }
@@ -287,5 +424,28 @@ class LocalAsrBenchmark(
 
     companion object {
         const val TICK_MS = 100L
+
+        /** Estima tempo restante (ms) a partir do decorrido e das unidades concluídas. */
+        fun estimateRemainingMs(elapsedMs: Long, completedUnits: Double, totalUnits: Double): Long? {
+            if (elapsedMs <= 0L || completedUnits <= 0.0 || totalUnits <= 0.0) return null
+            if (completedUnits >= totalUnits) return 0L
+            val remainingUnits = totalUnits - completedUnits
+            return kotlin.math.round((elapsedMs / completedUnits) * remainingUnits)
+                .toLong()
+                .coerceAtLeast(0L)
+        }
+
+        /** Formata duração legível em pt-BR (ex.: "42 s", "2 min 15 s", "1 h 5 min"). */
+        fun formatDuration(ms: Long): String {
+            val totalSeconds = kotlin.math.round(ms.coerceAtLeast(0L) / 1000.0).toLong()
+            val hours = totalSeconds / 3600L
+            val minutes = (totalSeconds % 3600L) / 60L
+            val seconds = totalSeconds % 60L
+            return when {
+                hours > 0L -> if (minutes > 0L) "$hours h $minutes min" else "$hours h"
+                minutes > 0L -> if (seconds > 0L) "$minutes min $seconds s" else "$minutes min"
+                else -> "$seconds s"
+            }
+        }
     }
 }

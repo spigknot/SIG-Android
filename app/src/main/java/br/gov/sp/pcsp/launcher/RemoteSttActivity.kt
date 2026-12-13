@@ -1328,13 +1328,27 @@ class RemoteSttActivity : AppCompatActivity() {
                 LocalAsrOperations.reserve(cancelled).use {
                     val engine = openOffline(app, modelId, options)
                     try {
-                        engine.transcribe(file, cancelled) { done ->
-                            runOnUiThread {
-                                if (!cancelled() && !isFinishing && !isDestroyed) {
-                                    status.text = "Transcrevendo localmente… ($done)"
+                        engine.transcribe(
+                            file,
+                            cancelled,
+                            progress = { done ->
+                                runOnUiThread {
+                                    if (!cancelled() && !isFinishing && !isDestroyed) {
+                                        status.text = "Transcrevendo localmente… ($done)"
+                                    }
+                                }
+                            },
+                            onFirstText = {},
+                            onPartialText = { preview ->
+                                runOnUiThread {
+                                    if (!cancelled() && !isFinishing && !isDestroyed) {
+                                        liveTranscriptTextView.setText(preview)
+                                        liveTranscriptTextView.setMinLines(5)
+                                        liveTranscriptTextView.visibility = View.VISIBLE
+                                    }
                                 }
                             }
-                        }
+                        )
                     } finally {
                         engine.close()
                     }
@@ -5579,7 +5593,26 @@ class RemoteSttActivity : AppCompatActivity() {
                                     )
                                 }
                                 if (cancel()) return SttBatchPlan.CellResult.Pending
-                                val outcome = engine.transcribe(wav, cancel) { }
+                                val showSingleFilePreview = items.size == 1 && models.size == 1
+                                val outcome = if (showSingleFilePreview) {
+                                    engine.transcribe(
+                                        wav,
+                                        cancel,
+                                        progress = {},
+                                        onFirstText = {},
+                                        onPartialText = { preview ->
+                                            runOnUiThread {
+                                                if (!cancel() && generation == batchGeneration && !isFinishing && !isDestroyed) {
+                                                    liveTranscriptTextView.setText(preview)
+                                                    liveTranscriptTextView.setMinLines(5)
+                                                    liveTranscriptTextView.visibility = View.VISIBLE
+                                                }
+                                            }
+                                        }
+                                    )
+                                } else {
+                                    engine.transcribe(wav, cancel) { }
+                                }
                                 return when (outcome.status) {
                                     TranscriptionOutcome.Status.SUCCESS ->
                                         SttBatchPlan.CellResult.Success(outcome.text, 0L)

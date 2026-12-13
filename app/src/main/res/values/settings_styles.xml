@@ -3,25 +3,26 @@
     <style name="SettingsHeader">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
-        <item name="android:layout_marginTop">20dp</item>
+        <item name="android:layout_marginTop">16dp</item>
         <item name="android:layout_marginBottom">6dp</item>
-        <item name="android:textColor">#FF5EDAF2</item>
-        <item name="android:textSize">15sp</item>
+        <item name="android:textColor">#FF80DEEA</item>
+        <item name="android:textSize">14sp</item>
         <item name="android:textStyle">bold</item>
     </style>
     <style name="SettingsGroup">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
-        <item name="android:background">#88101418</item>
+        <item name="android:background">@drawable/local_asr_card</item>
         <item name="android:orientation">vertical</item>
-        <item name="android:padding">8dp</item>
+        <item name="android:padding">14dp</item>
     </style>
     <style name="SettingsEdit">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
         <item name="android:singleLine">true</item>
-        <item name="android:textColor">#FFFFFFFF</item>
-        <item name="android:textColorHint">#FF888888</item>
+        <item name="android:textColor">#FFEDFAFF</item>
+        <item name="android:textColorHint">#FF78909C</item>
+        <item name="android:backgroundTint">#FF305362</item>
     </style>
     <style name="SettingsError">
         <item name="android:layout_width">match_parent</item>

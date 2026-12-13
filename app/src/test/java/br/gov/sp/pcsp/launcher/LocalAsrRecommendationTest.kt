@@ -220,4 +220,31 @@ class LocalAsrRecommendationTest {
         assertEquals("servidor", streaming.restId)
         assertEquals("local.n560", streaming.streamId)
     }
+
+    @Test
+    fun recommendedThreadsOffline_returnsIdealPerMeasuredModel() {
+        val points = listOf(
+            point("local.tagarela", 2, 6.0),
+            point("local.tagarela", 4, 3.0), // melhor tagarela: 4
+            point("local.qualcomm-cpu", 4, 4.0),
+            point("local.qualcomm-cpu", 6, 2.0), // melhor qualcomm-cpu: 6
+            point("local.qualcomm-npu", 2, 0.0, valid = false)
+        )
+        val recs = LocalAsrRecommendation.recommendedThreadsOffline(points)
+            .associate { it.routeId to it.threads }
+        assertEquals(mapOf("local.tagarela" to 4, "local.qualcomm-cpu" to 6), recs)
+    }
+
+    @Test
+    fun recommendedThreadsStreaming_returnsIdealPerMeasuredModel() {
+        val points = listOf(
+            streamPoint("local.n320", 320, listOf(100.0), threads = 6),
+            streamPoint("local.n320", 320, listOf(100.0), threads = 4), // apto, menos threads: 4
+            streamPoint("local.n560", 560, listOf(100.0), threads = 2), // apto: 2
+            streamPoint("local.n1120", 1120, listOf(100.0), threads = 0) // legado sem threads: ignorado
+        )
+        val recs = LocalAsrRecommendation.recommendedThreadsStreaming(points)
+            .associate { it.modelId to it.threads }
+        assertEquals(mapOf("local.n320" to 4, "local.n560" to 2), recs)
+    }
 }

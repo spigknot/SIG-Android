@@ -54,13 +54,23 @@ class LocalAsrOperations(
 
     data class Progress(val label: String, val percent: Int)
     private val transfers = ConcurrentHashMap<String, Progress>()
+    private val benchmarkProgressMap = ConcurrentHashMap<String, LocalAsrBenchmark.Progress>()
     fun progress(key: String): Progress? = transfers[key]
+    fun benchmarkProgress(key: String): LocalAsrBenchmark.Progress? = benchmarkProgressMap[key]
     fun publishProgress(key: String, file: String, bytes: Long, size: Long, total: Long, expected: Long) {
         synchronized(listeners) {
             if (states[key] != "DOWNLOADING" || expected <= 0) return
             val label = DownloadSizeFormat.rotuloProgresso(file, total, expected)
             transfers[key] = Progress(label, (100.0 * total / expected).toInt().coerceIn(0, 100))
             setState("progress:$key", label)
+        }
+    }
+
+    fun publishBenchmarkProgress(key: String, progress: LocalAsrBenchmark.Progress) {
+        synchronized(listeners) {
+            if (states[key] != "RUNNING") return
+            benchmarkProgressMap[key] = progress
+            setState("benchmark-progress:$key", "${progress.percent}%")
         }
     }
 
@@ -104,12 +114,23 @@ class LocalAsrOperations(
         return handle.cancelRequested.compareAndSet(false, true)
     }
 
+    /** Aguarda o encerramento de um job especifico (nunca chamar na UI thread). */
+    fun awaitJob(key: String, timeoutMs: Long = 5_000L) {
+        val handle = jobs[key] ?: return
+        runCatching { handle.awaitResult(timeoutMs, TimeUnit.MILLISECONDS) }
+    }
+
     /** Publica o estado observavel da chave para todos os observadores. */
     fun setState(key: String, value: String) {
         synchronized(listeners) {
-            if (states.put(key, value) == "DOWNLOADING" && value != "DOWNLOADING") {
+            val previous = states.put(key, value)
+            if (previous == "DOWNLOADING" && value != "DOWNLOADING") {
                 transfers.remove(key)
                 states.remove("progress:$key")
+            }
+            if (previous == "RUNNING" && value != "RUNNING") {
+                benchmarkProgressMap.remove(key)
+                states.remove("benchmark-progress:$key")
             }
             listeners.toList().forEach { listener ->
                 runCatching { listener(key, value) }

@@ -371,6 +371,28 @@ object LocalAsrEngines {
         }.getOrDefault(false)
     }
 
+    /** IDs locais cujo bloco(s) estao instalados (checagem rapida via marcador para UI). */
+    fun installedModelIdsQuick(
+        @Suppress("UNUSED_PARAMETER") runtime: LocalAsrRuntime,
+        installer: LocalAsrInstaller,
+        manifest: LocalAsrManifest.Manifest
+    ): Set<String> {
+        val result = mutableSetOf<String>()
+        if (installer.packageInstalledQuick("qualcomm-cpu", manifest)) {
+            result += LocalAsrCatalog.QUALCOMM_CPU_ID
+        }
+        if (installer.packageInstalledQuick("qualcomm-npu", manifest)) {
+            result += LocalAsrCatalog.QUALCOMM_NPU_ID
+        }
+        if (installer.packageInstalledQuick("tagarela", manifest)) {
+            result += LocalAsrCatalog.TAGARELA_ID
+        }
+        if (installer.packageInstalledQuick("nemotron-320ms", manifest)) result += LocalAsrCatalog.N320_ID
+        if (installer.packageInstalledQuick("nemotron-560ms", manifest)) result += LocalAsrCatalog.N560_ID
+        if (installer.packageInstalledQuick("nemotron-1120ms", manifest)) result += LocalAsrCatalog.N1120_ID
+        return result
+    }
+
     /** IDs locais cujo bloco(s) estao instalados e validos (disponibilidade §2.4). */
     fun installedModelIds(
         runtime: LocalAsrRuntime,

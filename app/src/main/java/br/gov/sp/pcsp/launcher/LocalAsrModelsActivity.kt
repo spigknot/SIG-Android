@@ -2,15 +2,22 @@ package br.gov.sp.pcsp.launcher
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.StatFs
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.widget.Button
-import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -62,7 +69,19 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         }
     }
 
+    private class BenchmarkProgressViews(
+        val modelText: TextView,
+        val stageText: TextView,
+        val progressBar: ProgressBar,
+        val percentText: TextView,
+        val etaText: TextView,
+        val elapsedText: TextView,
+        val lastResultText: TextView
+    )
+
     private var benchmarkDialog: AlertDialog? = null
+    private var benchmarkProgressViews: BenchmarkProgressViews? = null
+    private var threadsPopup: PopupWindow? = null
     private var observing = false
     private val observer: (String, String) -> Unit = { key, value ->
         runOnUiThread {
@@ -78,9 +97,14 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                         }
                     }
                     key == "benchmark:$category" -> when (value) {
-                        "RUNNING" -> showBenchmarkProgress(key)
+                        "RUNNING" -> {
+                            showBenchmarkProgress(key)
+                            LocalAsrHost.operations().benchmarkProgress(key)?.let(::updateBenchmarkProgress)
+                        }
                         "READY" -> {
                             benchmarkDialog?.dismiss()
+                            benchmarkDialog = null
+                            benchmarkProgressViews = null
                             when (val result = LocalAsrHost.operations().takeResult(key)) {
                                 is LocalAsrBenchmark.OfflineRun -> showOfflineBenchmarkResult(result)
                                 is LocalAsrBenchmark.StreamingRun -> showStreamingBenchmarkResult(result)
@@ -88,7 +112,15 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                             }
                         }
                     }
-                    !key.startsWith("benchmark:") -> refreshCards()
+                    key == "benchmark-progress:benchmark:$category" -> {
+                        val benchKey = "benchmark:$category"
+                        val ops = LocalAsrHost.operations()
+                        if (ops.stateOf(benchKey) == "RUNNING") {
+                            showBenchmarkProgress(benchKey)
+                            ops.benchmarkProgress(benchKey)?.let(::updateBenchmarkProgress)
+                        }
+                    }
+                    !key.startsWith("benchmark:") && !key.startsWith("benchmark-progress:") -> refreshCards()
                 }
             }
         }
@@ -105,6 +137,9 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         LocalAsrHost.operations().removeListener(observer)
         benchmarkDialog?.dismiss()
         benchmarkDialog = null
+        benchmarkProgressViews = null
+        threadsPopup?.dismiss()
+        threadsPopup = null
         super.onStop()
     }
 
@@ -119,19 +154,15 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         listOf(
             PackageCard(
                 "nemotron-320ms", LocalAsrCatalog.N320_ID, "Local (Nemotron 320 ms)",
-                "Atualizações mais frequentes. Exige mais processamento e pode acumular atraso. " +
-                    OFFLINE_FOOTER
+                "Atualizações mais frequentes. Mais pesado."
             ),
             PackageCard(
                 "nemotron-560ms", LocalAsrCatalog.N560_ID, "Local (Nemotron 560 ms)",
-                "Equilíbrio entre frequência e estabilidade. Melhor resultado dos três na amostra " +
-                    "em português. Pode demorar mais para exibir a primeira prévia que o de 320 ms. " +
-                    OFFLINE_FOOTER
+                "Bom equilíbrio entre atualizações e peso no CPU."
             ),
             PackageCard(
                 "nemotron-1120ms", LocalAsrCatalog.N1120_ID, "Local (Nemotron 1120 ms)",
-                "Blocos maiores, com mais tempo para processar cada bloco. Atualiza o texto " +
-                    "com menos frequência. " + OFFLINE_FOOTER
+                "Blocos maiores. Mais leve."
             )
         )
     } else {
@@ -139,19 +170,17 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             PackageCard(
                 "qualcomm-cpu", LocalAsrCatalog.QUALCOMM_CPU_ID,
                 LocalAsrCatalog.QUALCOMM_CPU_TITLE,
-                "Transcrição na CPU. Os arquivos comuns à versão NPU são baixados uma única vez.", backend = "cpu"
+                "Transcrição full CPU.", backend = "cpu"
             ),
             PackageCard(
                 "qualcomm-npu", LocalAsrCatalog.QUALCOMM_NPU_ID,
                 LocalAsrCatalog.QUALCOMM_NPU_TITLE,
-                "Encoder HTP no aparelho compatível; decoder e joint continuam na CPU.",
+                "Encode na NPU e decoder na CPU.",
                 backend = "npu"
             ),
             PackageCard(
                 "tagarela", LocalAsrCatalog.TAGARELA_ID, "Local (TAGARELA PT-BR)",
-                "Ajustado para português brasileiro. Rápido em CPU nos testes de arquivo. " +
-                    "Não dá prévias ao vivo; arquivos longos exigem memória e são processados " +
-                    "em partes. " + OFFLINE_FOOTER
+                "Ajustado para pt-BR. Full CPU."
             )
         )
     }
@@ -166,8 +195,9 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         }
         statusText.text = "Verificando pacotes…"
         LocalAsrHost.operations().submitOnce(LocalAsrOperations.sessionKey("refresh-cards:$category")) {
+            val existing = LocalAsrHost.existingFilesQuick(this, manifest)
             val states = snapshotCards.associate { card ->
-                card.packageId to packageUiState(card)
+                card.packageId to packageUiState(card, existing)
             }
             runOnUiThread {
                 if (generation == refreshGeneration.get() && !isFinishing && !isDestroyed) {
@@ -184,6 +214,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     private data class UiState(
         val installed: Boolean,
         val downloadedComplete: Boolean,
+        val hasPartialDownload: Boolean,
         val partialBytes: Long,
         val totalBytes: Long,
         val remainingBytes: Long,
@@ -192,28 +223,42 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         val ineligibilityReason: String = ""
     )
 
-    private fun packageUiState(card: PackageCard): UiState {
+    private fun packageUiState(
+        card: PackageCard,
+        existing: Map<String, LocalAsrDownloadPolicy.Existing>
+    ): UiState {
         val installer = LocalAsrHost.installer(this)
-        val installed = installer.packageInstalled(card.packageId, manifest)
-        val plan = LocalAsrDownloadPolicy.plan(
-            manifest, listOf(card.packageId), LocalAsrEngines.abi(),
-            LocalAsrHost.existingFiles(this, manifest)
-        )
+        val abi = LocalAsrEngines.abi()
+        val installed = installer.packageInstalledQuick(card.packageId, manifest)
+        val plan = LocalAsrDownloadPolicy.plan(manifest, listOf(card.packageId), abi, existing)
+        val storeState = installer.store.stateOf(card.packageId)
+        // Arquivos exclusivos deste pacote (ex.: qualcomm-cpu vs qualcomm-common):
+        // impede que arquivos compartilhados de outro modelo facam um modelo
+        // excluido parecer "Parcial / Retomar".
+        val resolved = LocalAsrDownloadPolicy.resolvedFiles(manifest, listOf(card.packageId), abi)
+        val exclusiveFiles = resolved.filter { installer.blockIdForKey(it.key) == card.packageId }
+        val hasExclusiveBytes = exclusiveFiles.any { (existing[it.id]?.bytesOnDisk ?: 0L) > 0L }
+        val downloadedComplete = plan.remainingBytes == 0L && plan.filesToDownload.isEmpty() &&
+            (exclusiveFiles.isEmpty() || hasExclusiveBytes || storeState == LocalAsrPackageState.DOWNLOADED_VERIFIED)
+        val hasPartialDownload = !installed && !downloadedComplete &&
+            (storeState == LocalAsrPackageState.PARTIAL ||
+                (storeState != LocalAsrPackageState.ABSENT && hasExclusiveBytes))
         val eligibility = if (card.packageId == "qualcomm-npu") {
             val facts = LocalAsrHost.npuFacts(this, installed)
             when {
                 installed -> LocalAsrHardwarePolicy.npuEligibility(facts)
-                plan.filesToDownload.isEmpty() -> LocalAsrHardwarePolicy.npuInstall(facts)
+                downloadedComplete -> LocalAsrHardwarePolicy.npuInstall(facts)
                 else -> LocalAsrHardwarePolicy.npuDownload(facts)
             }
         } else LocalAsrHardwarePolicy.Eligibility(true)
         return UiState(
             installed = installed,
-            downloadedComplete = plan.remainingBytes == 0L && plan.filesToDownload.isEmpty(),
-            partialBytes = plan.totalBytes - plan.remainingBytes,
+            downloadedComplete = downloadedComplete,
+            hasPartialDownload = hasPartialDownload,
+            partialBytes = if (hasPartialDownload || downloadedComplete) (plan.totalBytes - plan.remainingBytes) else 0L,
             totalBytes = plan.totalBytes,
             remainingBytes = plan.remainingBytes,
-            storeState = installer.store.stateOf(card.packageId),
+            storeState = storeState,
             eligible = eligibility.eligible,
             ineligibilityReason = eligibility.reason
         )
@@ -225,29 +270,23 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         view.tag = card.packageId
         view.findViewById<TextView>(R.id.item_title).text = card.title
         view.findViewById<TextView>(R.id.item_description).text = card.description
-        listOf(
-            R.id.item_download, R.id.item_cancel_download, R.id.item_install,
-            R.id.item_delete, R.id.item_configure, R.id.item_use
-        ).forEach { id -> view.findViewById<Button>(id).styleModelButton() }
-        view.findViewById<Button>(R.id.item_download).setOnClickListener {
-            confirmDownload(card)
-        }
-        view.findViewById<Button>(R.id.item_cancel_download).setOnClickListener {
-            LocalAsrHost.cancelDownload(card.packageId)
-        }
-        view.findViewById<Button>(R.id.item_install).setOnClickListener {
-            startInstall(card)
+        listOf(R.id.item_download, R.id.item_delete, R.id.item_configure).forEach { id ->
+            view.findViewById<Button>(id).styleModelButton()
         }
         view.findViewById<Button>(R.id.item_delete).setOnClickListener {
             confirmDelete(card)
         }
-        view.findViewById<Button>(R.id.item_configure).setOnClickListener {
-            showConfigureDialog(card)
-        }
-        view.findViewById<Button>(R.id.item_use).setOnClickListener {
-            useModel(card)
+        val threadsButton = view.findViewById<Button>(R.id.item_configure)
+        threadsButton.setOnClickListener {
+            showThreadsPopup(threadsButton, card)
         }
         return view
+    }
+
+    private fun currentThreadsFor(card: PackageCard): Int = when {
+        isNemotron(card.modelId) -> LocalAsrSettings.nemotronThreads(card.modelId)
+        LocalAsrCatalog.isQualcomm(card.modelId) -> LocalAsrSettings.qualcommThreadsFor(card.backend)
+        else -> LocalAsrSettings.tagarelaThreads()
     }
 
     private fun applyStates(cards: List<PackageCard>, states: Map<String, UiState>) {
@@ -264,18 +303,16 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                 installing -> "Instalando…"
                 downloading -> LocalAsrHost.operations().stateOf("progress:${card.packageId}") ?: "Baixando…"
                 state.installed -> "Instalado"
-                state.downloadedComplete -> "Baixado e verificado — toque em Instalar"
-                state.partialBytes > 0L -> "Parcial — falta ${DownloadSizeFormat.legivel(state.remainingBytes)}"
+                state.downloadedComplete -> "Baixado — toque em Instalar"
+                state.hasPartialDownload -> "Pausado — falta ${DownloadSizeFormat.legivel(state.remainingBytes)}"
                 state.storeState == LocalAsrPackageState.INVALID_REPAIR -> "Inválido — reparar (instalar de novo)"
                 else -> "Não instalado"
             }
             root.findViewById<TextView>(R.id.item_size).apply {
-                // Durante o download a linha de tamanho some: acima da barra
-                // fica só o status (basename + MB agrupados do pacote).
                 visibility = if (downloading) View.GONE else View.VISIBLE
                 text =
                     "Tamanho ${DownloadSizeFormat.legivel(state.totalBytes)}" +
-                        if (state.remainingBytes > 0L && !state.installed) {
+                        if (state.remainingBytes > 0L && !state.installed && state.hasPartialDownload) {
                             " · faltam ${DownloadSizeFormat.legivel(state.remainingBytes)}"
                         } else {
                             ""
@@ -289,35 +326,47 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                     ?: ((state.partialBytes * 100L) / state.totalBytes).toInt().coerceIn(0, 100)
             }
             root.findViewById<Button>(R.id.item_download).apply {
-                visibility = if (!state.installed && !downloading && !installing) View.VISIBLE else View.GONE
-                text = if (state.partialBytes > 0L) "Retomar" else "Baixar"
-                isEnabled = state.eligible
-            }
-            root.findViewById<Button>(R.id.item_cancel_download).visibility =
-                if (downloading) View.VISIBLE else View.GONE
-            root.findViewById<Button>(R.id.item_install).apply {
-                visibility = if (!state.installed && state.downloadedComplete && !downloading && !installing) View.VISIBLE else View.GONE
-                isEnabled = state.eligible
-            }
-            root.findViewById<Button>(R.id.item_delete).visibility =
-                if (!installing && !downloading && (state.installed || state.downloadedComplete || state.partialBytes > 0L)) {
-                    View.VISIBLE
-                } else {
-                    View.GONE
+                when {
+                    state.installed || installing -> {
+                        visibility = View.GONE
+                        setOnClickListener(null)
+                    }
+                    downloading -> {
+                        visibility = View.VISIBLE
+                        text = "Pausar"
+                        isEnabled = true
+                        setOnClickListener { LocalAsrHost.cancelDownload(card.packageId) }
+                    }
+                    state.downloadedComplete -> {
+                        visibility = View.VISIBLE
+                        text = "Instalar"
+                        isEnabled = state.eligible
+                        setOnClickListener { startInstall(card) }
+                    }
+                    state.hasPartialDownload -> {
+                        visibility = View.VISIBLE
+                        text = "Retomar"
+                        isEnabled = state.eligible
+                        setOnClickListener { startDownload(card) }
+                    }
+                    else -> {
+                        visibility = View.VISIBLE
+                        text = "Baixar"
+                        isEnabled = state.eligible
+                        setOnClickListener { confirmDownload(card) }
+                    }
                 }
-            // Threads configuráveis em todo modelo, inclusive cada variante
-            // Nemotron do streaming (automático C-1 por variante se nunca salvo).
+            }
+            root.findViewById<Button>(R.id.item_delete).apply {
+                val hasAnyData = state.installed || downloading || state.downloadedComplete ||
+                    state.hasPartialDownload || state.storeState == LocalAsrPackageState.INVALID_REPAIR
+                visibility = if (!installing && hasAnyData) View.VISIBLE else View.GONE
+                text = "Excluir"
+            }
             root.findViewById<Button>(R.id.item_configure).apply {
                 visibility = View.VISIBLE
-                val count = when {
-                    isNemotron(card.modelId) -> LocalAsrSettings.nemotronThreads(card.modelId)
-                    LocalAsrCatalog.isQualcomm(card.modelId) -> LocalAsrSettings.qualcommThreadsFor(card.backend)
-                    else -> LocalAsrSettings.tagarelaThreads()
-                }
-                text = "Threads: $count"
+                text = "Threads: ${currentThreadsFor(card)}"
             }
-            root.findViewById<Button>(R.id.item_use).visibility =
-                if (state.installed && state.eligible && !installing) View.VISIBLE else View.GONE
         }
     }
 
@@ -403,22 +452,35 @@ class LocalAsrModelsActivity : AppCompatActivity() {
 
     private fun confirmDelete(card: PackageCard) {
         AlertDialog.Builder(this)
-            .setTitle("Excluir arquivos")
-            .setMessage("Excluir os arquivos instalados/baixados de ${card.title}? Arquivos compartilhados com outros modelos instalados são mantidos.")
+            .setTitle("Excluir ${card.title}")
+            .setMessage("Excluir os arquivos instalados ou baixados (inteiros ou parciais) de ${card.title}? Arquivos compartilhados com outros modelos são mantidos.")
             .setNegativeButton("Cancelar", null)
             .setPositiveButton("Excluir") { _, _ ->
-                LocalAsrHost.operations().submitPackage("delete", card.packageId) {
-                    try {
-                        LocalAsrHost.deletePackage(applicationContext, card.packageId)
-                        val state = LocalAsrSettings.readStateRaw()
-                        val pruned = LocalAsrSettings.pruneBatch(state.batchIds, card.modelId)
-                        if (pruned != state.batchIds) LocalAsrSettings.setBatchIds(pruned)
-                    } catch (error: Exception) {
-                        runOnUiThread { if (observing) Toast.makeText(this, "Falha ao excluir: ${error.message}", Toast.LENGTH_LONG).show() }
-                    } finally {
-                        runOnUiThread { if (observing && !isFinishing && !isDestroyed) refreshCards() }
+                val app = applicationContext
+                val ops = LocalAsrHost.operations()
+                // Se houver download em andamento, pausa/cancela primeiro e aguarda
+                // o job encerrar antes de excluir os arquivos parciais.
+                ops.submitOnce(LocalAsrOperations.sessionKey("delete-flow:${card.packageId}")) {
+                    if (ops.stateOf(card.packageId) == "DOWNLOADING") {
+                        LocalAsrHost.cancelDownload(card.packageId)
+                        ops.awaitJob("download:${card.packageId}", 5_000L)
                     }
-                } ?: busyPackage()
+                    val submitted = ops.submitPackage("delete", card.packageId) {
+                        try {
+                            LocalAsrHost.deletePackage(app, card.packageId)
+                            val state = LocalAsrSettings.readStateRaw()
+                            val pruned = LocalAsrSettings.pruneBatch(state.batchIds, card.modelId)
+                            if (pruned != state.batchIds) LocalAsrSettings.setBatchIds(pruned)
+                        } catch (error: Exception) {
+                            runOnUiThread { if (observing) Toast.makeText(this, "Falha ao excluir: ${error.message}", Toast.LENGTH_LONG).show() }
+                        } finally {
+                            runOnUiThread { if (observing && !isFinishing && !isDestroyed) refreshCards() }
+                        }
+                    }
+                    if (submitted == null) {
+                        runOnUiThread { if (observing) busyPackage() }
+                    }
+                }
             }
             .show()
     }
@@ -441,120 +503,155 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         }
     }
 
-    private fun useModel(card: PackageCard) {
-        if (category == CATEGORY_STREAMING) LocalAsrSettings.setStreamId(card.modelId)
-        else LocalAsrSettings.setRestId(card.modelId)
-        Toast.makeText(this, "${card.title} selecionado", Toast.LENGTH_SHORT).show()
-        refreshCards()
-    }
-
     private fun isNemotron(modelId: String): Boolean =
         modelId == LocalAsrCatalog.N320_ID || modelId == LocalAsrCatalog.N560_ID ||
             modelId == LocalAsrCatalog.N1120_ID
 
-    private fun showConfigureDialog(card: PackageCard) {
-        val container = LinearLayout(this).apply {
+    private fun showThreadsPopup(anchor: Button, card: PackageCard) {
+        threadsPopup?.dismiss()
+        val cores = LocalAsrSettings.cores()
+        val maxThreads = (cores * 2).coerceAtLeast(2)
+        val autoThreads = LocalAsrSettings.defaultThreads(cores)
+        val initial = currentThreadsFor(card).coerceIn(1, maxThreads)
+        val popupWidth = dp(268)
+        val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 32, 48, 0)
-        }
-        val nemotron = isNemotron(card.modelId)
-        val autoThreads = LocalAsrSettings.nemotronThreads(LocalAsrSettings.cores())
-        val label = TextView(this).apply {
-            text = when {
-                card.backend == "npu" -> "Threads da CPU (NPU):"
-                nemotron -> "Threads (automático: $autoThreads):"
-                else -> "Threads:"
-            }
-            setTextColor(android.graphics.Color.WHITE)
-        }
-        val input = EditText(this).apply {
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            val storedText = when {
-                card.modelId == LocalAsrCatalog.TAGARELA_ID ->
-                    LocalAsrSettings.tagarelaThreads().toString()
-                nemotron -> LocalAsrSettings.nemotronThreadsStored(card.modelId)?.toString().orEmpty()
-                LocalAsrCatalog.isQualcomm(card.modelId) ->
-                    LocalAsrSettings.qualcommThreadsFor(card.backend.ifBlank { "cpu" }).toString()
-                else -> ""
-            }
-            setText(storedText)
-            if (nemotron) {
-                hint = "Vazio = automático ($autoThreads)"
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(0xFF0A151C.toInt())
+                setStroke(dp(1), 0xFF305362.toInt())
             }
         }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val valueText = TextView(this).apply {
+            text = "Threads: $initial"
+            textSize = 14f
+            setTextColor(0xFF80DEEA.toInt())
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        val defaultText = TextView(this).apply {
+            text = "Padrão: $autoThreads"
+            textSize = 11f
+            gravity = Gravity.END
+            setTextColor(0xFF9EB3BF.toInt())
+        }
+        header.addView(valueText, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        header.addView(defaultText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        panel.addView(header)
+
         val warning = TextView(this).apply {
-            setBackgroundColor(0xFFFFD54F.toInt())
-            setTextColor(android.graphics.Color.BLACK)
-            setPadding(16, 16, 16, 16)
+            textSize = 11f
+            setTextColor(0xFFFFD54F.toInt())
+            setPadding(0, dp(6), 0, 0)
             visibility = View.GONE
         }
-        fun refreshWarning() {
-            val parsed = LocalAsrSettings.parseThreads(input.text?.toString().orEmpty())
-            val cores = LocalAsrSettings.cores()
-            if (parsed != null && LocalAsrSettings.needsThreadWarning(parsed, cores)) {
-                warning.text = LocalAsrSettings.threadWarningText(cores)
+        val seekBar = SeekBar(this).apply {
+            max = maxThreads - 1
+            progress = initial - 1
+            progressTintList = ColorStateList.valueOf(0xFF5EDAF2.toInt())
+            thumbTintList = ColorStateList.valueOf(0xFF80DEEA.toInt())
+            progressBackgroundTintList = ColorStateList.valueOf(0xFF20343E.toInt())
+        }
+        fun applyValue(value: Int) {
+            val clamped = value.coerceIn(1, maxThreads)
+            valueText.text = "Threads: $clamped"
+            anchor.text = "Threads: $clamped"
+            applyThreadsFor(card.modelId, card.backend, clamped)
+            if (LocalAsrSettings.needsThreadWarning(clamped, cores)) {
+                warning.text = "Acima dos $cores núcleos do aparelho."
                 warning.visibility = View.VISIBLE
             } else {
                 warning.visibility = View.GONE
             }
         }
-        input.addTextChangedListener(object : android.text.TextWatcher {
-            override fun afterTextChanged(s: android.text.Editable?) = refreshWarning()
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+        val minusButton = Button(this).apply {
+            text = "−"
+            styleModelButton()
+            setPaddingRelative(dp(6), dp(2), dp(6), dp(2))
+            setOnClickListener {
+                val next = (seekBar.progress + 1 - 1).coerceIn(1, maxThreads)
+                seekBar.progress = next - 1
+                applyValue(next)
+            }
+        }
+        val plusButton = Button(this).apply {
+            text = "+"
+            styleModelButton()
+            setPaddingRelative(dp(6), dp(2), dp(6), dp(2))
+            setOnClickListener {
+                val next = (seekBar.progress + 1 + 1).coerceIn(1, maxThreads)
+                seekBar.progress = next - 1
+                applyValue(next)
+            }
+        }
+        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) applyValue(progress + 1)
+            }
+            override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(bar: SeekBar?) = Unit
         })
-        refreshWarning()
-        container.addView(label)
-        container.addView(input)
-        // Recomendação POR MODELO da tabela persistida: preenche o campo e
-        // só grava ao Salvar — nunca altera a thread aplicada sozinha.
+        val sliderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        sliderRow.addView(minusButton, LinearLayout.LayoutParams(dp(34), dp(32)))
+        sliderRow.addView(seekBar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(4)
+            marginEnd = dp(4)
+        })
+        sliderRow.addView(plusButton, LinearLayout.LayoutParams(dp(34), dp(32)))
+        panel.addView(sliderRow)
+
+        val boundsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(38), dp(2), dp(38), 0)
+        }
+        boundsRow.addView(TextView(this).apply {
+            text = "1"
+            textSize = 11f
+            setTextColor(0xFF9EB3BF.toInt())
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        boundsRow.addView(TextView(this).apply {
+            text = "$maxThreads"
+            textSize = 11f
+            gravity = Gravity.END
+            setTextColor(0xFF9EB3BF.toInt())
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        panel.addView(boundsRow)
+
         measuredThreadsFor(card)?.let { measured ->
-            container.addView(Button(this).apply {
-                text = "Usar recomendação medida: $measured threads"
+            val clampedMeasured = measured.coerceIn(1, maxThreads)
+            panel.addView(Button(this).apply {
+                text = "Recomendado: $clampedMeasured"
                 styleModelButton()
                 setOnClickListener {
-                    input.setText(measured.toString())
-                    input.setSelection(input.text?.length ?: 0)
+                    seekBar.progress = clampedMeasured - 1
+                    applyValue(clampedMeasured)
                 }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
             })
         }
-        container.addView(warning)
-        AlertDialog.Builder(this)
-            .setTitle("Configurar ${card.title}")
-            .setView(container)
-            .setNegativeButton("Cancelar", null)
-            .setPositiveButton("Salvar", null)
-            .create()
-            .also { dialog ->
-                dialog.setOnDismissListener { refreshCards() }
-                dialog.setOnShowListener {
-                    styledDialogButtons(dialog)
-                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                        val raw = input.text?.toString().orEmpty()
-                        if (nemotron && raw.isBlank()) {
-                            if (LocalAsrSettings.clearNemotronThreads(card.modelId)) dialog.dismiss()
-                            return@setOnClickListener
-                        }
-                        val parsed = LocalAsrSettings.parseThreads(raw)
-                        if (parsed == null) {
-                            input.error = "Use um inteiro de 1 a 64"
-                        } else {
-                            val saved = when {
-                                card.modelId == LocalAsrCatalog.TAGARELA_ID ->
-                                    LocalAsrSettings.setTagarelaThreads(parsed)
-                                nemotron -> LocalAsrSettings.setNemotronThreads(card.modelId, parsed)
-                                LocalAsrCatalog.isQualcomm(card.modelId) ->
-                                    LocalAsrSettings.setQualcommThreadsFor(
-                                        card.backend.ifBlank { "cpu" }, parsed
-                                    )
-                                else -> false
-                            }
-                            if (saved) dialog.dismiss()
-                        }
-                    }
-                }
-            }
-            .show()
+        if (LocalAsrSettings.needsThreadWarning(initial, cores)) {
+            warning.text = "Acima dos $cores núcleos do aparelho."
+            warning.visibility = View.VISIBLE
+        }
+        panel.addView(warning)
+
+        val popup = PopupWindow(panel, popupWidth, LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            isOutsideTouchable = true
+            elevation = dp(12).toFloat()
+            setOnDismissListener { if (threadsPopup === this) threadsPopup = null }
+        }
+        threadsPopup = popup
+        popup.showAsDropDown(anchor, anchor.width - popupWidth, dp(6))
     }
 
     // ------------------------------------------------------------ assistente
@@ -640,21 +737,28 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                 "Espaço estimado em instalação limpa: ${DownloadSizeFormat.legivel(candidate.bytes)}"
         } ?: "Nenhum modelo cabe com margem neste aparelho."
         val reasons = estimate.reasons.joinToString("\n").ifBlank { "" }
-        val builder = AlertDialog.Builder(this)
-            .setTitle("Qual modelo usar?")
-            .setMessage(
-                "$info\n\n$suggestion\n\n${estimate.seal}" +
-                    if (reasons.isNotBlank()) "\n\n$reasons" else ""
-            )
-            .setNegativeButton("Fechar", null)
-        if (estimate.candidate != null) {
-            builder.setPositiveButton("Baixar sugerido") { _, _ ->
-                val pkg = LocalAsrHost.packageForRoute(estimate.candidate.routeId)
+        val body = TextView(this).apply {
+            text = "$info\n\n$suggestion\n\n${estimate.seal}" +
+                if (reasons.isNotBlank()) "\n\n$reasons" else ""
+            textSize = 13f
+            setTextColor(0xFFEDFAFF.toInt())
+            setBackgroundColor(0xFF09151E.toInt())
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val positiveAction: (() -> Unit)? = estimate.candidate?.let { candidate ->
+            {
+                val pkg = LocalAsrHost.packageForRoute(candidate.routeId)
                 val card = cards().firstOrNull { it.packageId == pkg }
                 if (card != null) confirmDownload(card)
             }
         }
-        builder.show()
+        showBenchmarkModal(
+            title = "Benchmark",
+            body = body,
+            negativeLabel = "Fechar",
+            positiveLabel = if (positiveAction != null) "Baixar sugerido" else null,
+            onPositive = positiveAction
+        )
     }
 
     private fun ensureBenchmarkThenRun() {
@@ -687,20 +791,104 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun dp(value: Int): Int = kotlin.math.round(value * resources.displayMetrics.density).toInt()
+
     private fun showBenchmarkProgress(key: String) {
         if (benchmarkDialog?.isShowing == true) return
-        val progressText = TextView(this).apply {
-            text = "Testando neste aparelho… um motor por vez."
-            setPadding(48, 32, 48, 0)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xff09151e.toInt())
+            setPadding(dp(18), dp(14), dp(18), dp(14))
         }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Qual modelo usar?")
-            .setView(progressText)
-            .setNegativeButton("Cancelar") { _, _ -> LocalAsrHost.operations().cancel(key) }
-            .setOnCancelListener { LocalAsrHost.operations().cancel(key) }
-            .create()
+        val modelText = TextView(this).apply {
+            text = "Preparando testes neste aparelho…"
+            textSize = 14f
+            setTextColor(0xffa6f3ff.toInt())
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        val stageText = TextView(this).apply {
+            text = "Um motor por vez para medição fiel."
+            textSize = 12f
+            setTextColor(0xffedfaff.toInt())
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            isIndeterminate = false
+        }
+        val metricsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        val percentText = TextView(this).apply {
+            text = "0%"
+            textSize = 12f
+            setTextColor(0xff85f5c7.toInt())
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        val etaText = TextView(this).apply {
+            text = "Calculando tempo restante…"
+            textSize = 12f
+            gravity = android.view.Gravity.END
+            setTextColor(0xffcbdbe4.toInt())
+        }
+        metricsRow.addView(percentText, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        metricsRow.addView(etaText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val elapsedText = TextView(this).apply {
+            text = "Decorrido: 0 s"
+            textSize = 11f
+            setTextColor(0xff9eb3bf.toInt())
+            setPadding(0, dp(4), 0, 0)
+        }
+        val lastResultText = TextView(this).apply {
+            text = ""
+            textSize = 11f
+            setTextColor(0xff85f5c7.toInt())
+            setPadding(0, dp(8), 0, 0)
+            visibility = View.GONE
+        }
+        root.addView(modelText)
+        root.addView(stageText)
+        root.addView(progressBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        root.addView(metricsRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        root.addView(elapsedText)
+        root.addView(lastResultText)
+        benchmarkProgressViews = BenchmarkProgressViews(
+            modelText = modelText,
+            stageText = stageText,
+            progressBar = progressBar,
+            percentText = percentText,
+            etaText = etaText,
+            elapsedText = elapsedText,
+            lastResultText = lastResultText
+        )
+        val dialog = showBenchmarkModal(
+            title = "Benchmark",
+            body = root,
+            negativeLabel = "Cancelar",
+            onNegative = { LocalAsrHost.operations().cancel(key) },
+            onCancel = { LocalAsrHost.operations().cancel(key) }
+        )
         benchmarkDialog = dialog
-        dialog.show()
+    }
+
+    private fun updateBenchmarkProgress(progress: LocalAsrBenchmark.Progress) {
+        val views = benchmarkProgressViews ?: return
+        val modelTitle = LocalAsrCatalog.titleFor(progress.modelId)
+        views.modelText.text = "Modelo ${progress.routeIndex} de ${progress.totalRoutes} · $modelTitle"
+        views.stageText.text =
+            "Teste ${progress.pointIndex} de ${progress.totalPoints} · ${progress.threads} threads · ${progress.stage}"
+        views.progressBar.progress = progress.percent
+        views.percentText.text = "${progress.percent}%"
+        views.etaText.text = progress.estimatedRemainingMs?.let { remaining ->
+            "Falta ~${LocalAsrBenchmark.formatDuration(remaining)}"
+        } ?: "Calculando tempo restante…"
+        views.elapsedText.text = "Decorrido: ${LocalAsrBenchmark.formatDuration(progress.elapsedMs)}"
+        if (progress.lastResultSummary.isNotBlank()) {
+            views.lastResultText.text = "Último: ${progress.lastResultSummary}"
+            views.lastResultText.visibility = View.VISIBLE
+        }
     }
 
     private fun runBenchmark(wav: File) {
@@ -734,7 +922,9 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                         )
                     }
                     val run = LocalAsrOperations.reserve { ops.cancelled(key) }.use {
-                        benchmark.runStreaming(routes) { ops.cancelled(key) }
+                        benchmark.runStreaming(routes, { ops.cancelled(key) }) {
+                            ops.publishBenchmarkProgress(key, it)
+                        }
                     }
                     if (ops.cancelled(key) || run.cancelled) {
                         ops.publishResult(key, "Teste cancelado — nenhuma recomendação aplicada")
@@ -760,7 +950,9 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                         routes += LocalAsrBenchmark.Route("local.tagarela", "local.tagarela", "cpu")
                     }
                     val run = LocalAsrOperations.reserve { ops.cancelled(key) }.use {
-                        benchmark.runOffline(routes) { ops.cancelled(key) }
+                        benchmark.runOffline(routes, { ops.cancelled(key) }) {
+                            ops.publishBenchmarkProgress(key, it)
+                        }
                     }
                     if (ops.cancelled(key) || run.cancelled) {
                         ops.publishResult(key, "Teste cancelado — nenhuma recomendação aplicada")
@@ -782,7 +974,9 @@ class LocalAsrModelsActivity : AppCompatActivity() {
 
     // ------------------------------------------------- tabela de resultados
     // O resultado MEDIDO fica salvo/exibido separado do valor APLICADO: nada
-    // aqui muda threads/modelo sem clique explícito (Aplicar ou Usar este).
+    // aqui muda threads sem clique explícito (Aplicar ou Configurar).
+    // Aplicar preenche apenas o número de threads ideal de cada modelo medido,
+    // sem alterar qual modelo está selecionado nas Configurações.
 
     private fun fmtSavedAt(savedAtMs: Long?): String =
         savedAtMs?.let {
@@ -792,12 +986,89 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             ).format(java.util.Date(it))
         } ?: ""
 
-    private fun styledDialogButtons(dialog: AlertDialog) {
-        listOf(
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE),
-            dialog.getButton(AlertDialog.BUTTON_NEGATIVE),
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
-        ).forEach { button -> button?.styleModelButton() }
+    private fun showBenchmarkModal(
+        title: String,
+        body: View,
+        negativeLabel: String,
+        onNegative: (() -> Unit)? = null,
+        neutralLabel: String? = null,
+        onNeutral: (() -> Unit)? = null,
+        positiveLabel: String? = null,
+        onPositive: (() -> Unit)? = null,
+        onCancel: (() -> Unit)? = null
+    ): AlertDialog {
+        lateinit var dialog: AlertDialog
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dp(16).toFloat()
+                setColor(Color.BLACK)
+                setStroke(dp(1), 0xFF20343E.toInt())
+            }
+            outlineProvider = ViewOutlineProvider.BACKGROUND
+            clipToOutline = true
+        }
+        val header = TextView(this).apply {
+            text = title
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setBackgroundColor(Color.BLACK)
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+        }
+        val topDivider = View(this).apply { setBackgroundColor(0xFF20343E.toInt()) }
+        val bottomDivider = View(this).apply { setBackgroundColor(0xFF20343E.toInt()) }
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(dp(14), dp(10), dp(14), dp(12))
+        }
+        if (neutralLabel != null) {
+            footer.addView(Button(this).apply {
+                text = neutralLabel
+                styleModelButton()
+                setOnClickListener {
+                    dialog.dismiss()
+                    onNeutral?.invoke()
+                }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            })
+        }
+        footer.addView(Button(this).apply {
+            text = negativeLabel
+            styleModelButton()
+            setOnClickListener {
+                dialog.dismiss()
+                onNegative?.invoke()
+            }
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            if (positiveLabel != null) marginEnd = dp(8)
+        })
+        if (positiveLabel != null) {
+            footer.addView(Button(this).apply {
+                text = positiveLabel
+                styleModelButton()
+                setOnClickListener {
+                    dialog.dismiss()
+                    onPositive?.invoke()
+                }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+        container.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        container.addView(topDivider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
+        container.addView(body, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        container.addView(bottomDivider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
+        container.addView(footer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        dialog = AlertDialog.Builder(this)
+            .setView(container)
+            .apply { if (onCancel != null) setOnCancelListener { onCancel() } }
+            .create()
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        dialog.show()
+        return dialog
     }
 
     private fun applyThreadsFor(modelId: String, backend: String, threads: Int) {
@@ -812,6 +1083,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
 
     private fun showMeasurements(
         winner: LocalAsrRecommendation.Winner?,
+        recommendations: List<LocalAsrRecommendation.ThreadRecommendation>,
         savedAtMs: Long?,
         delayed: Boolean = false,
         fill: AsrPerformanceTable.() -> Unit
@@ -823,23 +1095,30 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             } else append("Nenhuma medição válida para recomendar.")
             if (delayed) append("\nTodos os modelos apresentaram atraso.")
         }
-        val builder = AlertDialog.Builder(this)
-            .setTitle("Desempenho")
-            .setView(AsrPerformanceTable(this, summary).apply(fill))
-            .setNegativeButton("Fechar", null)
-            .setNeutralButton("Refazer teste") { _, _ -> ensureBenchmarkThenRun() }
-        if (winner != null && winner.threads != null) {
-            builder.setPositiveButton("Aplicar") { _, _ ->
-                val card = cards().firstOrNull { it.modelId == winner.modelId }
-                if (card == null || card.modelId !in installedIds) {
-                    Toast.makeText(this, "Modelo indisponível. Refaça o teste com os modelos instalados.", Toast.LENGTH_LONG).show()
-                } else {
-                    applyThreadsFor(winner.modelId, winner.backend, winner.threads)
-                    useModel(card)
+        val positiveAction: (() -> Unit)? = if (recommendations.isNotEmpty()) {
+            {
+                recommendations.forEach { rec ->
+                    applyThreadsFor(rec.modelId, rec.backend, rec.threads)
                 }
+                val message = if (recommendations.size == 1) {
+                    val only = recommendations.first()
+                    "Threads aplicadas: ${LocalAsrCatalog.titleFor(only.modelId)} (${only.threads})"
+                } else {
+                    "Threads ideais aplicadas para ${recommendations.size} modelos medidos"
+                }
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+                refreshCards()
             }
-        }
-        styledDialogButtons(builder.show())
+        } else null
+        showBenchmarkModal(
+            title = "Benchmark",
+            body = AsrPerformanceTable(this, summary).apply(fill),
+            negativeLabel = "Fechar",
+            neutralLabel = "Refazer teste",
+            onNeutral = { ensureBenchmarkThenRun() },
+            positiveLabel = if (positiveAction != null) "Aplicar" else null,
+            onPositive = positiveAction
+        )
     }
 
     private fun showOfflineBenchmarkResult(run: LocalAsrBenchmark.OfflineRun) {
@@ -856,7 +1135,8 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         savedAtMs: Long?
     ) {
         val best = LocalAsrRecommendation.bestPerRoute(points)
-        showMeasurements(winner, savedAtMs) {
+        val recommendations = LocalAsrRecommendation.recommendedThreadsOffline(points)
+        showMeasurements(winner, recommendations, savedAtMs) {
             for ((route, measurements) in points.groupBy { it.routeId }) {
                 section(measurements.first().modelId)
                 for (p in measurements) {
@@ -882,7 +1162,8 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         savedAtMs: Long?
     ) {
         val best = LocalAsrRecommendation.bestStreamingPerModel(points)
-        showMeasurements(winner, savedAtMs, allDelayed) {
+        val recommendations = LocalAsrRecommendation.recommendedThreadsStreaming(points)
+        showMeasurements(winner, recommendations, savedAtMs, allDelayed) {
             for ((modelId, measurements) in points.groupBy { it.modelId }) {
                 section(modelId)
                 for (p in measurements) {
@@ -905,8 +1186,5 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         const val EXTRA_CATEGORY = "local_asr_category"
         const val CATEGORY_OFFLINE = "OFFLINE"
         const val CATEGORY_STREAMING = "STREAMING"
-        private const val OFFLINE_FOOTER =
-            "Depois de instalado, transcreve neste aparelho, sem enviar o áudio. " +
-                "O tempo real depende do aparelho."
     }
 }

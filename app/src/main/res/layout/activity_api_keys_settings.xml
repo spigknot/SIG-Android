@@ -10,45 +10,47 @@
                 <Button android:id="@+id/button_toggle_keys" android:layout_width="wrap_content" android:layout_height="40dp" android:layout_gravity="end|center_vertical" android:minWidth="0dp" android:minHeight="0dp" android:paddingStart="12dp" android:paddingEnd="12dp" android:background="?attr/selectableItemBackgroundBorderless" android:text="Revelar" android:textAllCaps="false" android:textColor="#FF5EDAF2" android:textSize="13sp" android:textStyle="bold" />
             </FrameLayout>
             <TextView style="@style/SettingsHeader" android:text="Chaves de serviços" />
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
-                <TextView android:layout_width="88dp" android:layout_height="wrap_content" android:text="Deepseek:" android:textColor="#FFFFFFFF" />
-                <EditText android:id="@+id/edit_deepseek_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API do Deepseek" android:inputType="textPassword" />
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:background="@drawable/local_asr_card" android:orientation="vertical" android:padding="14dp">
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Deepseek:" android:textColor="#FFCFD8DC" android:textSize="13sp" />
+                    <EditText android:id="@+id/edit_deepseek_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API do Deepseek" android:inputType="textPassword" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="xAI:" android:textColor="#FFCFD8DC" android:textSize="13sp" />
+                    <EditText android:id="@+id/edit_xai_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API da xAI" android:inputType="textPassword" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Meta:" android:textColor="#FFCFD8DC" android:textSize="13sp" />
+                    <EditText android:id="@+id/edit_metamuse_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API do Meta Muse Voice (LLM|...)" android:inputType="textPassword" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="ElevenLabs:" android:textColor="#FFCFD8DC" android:textSize="13sp" />
+                    <EditText android:id="@+id/edit_elevenlabs_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API da ElevenLabs" android:inputType="textPassword" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Deepgram:" android:textColor="#FFCFD8DC" android:textSize="13sp" />
+                    <EditText android:id="@+id/edit_deepgram_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API do Deepgram" android:inputType="textPassword" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="AssemblyAI:" android:textColor="#FFCFD8DC" android:textSize="13sp" />
+                    <EditText android:id="@+id/edit_assemblyai_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API da AssemblyAI" android:inputType="textPassword" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Alibaba:" android:textColor="#FFCFD8DC" android:textSize="13sp" />
+                    <EditText android:id="@+id/edit_alibaba_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave PAYG Singapore (sk-ws-...)" android:inputType="textPassword" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Imei Check:" android:textColor="#FFCFD8DC" android:textSize="13sp" />
+                    <EditText android:id="@+id/edit_imei_check_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API do Imei Check" android:inputType="textPassword" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Google AI Studio:" android:textColor="#FFCFD8DC" android:textSize="13sp" />
+                    <EditText android:id="@+id/edit_google_ai_studio_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API do Google AI Studio" android:inputType="textPassword" />
+                </LinearLayout>
             </LinearLayout>
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
-                <TextView android:layout_width="88dp" android:layout_height="wrap_content" android:text="xAI:" android:textColor="#FFFFFFFF" />
-                <EditText android:id="@+id/edit_xai_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API da xAI" android:inputType="textPassword" />
-            </LinearLayout>
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
-                <TextView android:layout_width="88dp" android:layout_height="wrap_content" android:text="Meta:" android:textColor="#FFFFFFFF" />
-                <EditText android:id="@+id/edit_metamuse_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API do Meta Muse Voice (LLM|...)" android:inputType="textPassword" />
-            </LinearLayout>
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
-                <TextView android:layout_width="88dp" android:layout_height="wrap_content" android:text="ElevenLabs:" android:textColor="#FFFFFFFF" />
-                <EditText android:id="@+id/edit_elevenlabs_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API da ElevenLabs" android:inputType="textPassword" />
-            </LinearLayout>
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
-                <TextView android:layout_width="88dp" android:layout_height="wrap_content" android:text="Deepgram:" android:textColor="#FFFFFFFF" />
-                <EditText android:id="@+id/edit_deepgram_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API do Deepgram" android:inputType="textPassword" />
-            </LinearLayout>
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
-                <TextView android:layout_width="88dp" android:layout_height="wrap_content" android:text="AssemblyAI:" android:textColor="#FFFFFFFF" />
-                <EditText android:id="@+id/edit_assemblyai_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API da AssemblyAI" android:inputType="textPassword" />
-            </LinearLayout>
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
-                <TextView android:layout_width="88dp" android:layout_height="wrap_content" android:text="Alibaba:" android:textColor="#FFFFFFFF" />
-                <EditText android:id="@+id/edit_alibaba_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave PAYG Singapore (sk-ws-...)" android:inputType="textPassword" />
-            </LinearLayout>
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
-                <TextView android:layout_width="88dp" android:layout_height="wrap_content" android:text="Imei Check:" android:textColor="#FFFFFFFF" />
-                <EditText android:id="@+id/edit_imei_check_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API do Imei Check" android:inputType="textPassword" />
-            </LinearLayout>
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal">
-                <TextView android:layout_width="88dp" android:layout_height="wrap_content" android:text="Google AI Studio:" android:textColor="#FFFFFFFF" />
-                <EditText android:id="@+id/edit_google_ai_studio_key" style="@style/SettingsEdit" android:layout_width="0dp" android:layout_weight="1" android:hint="Chave API do Google AI Studio" android:inputType="textPassword" />
-            </LinearLayout>
-            <FrameLayout android:layout_width="match_parent" android:layout_height="wrap_content">
-                <Button android:id="@+id/button_import_api_keys" android:layout_width="wrap_content" android:layout_height="wrap_content" android:minWidth="0dp" android:minHeight="0dp" android:paddingStart="10dp" android:paddingEnd="10dp" android:paddingTop="4dp" android:paddingBottom="4dp" android:text="IMPORTAR" android:textAllCaps="false" />
-                <Button android:id="@+id/button_save_api_keys" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_gravity="end" android:minWidth="0dp" android:minHeight="0dp" android:paddingStart="10dp" android:paddingEnd="10dp" android:paddingTop="4dp" android:paddingBottom="4dp" android:text="SALVAR" android:textAllCaps="false" />
+            <FrameLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp">
+                <Button android:id="@+id/button_import_api_keys" android:layout_width="wrap_content" android:layout_height="wrap_content" android:minWidth="0dp" android:minHeight="0dp" android:text="IMPORTAR" android:textAllCaps="false" />
+                <Button android:id="@+id/button_save_api_keys" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_gravity="end" android:minWidth="0dp" android:minHeight="0dp" android:text="SALVAR" android:textAllCaps="false" />
             </FrameLayout>
         </LinearLayout>
     </ScrollView>

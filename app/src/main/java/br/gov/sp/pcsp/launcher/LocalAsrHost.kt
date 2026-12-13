@@ -178,6 +178,39 @@ object LocalAsrHost {
             ?: throw IllegalArgumentException("Rota ASR local desconhecida ou sem backend: $routeId")
     }
 
+    /**
+     * Estado rapido dos arquivos em downloads/ para telas de UI: usa o cache
+     * em RAM ou valida tamanho exato + metadado `.meta.json` (gravado apenas
+     * apos conferencia SHA-256 no download), sem reler gigabytes em disco.
+     * Download e instalacao continuam usando [existingFiles] com SHA-256 completo.
+     */
+    fun existingFilesQuick(context: Context, manifest: LocalAsrManifest.Manifest): Map<String, LocalAsrDownloadPolicy.Existing> {
+        val rt = runtime(context)
+        return manifest.files.associate { file ->
+            val downloaded = rt.downloadedFile(file.key)
+            val meta = File(downloaded.path + ".meta.json")
+            val fingerprint = downloaded.length() * 31L + downloaded.lastModified()
+            val cacheKey = downloaded.absolutePath + "|" + file.sha256
+            val cached = finalValidCache[cacheKey]?.takeIf { it.first == fingerprint }?.second
+            val valid = cached ?: run {
+                if (!downloaded.isFile || downloaded.length() != file.bytes) {
+                    false
+                } else if (meta.isFile) {
+                    runCatching {
+                        val json = org.json.JSONObject(meta.readText())
+                        json.optString("sha256") == file.sha256 && json.optLong("bytes", -1L) == file.bytes
+                    }.getOrDefault(false)
+                } else {
+                    true
+                }
+            }
+            file.id to LocalAsrDownloadPolicy.Existing(
+                bytesOnDisk = if (valid) downloaded.length() else File(downloaded.path + ".part").length(),
+                valid = valid
+            )
+        }
+    }
+
     /** Estado conhecido dos arquivos em downloads/ para o plano deduplicado. */
     fun existingFiles(context: Context, manifest: LocalAsrManifest.Manifest): Map<String, LocalAsrDownloadPolicy.Existing> {
         val rt = runtime(context)
@@ -394,6 +427,7 @@ object LocalAsrHost {
             }
             .keys
         val result = installer(context).deletePackage(packageId, manifest, live)
+        finalValidCache.clear()
         operations().setState(packageId, "ABSENT")
         return result
     }

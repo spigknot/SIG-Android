@@ -16,42 +16,42 @@
             </LinearLayout>
 
             <TextView style="@style/SettingsHeader" android:text="Transcrição REST / offline · microfone branco" />
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="#88101418" android:padding="8dp">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/local_asr_card" android:padding="14dp">
                 <Spinner android:id="@+id/stt_rest_selector" android:layout_width="match_parent" android:layout_height="wrap_content" android:contentDescription="Transcrição REST / offline, microfone branco" />
-                <TextView android:id="@+id/stt_rest_unavailable" style="@style/SettingsError" android:text="Modelo indisponível — selecione outro" android:visibility="gone" />
-                <Button android:id="@+id/stt_add_offline" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="0dp" android:text="+ Adicionar modelo local" android:textAllCaps="false" />
+                <TextView android:id="@+id/stt_rest_unavailable" style="@style/SettingsError" android:layout_marginTop="6dp" android:text="Modelo indisponível — selecione outro" android:visibility="gone" />
+                <Button android:id="@+id/stt_add_offline" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:minHeight="0dp" android:text="+ Adicionar modelo local" android:textAllCaps="false" />
             </LinearLayout>
 
             <TextView style="@style/SettingsHeader" android:text="Transcrição streaming / WebSocket · microfone vermelho" />
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="#88101418" android:padding="8dp">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/local_asr_card" android:padding="14dp">
                 <Spinner android:id="@+id/stt_stream_selector" android:layout_width="match_parent" android:layout_height="wrap_content" android:contentDescription="Transcrição streaming / WebSocket, microfone vermelho" />
-                <TextView android:id="@+id/stt_stream_unavailable" style="@style/SettingsError" android:text="Modelo indisponível — selecione outro" android:visibility="gone" />
-                <Button android:id="@+id/stt_add_stream" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="0dp" android:text="+ Adicionar modelo local" android:textAllCaps="false" />
+                <TextView android:id="@+id/stt_stream_unavailable" style="@style/SettingsError" android:layout_marginTop="6dp" android:text="Modelo indisponível — selecione outro" android:visibility="gone" />
+                <Button android:id="@+id/stt_add_stream" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:minHeight="0dp" android:text="+ Adicionar modelo local" android:textAllCaps="false" />
             </LinearLayout>
 
             <TextView style="@style/SettingsHeader" android:text="Histórico" />
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="#88101418" android:padding="8dp">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/local_asr_card" android:padding="14dp">
                 <RadioGroup android:id="@+id/radio_history_models" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" />
-                <LinearLayout android:id="@+id/history_proxy_controls" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical" android:visibility="gone">
-                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Modelo" android:textColor="#FFFFFFFF" />
+                <LinearLayout android:id="@+id/history_proxy_controls" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:orientation="horizontal" android:gravity="center_vertical" android:visibility="gone">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Modelo" android:textColor="#FFCFD8DC" />
                     <RadioGroup android:id="@+id/radio_history_proxy_models" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" />
                 </LinearLayout>
-                <LinearLayout android:id="@+id/history_reasoning_controls" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical" android:visibility="gone">
-                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Raciocínio:" android:textColor="#FFFFFFFF" />
+                <LinearLayout android:id="@+id/history_reasoning_controls" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:orientation="horizontal" android:gravity="center_vertical" android:visibility="gone">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Raciocínio:" android:textColor="#FFCFD8DC" />
                     <RadioGroup android:id="@+id/radio_history_reasoning" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" />
                 </LinearLayout>
             </LinearLayout>
             <TextView android:id="@+id/history_models_empty" style="@style/SettingsError" android:text="Nenhum modelo disponível." />
 
             <TextView style="@style/SettingsHeader" android:text="Oitiva" />
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="#88101418" android:padding="8dp">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/local_asr_card" android:padding="14dp">
                 <RadioGroup android:id="@+id/radio_statement_models" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" />
-                <LinearLayout android:id="@+id/statement_proxy_controls" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical" android:visibility="gone">
-                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Modelo" android:textColor="#FFFFFFFF" />
+                <LinearLayout android:id="@+id/statement_proxy_controls" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:orientation="horizontal" android:gravity="center_vertical" android:visibility="gone">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Modelo" android:textColor="#FFCFD8DC" />
                     <RadioGroup android:id="@+id/radio_statement_proxy_models" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" />
                 </LinearLayout>
-                <LinearLayout android:id="@+id/statement_reasoning_controls" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical" android:visibility="gone">
-                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Raciocínio:" android:textColor="#FFFFFFFF" />
+                <LinearLayout android:id="@+id/statement_reasoning_controls" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:orientation="horizontal" android:gravity="center_vertical" android:visibility="gone">
+                    <TextView android:layout_width="96dp" android:layout_height="wrap_content" android:text="Raciocínio:" android:textColor="#FFCFD8DC" />
                     <RadioGroup android:id="@+id/radio_statement_reasoning" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:orientation="vertical" />
                 </LinearLayout>
             </LinearLayout>
@@ -59,14 +59,14 @@
 
             <LinearLayout android:id="@+id/parts_extraction_section" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:alpha="0.45">
                 <TextView style="@style/SettingsHeader" android:text="Extração de Partes (temporariamente inativa)" />
-                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="top" android:background="#88101418" android:padding="8dp">
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="top" android:background="@drawable/local_asr_card" android:padding="14dp">
                     <RadioGroup android:id="@+id/radio_parts_extraction" android:layout_width="148dp" android:layout_height="match_parent" android:orientation="vertical" />
                     <LinearLayout android:id="@+id/parts_model_controls" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:layout_marginStart="8dp" android:orientation="vertical" android:visibility="gone">
-                        <TextView android:id="@+id/label_parts_model" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Modelo" android:textColor="#FFFFFFFF" />
+                        <TextView android:id="@+id/label_parts_model" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Modelo" android:textColor="#FFCFD8DC" />
                         <RadioGroup android:id="@+id/radio_parts_model" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" />
-                        <TextView android:id="@+id/label_parts_proxy_model" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Modelo do IA-Proxy" android:textColor="#FFFFFFFF" android:visibility="gone" />
+                        <TextView android:id="@+id/label_parts_proxy_model" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="Modelo do IA-Proxy" android:textColor="#FFCFD8DC" android:visibility="gone" />
                         <RadioGroup android:id="@+id/radio_parts_proxy_model" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone" />
-                        <TextView android:id="@+id/label_parts_reasoning" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Raciocínio:" android:textColor="#FFFFFFFF" android:visibility="gone" />
+                        <TextView android:id="@+id/label_parts_reasoning" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="Raciocínio:" android:textColor="#FFCFD8DC" android:visibility="gone" />
                         <RadioGroup android:id="@+id/radio_parts_reasoning" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone" />
                     </LinearLayout>
                 </LinearLayout>

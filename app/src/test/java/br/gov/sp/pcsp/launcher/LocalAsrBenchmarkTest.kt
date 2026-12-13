@@ -591,4 +591,72 @@ class LocalAsrBenchmarkTest {
         assertNull(run.winner)
         assertTrue(run.points.none { it.valid })
     }
+
+    @Test
+    fun progressEtaAndDurationFormatting_areConsistent() {
+        assertNull(LocalAsrBenchmark.estimateRemainingMs(0L, 1.0, 10.0))
+        assertNull(LocalAsrBenchmark.estimateRemainingMs(1000L, 0.0, 10.0))
+        assertEquals(0L, LocalAsrBenchmark.estimateRemainingMs(5000L, 10.0, 10.0))
+        assertEquals(9000L, LocalAsrBenchmark.estimateRemainingMs(1000L, 1.0, 10.0))
+        assertEquals("42 s", LocalAsrBenchmark.formatDuration(42_000L))
+        assertEquals("2 min 15 s", LocalAsrBenchmark.formatDuration(135_000L))
+        assertEquals("3 min", LocalAsrBenchmark.formatDuration(180_000L))
+        assertEquals("1 h 5 min", LocalAsrBenchmark.formatDuration(3_900_000L))
+    }
+
+    @Test
+    fun offline_reportsMonotonicProgressAndEta() {
+        clock.set(0)
+        val events = mutableListOf<LocalAsrBenchmark.Progress>()
+        val factory = object : LocalAsrBenchmark.Factory {
+            override fun offline(
+                routeId: String, modelId: String, backend: String, threads: Int
+            ): OfflineEngine = FakeEngine(clock, advanceSeconds = 0.5)
+
+            override fun streaming(
+                routeId: String, modelId: String, threads: Int
+            ): LocalAsrBenchmark.StreamingHandle = FakeHandle(clock, 50)
+        }
+        val benchmark = LocalAsrBenchmark(factory, { clock.get() }, wav2s(), cores = 2)
+        val run = benchmark.runOffline(
+            listOf(LocalAsrBenchmark.Route("local.tagarela", "local.tagarela")),
+            cancel = { false }
+        ) { events += it }
+        assertEquals(false, run.cancelled)
+        assertTrue(events.isNotEmpty())
+        assertEquals(100, events.last().percent)
+        assertEquals(0L, events.last().estimatedRemainingMs)
+        assertTrue(events.any { it.estimatedRemainingMs != null && it.estimatedRemainingMs > 0L })
+        assertTrue(events.last().lastResultSummary.contains("TAGARELA"))
+        for (i in 1 until events.size) {
+            assertTrue(events[i].completedUnits >= events[i - 1].completedUnits)
+        }
+    }
+
+    @Test
+    fun streaming_reportsProgressWithEtaAndLastSummary() {
+        clock.set(0)
+        val events = mutableListOf<LocalAsrBenchmark.Progress>()
+        val factory = object : LocalAsrBenchmark.Factory {
+            override fun offline(
+                routeId: String, modelId: String, backend: String, threads: Int
+            ): OfflineEngine = FakeEngine(clock, 0.1)
+
+            override fun streaming(
+                routeId: String, modelId: String, threads: Int
+            ): LocalAsrBenchmark.StreamingHandle = FakeHandle(clock, 40, scriptedBurstsMs = listOf(40.0))
+        }
+        val benchmark = LocalAsrBenchmark(factory, { clock.get() }, wav2s(), cores = 2)
+        val run = benchmark.runStreaming(
+            listOf(LocalAsrBenchmark.Route("local.n560", "local.n560", chunkMs = 560)),
+            cancel = { false }
+        ) { events += it }
+        assertEquals(false, run.cancelled)
+        assertTrue(events.isNotEmpty())
+        assertEquals(100, events.last().percent)
+        assertEquals(0L, events.last().estimatedRemainingMs)
+        assertTrue(events.any { it.stage.startsWith("Streaming (") })
+        assertTrue(events.any { it.estimatedRemainingMs != null && it.estimatedRemainingMs > 0L })
+        assertTrue(events.last().lastResultSummary.contains("Nemotron 560"))
+    }
 }

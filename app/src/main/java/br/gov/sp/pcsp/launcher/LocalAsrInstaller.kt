@@ -134,6 +134,55 @@ class LocalAsrInstaller(
     /** ABI do aparelho para resolver o runtime Sherpa do pacote. */
     fun deviceAbi(): String = abiOverride ?: detectAbi()
 
+    /**
+     * Verificacao rapida para telas de UI: confere marcador `.asr-valid`
+     * publicado na instalacao (mesmos key/sha256/bytes do manifesto) e a
+     * presenca + tamanho exato de cada arquivo no disco, sem reler GB para
+     * recalcular SHA-256 a cada abertura de tela.
+     */
+    fun blockValidQuick(blockId: String, manifest: LocalAsrManifest.Manifest): Boolean {
+        val blockDir = runtime.installedBlockDir(blockId)
+        val marker = markerFile(blockDir)
+        if (!blockDir.exists() || !marker.isFile) return false
+        val files = filesOfBlock(manifest, blockId)
+        if (files.isEmpty()) return false
+        val expectedKey = files.joinToString(",") { it.key + "=" + it.sha256 }
+        val cacheId = "$blockId|$expectedKey"
+        val fingerprint = dirFingerprint(blockDir)
+        synchronized(validCache) {
+            validCache[cacheId]?.let { (cachedFingerprint, valid) ->
+                if (cachedFingerprint == fingerprint) return valid
+            }
+        }
+        val markerMatches = runCatching {
+            val json = JSONObject(marker.readText())
+            if (json.optString("blockId") != blockId) return@runCatching false
+            val entries = json.optJSONArray("files") ?: return@runCatching false
+            if (entries.length() != files.size) return@runCatching false
+            val recorded = HashMap<String, Pair<String, Long>>(entries.length())
+            for (i in 0 until entries.length()) {
+                val obj = entries.optJSONObject(i) ?: return@runCatching false
+                recorded[obj.optString("key")] = obj.optString("sha256") to obj.optLong("bytes", -1L)
+            }
+            files.all { file ->
+                val pair = recorded[file.key]
+                pair != null && pair.first == file.sha256 && pair.second == file.bytes
+            }
+        }.getOrDefault(false)
+        if (!markerMatches) return false
+        return files.all { file ->
+            val local = File(blockDir, relativeName(file.key, blockId))
+            local.isFile && local.length() == file.bytes
+        }
+    }
+
+    /** Todos os blocos resolvidos do pacote estao instalados (checagem rapida de UI)? */
+    fun packageInstalledQuick(packageId: String, manifest: LocalAsrManifest.Manifest): Boolean {
+        val files = LocalAsrDownloadPolicy.resolvedFiles(manifest, listOf(packageId), deviceAbi())
+        val blocks = files.mapNotNull { blockIdForKey(it.key) }.distinct()
+        return blocks.isNotEmpty() && blocks.all { blockValidQuick(it, manifest) }
+    }
+
     /** Todos os blocos resolvidos do pacote estao instalados e validos? */
     fun packageInstalled(packageId: String, manifest: LocalAsrManifest.Manifest): Boolean {
         val files = LocalAsrDownloadPolicy.resolvedFiles(manifest, listOf(packageId), deviceAbi())

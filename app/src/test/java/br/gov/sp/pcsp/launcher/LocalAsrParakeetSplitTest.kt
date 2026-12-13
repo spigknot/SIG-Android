@@ -104,21 +104,22 @@ class LocalAsrParakeetSplitTest {
     fun effectiveThreads_separatedIdsUseStoredOrDefault() {
         assertEquals(5, LocalAsrSettings.effectiveThreads("local.qualcomm-cpu", "cpu", 5, 8))
         assertEquals(3, LocalAsrSettings.effectiveThreads("local.qualcomm-npu", "npu", 3, 8))
-        // Stored inválido vira o padrão Qualcomm (2), nunca o clamp do else (1).
-        assertEquals(2, LocalAsrSettings.effectiveThreads("local.qualcomm-cpu", "cpu", 0, 8))
-        assertEquals(2, LocalAsrSettings.effectiveThreads("local.qualcomm-npu", "npu", 99, 8))
+        // Stored inválido vira o padrão do aparelho (n - 1 = 7 em 8 cores), nunca o clamp do else (1).
+        assertEquals(7, LocalAsrSettings.effectiveThreads("local.qualcomm-cpu", "cpu", 0, 8))
+        assertEquals(7, LocalAsrSettings.effectiveThreads("local.qualcomm-npu", "npu", 99, 8))
     }
 
     @Test
     fun resolveQualcommThreads_variantWinsLegacyIsFallback() {
         // Variante salva vence (independência CPU/NPU).
-        assertEquals(6, LocalAsrSettings.resolveQualcommThreads(6, 2))
-        assertEquals(4, LocalAsrSettings.resolveQualcommThreads(4, 6))
+        assertEquals(6, LocalAsrSettings.resolveQualcommThreads(6, 2, cores = 8))
+        assertEquals(4, LocalAsrSettings.resolveQualcommThreads(4, 6, cores = 8))
         // Sem variante salva, cai na preferência legada compartilhada.
-        assertEquals(7, LocalAsrSettings.resolveQualcommThreads(null, 7))
+        assertEquals(5, LocalAsrSettings.resolveQualcommThreads(null, 5, cores = 8))
         // Variante inválida também cai no legado.
-        assertEquals(7, LocalAsrSettings.resolveQualcommThreads(0, 7))
-        // Ambos inválidos: padrão.
-        assertEquals(2, LocalAsrSettings.resolveQualcommThreads(null, 0))
+        assertEquals(5, LocalAsrSettings.resolveQualcommThreads(0, 5, cores = 8))
+        // Ambos inválidos ou ausentes: padrão n - 1.
+        assertEquals(7, LocalAsrSettings.resolveQualcommThreads(null, 0, cores = 8))
+        assertEquals(3, LocalAsrSettings.resolveQualcommThreads(null, null, cores = 4))
     }
 }

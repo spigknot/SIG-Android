@@ -2,7 +2,6 @@ package br.gov.sp.pcsp.launcher
 
 import android.app.Activity
 import android.content.Intent
-import android.content.res.ColorStateList
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -52,8 +51,10 @@ class PromptsSettingsActivity : AppCompatActivity() {
         tabs.addTab(tabs.newTabSpec("history").setIndicator("Histórico").setContent(R.id.prompt_history_tab))
         tabs.addTab(tabs.newTabSpec("statement").setIndicator("Oitiva").setContent(R.id.prompt_statement_tab))
         for (index in 0 until tabs.tabWidget.childCount) {
-            val title = tabs.tabWidget.getChildAt(index).findViewById<TextView>(android.R.id.title)
+            val tabView = tabs.tabWidget.getChildAt(index)
+            val title = tabView.findViewById<TextView>(android.R.id.title)
             title.isAllCaps = false
+            title.setTextColor(0xffedfaff.toInt())
         }
         findViewById<ImageButton>(R.id.btnBack).setOnClickListener { finish() }
         findViewById<ImageButton>(R.id.button_update_prompts).setOnClickListener { updateFromR2() }
@@ -84,25 +85,45 @@ class PromptsSettingsActivity : AppCompatActivity() {
         val parent = findViewById<LinearLayout>(parentId)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(8), 0, dp(12))
+            setBackgroundResource(R.drawable.local_asr_card)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
         }
-        parent.addView(panel)
+        parent.addView(panel, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = dp(8)
+            bottomMargin = dp(4)
+        })
         val header = layoutInflater.inflate(R.layout.view_prompt_section_header, panel, false)
         header.findViewById<TextView>(R.id.prompt_section_title).text = if (slot.isSystem) "System" else "User"
         panel.addView(header)
-        val options = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val options = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+        }
         panel.addView(options)
         val editor = promptEditor().apply { contentDescription = editorTitle(slot) }
         val editorHeight = if (slot.isSystem) R.dimen.prompt_tab_system_editor_height else R.dimen.prompt_tab_user_editor_height
-        panel.addView(editor, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-            resources.getDimensionPixelSize(editorHeight)))
+        panel.addView(editor, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            resources.getDimensionPixelSize(editorHeight)
+        ).apply { topMargin = dp(6) })
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        panel.addView(actions)
+        panel.addView(actions, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) })
         val save = actionButton("Salvar")
         val import = actionButton("Importar")
         val delete = actionButton("Deletar")
-        listOf(save, import, delete).forEach {
-            actions.addView(it, LinearLayout.LayoutParams(0, dp(48), 1f))
+        listOf(save, import, delete).forEach { button ->
+            actions.addView(button, LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            ).apply {
+                marginStart = dp(3)
+                marginEnd = dp(3)
+            })
         }
         val section = Section(slot, options, editor, save, delete)
         sections[slot] = section
@@ -117,20 +138,20 @@ class PromptsSettingsActivity : AppCompatActivity() {
 
     private fun actionButton(label: String) = Button(this).apply {
         text = label
-        isAllCaps = false
-        textSize = 12f
-        minWidth = 0
-        minimumWidth = 0
-        setPadding(0, 0, 0, 0)
+        styleModelButton()
     }
 
     private fun promptEditor() = EditText(this).apply {
         gravity = Gravity.TOP or Gravity.START
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        setTextColor(Color.WHITE)
-        setBackgroundColor(Color.rgb(16, 20, 24))
+        setTextColor(0xffedfaff.toInt())
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(8).toFloat()
+            setColor(0xff071016.toInt())
+            setStroke(dp(1), 0xff20343e.toInt())
+        }
         textSize = 12f
-        setPadding(dp(8), dp(8), dp(8), dp(8))
+        setPadding(dp(10), dp(8), dp(10), dp(8))
         isVerticalScrollBarEnabled = true
     }
 
@@ -156,10 +177,8 @@ class PromptsSettingsActivity : AppCompatActivity() {
                 val radio = RadioButton(this).apply {
                     text = entry.optionLabel
                     contentDescription = entry.id
-                    textSize = 12f
-                    setTextColor(Color.WHITE)
-                    buttonTintList = ColorStateList.valueOf(Color.rgb(94, 218, 242))
                     isChecked = entry.active
+                    styleModelButton()
                     setOnClickListener {
                         // Undo Android's automatic check until the user confirms a dirty switch.
                         controls.forEach { it.isChecked = it.contentDescription.toString() == section.current?.id }
@@ -167,7 +186,12 @@ class PromptsSettingsActivity : AppCompatActivity() {
                     }
                 }
                 controls.add(radio)
-                row!!.addView(radio, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                row!!.addView(radio, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    topMargin = dp(3)
+                    bottomMargin = dp(3)
+                    marginStart = dp(3)
+                    marginEnd = dp(3)
+                })
             }
             if (loadText) {
                 val active = entries.firstOrNull { it.active } ?: entries.first()

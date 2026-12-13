@@ -46,9 +46,12 @@ class ApiKeysSettingsActivity : AppCompatActivity() {
         imeiCheckKey = findViewById(R.id.edit_imei_check_key)
         buttonToggleKeys = findViewById(R.id.button_toggle_keys)
         findViewById<ImageButton>(R.id.btnBack).setOnClickListener { finish() }
-        findViewById<Button>(R.id.button_import_api_keys).setOnClickListener { openImportPicker() }
-        findViewById<Button>(R.id.button_save_api_keys).setOnClickListener { saveKeys() }
-        buttonToggleKeys.setOnClickListener { toggleKeysVisibility() }
+        findViewById<Button>(R.id.button_import_api_keys).apply { styleModelButton() }
+            .setOnClickListener { openImportPicker() }
+        findViewById<Button>(R.id.button_save_api_keys).apply { styleModelButton() }
+            .setOnClickListener { saveKeys() }
+        buttonToggleKeys.apply { styleModelButton() }
+            .setOnClickListener { toggleKeysVisibility() }
     }
 
     @Deprecated("Deprecated Android callback kept for this legacy XML activity.")
