@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicLong
  * Uma categoria obrigatoria por abertura (`OFFLINE`/`STREAMING`); cards com
  * pros/contras obrigatorios, tamanho decimal real, estados observaveis e
  * acoes Baixar/Retomar, Cancelar download, Instalar e Excluir arquivos.
- * O Qualcomm e um card unico com sublinhas CPU e NPU gerenciaveis.
+ * CPU e NPU do Parakeet têm configurações independentes e arquivos compartilhados.
  */
 class LocalAsrModelsActivity : AppCompatActivity() {
 
@@ -41,6 +41,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     private lateinit var manifest: LocalAsrManifest.Manifest
     private var category: String = CATEGORY_OFFLINE
     private val refreshGeneration = AtomicLong(0)
+    private var installedIds = emptySet<String>()
     private val benchmarkCancel = AtomicBoolean(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,7 +55,11 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             if (category == CATEGORY_STREAMING) "Modelos locais — streaming" else "Modelos locais — offline"
         cardsContainer = findViewById(R.id.models_cards)
         statusText = findViewById(R.id.models_status)
-        findViewById<Button>(R.id.models_recommend).setOnClickListener { showRecommendation() }
+        findViewById<Button>(R.id.models_recommend).apply {
+            styleModelButton()
+            isEnabled = false
+            setOnClickListener { showRecommendation() }
+        }
     }
 
     private var benchmarkDialog: AlertDialog? = null
@@ -132,11 +137,13 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     } else {
         listOf(
             PackageCard(
-                "qualcomm-cpu", LocalAsrCatalog.QUALCOMM_ID, "CPU",
-                "Encoder, decoder e joint na CPU.", backend = "cpu"
+                "qualcomm-cpu", LocalAsrCatalog.QUALCOMM_CPU_ID,
+                LocalAsrCatalog.QUALCOMM_CPU_TITLE,
+                "Transcrição na CPU. Os arquivos comuns à versão NPU são baixados uma única vez.", backend = "cpu"
             ),
             PackageCard(
-                "qualcomm-npu", LocalAsrCatalog.QUALCOMM_ID, "NPU",
+                "qualcomm-npu", LocalAsrCatalog.QUALCOMM_NPU_ID,
+                LocalAsrCatalog.QUALCOMM_NPU_TITLE,
                 "Encoder HTP no aparelho compatível; decoder e joint continuam na CPU.",
                 backend = "npu"
             ),
@@ -152,38 +159,9 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     private fun refreshCards() {
         val generation = refreshGeneration.incrementAndGet()
         val snapshotCards = cards()
-        val streaming = category == CATEGORY_STREAMING
-        cardsContainer.removeAllViews()
-        if (!streaming) {
-            val header = TextView(this).apply {
-                text = "Local (Qualcomm Parakeet)\n" +
-                    "Para gravações e arquivos. Boa precisão na amostra; a CPU exige mais tempo " +
-                    "e armazenamento. Em aparelho compatível, a NPU acelera o encoder; o restante " +
-                    "continua na CPU.\n$OFFLINE_FOOTER\n" +
-                    "CPU e NPU compartilham decoder, joint e tokenizer (baixados uma única vez)."
-                setTextColor(android.graphics.Color.WHITE)
-                textSize = 15f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-                setPadding(0, 0, 0, 6)
-            }
-            val group = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setBackgroundColor(0xFF101418.toInt())
-                setPadding(24, 24, 24, 24)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).also { it.bottomMargin = 24 }
-            }
-            group.addView(header)
-            cardsContainer.addView(group)
-            snapshotCards.filter { it.modelId == LocalAsrCatalog.QUALCOMM_ID }.forEach { card ->
-                group.addView(inflateCard(card))
-            }
-            snapshotCards.filter { it.modelId != LocalAsrCatalog.QUALCOMM_ID }.forEach { card ->
-                cardsContainer.addView(inflateCard(card))
-            }
-        } else {
+        // Não reconstruir cartões a cada mudança de outro download: mantém
+        // a posição de rolagem, o foco e as barras que continuam em curso.
+        if (cardsContainer.childCount == 0) {
             snapshotCards.forEach { cardsContainer.addView(inflateCard(it)) }
         }
         statusText.text = "Verificando pacotes…"
@@ -193,7 +171,10 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             }
             runOnUiThread {
                 if (generation == refreshGeneration.get() && !isFinishing && !isDestroyed) {
-                    statusText.text = "Toque em Baixar para descarregar; instalar é uma ação separada."
+                    installedIds = snapshotCards.filter { states[it.packageId]?.installed == true }
+                        .map { it.modelId }.toSet()
+                    findViewById<Button>(R.id.models_recommend).isEnabled = true
+                    statusText.text = "Depois de baixar, toque em Instalar. Ajuste as threads em cada modelo."
                     applyStates(snapshotCards, states)
                 }
             }
@@ -244,6 +225,10 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         view.tag = card.packageId
         view.findViewById<TextView>(R.id.item_title).text = card.title
         view.findViewById<TextView>(R.id.item_description).text = card.description
+        listOf(
+            R.id.item_download, R.id.item_cancel_download, R.id.item_install,
+            R.id.item_delete, R.id.item_configure, R.id.item_use
+        ).forEach { id -> view.findViewById<Button>(id).styleModelButton() }
         view.findViewById<Button>(R.id.item_download).setOnClickListener {
             confirmDownload(card)
         }
@@ -284,13 +269,18 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                 state.storeState == LocalAsrPackageState.INVALID_REPAIR -> "Inválido — reparar (instalar de novo)"
                 else -> "Não instalado"
             }
-            root.findViewById<TextView>(R.id.item_size).text =
-                "Tamanho ${DownloadSizeFormat.legivel(state.totalBytes)}" +
-                    if (state.remainingBytes > 0L && !state.installed) {
-                        " · faltam ${DownloadSizeFormat.legivel(state.remainingBytes)}"
-                    } else {
-                        ""
-                    }
+            root.findViewById<TextView>(R.id.item_size).apply {
+                // Durante o download a linha de tamanho some: acima da barra
+                // fica só o status (basename + MB agrupados do pacote).
+                visibility = if (downloading) View.GONE else View.VISIBLE
+                text =
+                    "Tamanho ${DownloadSizeFormat.legivel(state.totalBytes)}" +
+                        if (state.remainingBytes > 0L && !state.installed) {
+                            " · faltam ${DownloadSizeFormat.legivel(state.remainingBytes)}"
+                        } else {
+                            ""
+                        }
+            }
             val progress = root.findViewById<ProgressBar>(R.id.item_progress)
             progress.visibility = if (downloading) View.VISIBLE else View.GONE
             if (downloading && state.totalBytes > 0) {
@@ -315,8 +305,17 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                 } else {
                     View.GONE
                 }
-            root.findViewById<Button>(R.id.item_configure).visibility =
-                if (category == CATEGORY_OFFLINE) View.VISIBLE else View.GONE
+            // Threads configuráveis em todo modelo, inclusive cada variante
+            // Nemotron do streaming (automático C-1 por variante se nunca salvo).
+            root.findViewById<Button>(R.id.item_configure).apply {
+                visibility = View.VISIBLE
+                val count = when {
+                    isNemotron(card.modelId) -> LocalAsrSettings.nemotronThreads(card.modelId)
+                    LocalAsrCatalog.isQualcomm(card.modelId) -> LocalAsrSettings.qualcommThreadsFor(card.backend)
+                    else -> LocalAsrSettings.tagarelaThreads()
+                }
+                text = "Threads: $count"
+            }
             root.findViewById<Button>(R.id.item_use).visibility =
                 if (state.installed && state.eligible && !installing) View.VISIBLE else View.GONE
         }
@@ -413,8 +412,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                         LocalAsrHost.deletePackage(applicationContext, card.packageId)
                         val state = LocalAsrSettings.readStateRaw()
                         val pruned = LocalAsrSettings.pruneBatch(state.batchIds, card.modelId)
-                        if (pruned != state.batchIds && (card.modelId != LocalAsrCatalog.QUALCOMM_ID ||
-                            card.packageId == "qualcomm-${LocalAsrSettings.qualcommBackend()}")) LocalAsrSettings.setBatchIds(pruned)
+                        if (pruned != state.batchIds) LocalAsrSettings.setBatchIds(pruned)
                     } catch (error: Exception) {
                         runOnUiThread { if (observing) Toast.makeText(this, "Falha ao excluir: ${error.message}", Toast.LENGTH_LONG).show() }
                     } finally {
@@ -425,38 +423,67 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun useModel(card: PackageCard) {
-        if (category == CATEGORY_STREAMING) {
-            LocalAsrSettings.setStreamId(card.modelId)
+    /**
+     * Threads medidas salvas para ESTE modelo, se houver rodada persistida.
+     * Offline: mais rápido do modelo (empate de 5% -> menos threads).
+     * Streaming: maior % no prazo, depois menor p95 relativo. `null` = nada
+     * medido salvo; o manual/automático atual fica como está.
+     */
+    private fun measuredThreadsFor(card: PackageCard): Int? {
+        val store = runCatching { LocalAsrHost.benchmarkStore(applicationContext) }.getOrNull()
+            ?: return null
+        return if (category == CATEGORY_STREAMING) {
+            val saved = store.loadStreaming() ?: return null
+            LocalAsrRecommendation.bestStreamingPerModel(saved.points)[card.modelId]?.threads
         } else {
-            LocalAsrSettings.setRestId(card.modelId)
-            if (card.backend.isNotBlank()) {
-                LocalAsrSettings.setQualcommBackend(card.backend)
-            }
+            val saved = store.loadOffline() ?: return null
+            LocalAsrRecommendation.bestPerRoute(saved.points)[card.modelId]?.threads
         }
+    }
+
+    private fun useModel(card: PackageCard) {
+        if (category == CATEGORY_STREAMING) LocalAsrSettings.setStreamId(card.modelId)
+        else LocalAsrSettings.setRestId(card.modelId)
         Toast.makeText(this, "${card.title} selecionado", Toast.LENGTH_SHORT).show()
         refreshCards()
     }
+
+    private fun isNemotron(modelId: String): Boolean =
+        modelId == LocalAsrCatalog.N320_ID || modelId == LocalAsrCatalog.N560_ID ||
+            modelId == LocalAsrCatalog.N1120_ID
 
     private fun showConfigureDialog(card: PackageCard) {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 32, 48, 0)
         }
+        val nemotron = isNemotron(card.modelId)
+        val autoThreads = LocalAsrSettings.nemotronThreads(LocalAsrSettings.cores())
         val label = TextView(this).apply {
-            text = if (card.backend == "npu") "Threads da CPU:" else "Threads:"
+            text = when {
+                card.backend == "npu" -> "Threads da CPU (NPU):"
+                nemotron -> "Threads (automático: $autoThreads):"
+                else -> "Threads:"
+            }
             setTextColor(android.graphics.Color.WHITE)
         }
         val input = EditText(this).apply {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            val stored = when (card.modelId) {
-                LocalAsrCatalog.TAGARELA_ID -> LocalAsrSettings.tagarelaThreads()
-                else -> LocalAsrSettings.qualcommThreads()
+            val storedText = when {
+                card.modelId == LocalAsrCatalog.TAGARELA_ID ->
+                    LocalAsrSettings.tagarelaThreads().toString()
+                nemotron -> LocalAsrSettings.nemotronThreadsStored(card.modelId)?.toString().orEmpty()
+                LocalAsrCatalog.isQualcomm(card.modelId) ->
+                    LocalAsrSettings.qualcommThreadsFor(card.backend.ifBlank { "cpu" }).toString()
+                else -> ""
             }
-            setText(stored.toString())
+            setText(storedText)
+            if (nemotron) {
+                hint = "Vazio = automático ($autoThreads)"
+            }
         }
         val warning = TextView(this).apply {
-            setBackgroundColor(0xFFD54F.toInt())
+            setBackgroundColor(0xFFFFD54F.toInt())
             setTextColor(android.graphics.Color.BLACK)
             setPadding(16, 16, 16, 16)
             visibility = View.GONE
@@ -479,6 +506,18 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         refreshWarning()
         container.addView(label)
         container.addView(input)
+        // Recomendação POR MODELO da tabela persistida: preenche o campo e
+        // só grava ao Salvar — nunca altera a thread aplicada sozinha.
+        measuredThreadsFor(card)?.let { measured ->
+            container.addView(Button(this).apply {
+                text = "Usar recomendação medida: $measured threads"
+                styleModelButton()
+                setOnClickListener {
+                    input.setText(measured.toString())
+                    input.setSelection(input.text?.length ?: 0)
+                }
+            })
+        }
         container.addView(warning)
         AlertDialog.Builder(this)
             .setTitle("Configurar ${card.title}")
@@ -487,15 +526,28 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             .setPositiveButton("Salvar", null)
             .create()
             .also { dialog ->
+                dialog.setOnDismissListener { refreshCards() }
                 dialog.setOnShowListener {
+                    styledDialogButtons(dialog)
                     dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                        val parsed = LocalAsrSettings.parseThreads(input.text?.toString().orEmpty())
+                        val raw = input.text?.toString().orEmpty()
+                        if (nemotron && raw.isBlank()) {
+                            if (LocalAsrSettings.clearNemotronThreads(card.modelId)) dialog.dismiss()
+                            return@setOnClickListener
+                        }
+                        val parsed = LocalAsrSettings.parseThreads(raw)
                         if (parsed == null) {
                             input.error = "Use um inteiro de 1 a 64"
                         } else {
-                            val saved = when (card.modelId) {
-                                LocalAsrCatalog.TAGARELA_ID -> LocalAsrSettings.setTagarelaThreads(parsed)
-                                else -> LocalAsrSettings.setQualcommThreads(parsed)
+                            val saved = when {
+                                card.modelId == LocalAsrCatalog.TAGARELA_ID ->
+                                    LocalAsrSettings.setTagarelaThreads(parsed)
+                                nemotron -> LocalAsrSettings.setNemotronThreads(card.modelId, parsed)
+                                LocalAsrCatalog.isQualcomm(card.modelId) ->
+                                    LocalAsrSettings.setQualcommThreadsFor(
+                                        card.backend.ifBlank { "cpu" }, parsed
+                                    )
+                                else -> false
                             }
                             if (saved) dialog.dismiss()
                         }
@@ -517,10 +569,12 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                 "local.tagarela", "local.tagarela", "cpu", bytesOf("tagarela")
             ),
             LocalAsrRecommendation.Candidate(
-                "local.qualcomm+cpu", "local.qualcomm", "cpu", bytesOf("qualcomm-cpu")
+                LocalAsrCatalog.QUALCOMM_CPU_ID, LocalAsrCatalog.QUALCOMM_CPU_ID, "cpu",
+                bytesOf("qualcomm-cpu")
             ),
             LocalAsrRecommendation.Candidate(
-                "local.qualcomm+npu", "local.qualcomm", "npu", bytesOf("qualcomm-npu"),
+                LocalAsrCatalog.QUALCOMM_NPU_ID, LocalAsrCatalog.QUALCOMM_NPU_ID, "npu",
+                bytesOf("qualcomm-npu"),
                 eligible = npuEligibilityNow().eligible,
                 ineligibilityReason = npuEligibilityNow().reason
             )
@@ -536,14 +590,27 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     }
 
     private fun showRecommendation() {
-        val installedCards = cards().filter { card ->
-            LocalAsrHost.installer(applicationContext).packageInstalled(card.packageId, manifest)
-        }
-        if (installedCards.isEmpty()) {
+        if (installedIds.isEmpty()) {
             showEstimate()
-        } else {
-            ensureBenchmarkThenRun()
+            return
         }
+        // Tabela persistida da última rodada: reabrir o app mostra o salvo
+        // sem rodar de novo e sem aplicar nada (separado do valor aplicado).
+        val store = runCatching { LocalAsrHost.benchmarkStore(applicationContext) }.getOrNull()
+        if (category == CATEGORY_STREAMING) {
+            val saved = store?.loadStreaming()
+            if (saved != null) {
+                showStreamingTable(saved.points, saved.winner, saved.allDelayed, saved.savedAtMs)
+                return
+            }
+        } else {
+            val saved = store?.loadOffline()
+            if (saved != null) {
+                showOfflineTable(saved.points, saved.winner, saved.savedAtMs)
+                return
+            }
+        }
+        ensureBenchmarkThenRun()
     }
 
     private fun showEstimate() {
@@ -645,49 +712,64 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         ops.submitOnce(key) {
             ops.setState(key, "RUNNING")
             try {
-            val runtime = LocalAsrHost.runtime(app)
-            val benchmark = LocalAsrBenchmark(
-                factory = LocalAsrHost.benchmarkFactory(app, runtime),
-                clockNanos = System::nanoTime,
-                benchmarkWav = wav,
-                cores = LocalAsrSettings.cores(),
-                pace = { tickMillis, elapsedMs ->
-                    val remaining = (tickMillis - elapsedMs).toLong()
-                    if (remaining > 0) Thread.sleep(remaining)
+                val runtime = LocalAsrHost.runtime(app)
+                val benchmark = LocalAsrBenchmark(
+                    factory = LocalAsrHost.benchmarkFactory(app, runtime),
+                    clockNanos = System::nanoTime,
+                    benchmarkWav = wav,
+                    cores = LocalAsrSettings.cores(),
+                    pace = { tickMillis, elapsedMs ->
+                        val remaining = (tickMillis - elapsedMs).toLong()
+                        if (remaining > 0) Thread.sleep(remaining)
+                    }
+                )
+                if (category == CATEGORY_STREAMING) {
+                    val routes = listOf(
+                        LocalAsrBenchmark.Route("local.n320", "local.n320", chunkMs = 320),
+                        LocalAsrBenchmark.Route("local.n560", "local.n560", chunkMs = 560),
+                        LocalAsrBenchmark.Route("local.n1120", "local.n1120", chunkMs = 1120)
+                    ).filter { route ->
+                        LocalAsrHost.installer(app).packageInstalled(
+                            LocalAsrHost.packageForRoute(route.routeId), manifest
+                        )
+                    }
+                    val run = LocalAsrOperations.reserve { ops.cancelled(key) }.use {
+                        benchmark.runStreaming(routes) { ops.cancelled(key) }
+                    }
+                    if (ops.cancelled(key) || run.cancelled) {
+                        ops.publishResult(key, "Teste cancelado — nenhuma recomendação aplicada")
+                    } else {
+                        // Persiste a rodada concluída; aplicar continua explícito.
+                        runCatching { LocalAsrHost.benchmarkStore(app).saveStreaming(run) }
+                            .onFailure { runOnUiThread { Toast.makeText(app, "Não foi possível salvar o teste.", Toast.LENGTH_LONG).show() } }
+                        ops.publishResult(key, run)
+                    }
+                } else {
+                    val routes = mutableListOf<LocalAsrBenchmark.Route>()
+                    if (LocalAsrHost.installer(app).packageInstalled("qualcomm-cpu", manifest)) {
+                        routes += LocalAsrBenchmark.Route(
+                            LocalAsrCatalog.QUALCOMM_CPU_ID, LocalAsrCatalog.QUALCOMM_CPU_ID, "cpu"
+                        )
+                    }
+                    if (LocalAsrHost.installer(app).packageInstalled("qualcomm-npu", manifest)) {
+                        routes += LocalAsrBenchmark.Route(
+                            LocalAsrCatalog.QUALCOMM_NPU_ID, LocalAsrCatalog.QUALCOMM_NPU_ID, "npu"
+                        )
+                    }
+                    if (LocalAsrHost.installer(app).packageInstalled("tagarela", manifest)) {
+                        routes += LocalAsrBenchmark.Route("local.tagarela", "local.tagarela", "cpu")
+                    }
+                    val run = LocalAsrOperations.reserve { ops.cancelled(key) }.use {
+                        benchmark.runOffline(routes) { ops.cancelled(key) }
+                    }
+                    if (ops.cancelled(key) || run.cancelled) {
+                        ops.publishResult(key, "Teste cancelado — nenhuma recomendação aplicada")
+                    } else {
+                        runCatching { LocalAsrHost.benchmarkStore(app).saveOffline(run) }
+                            .onFailure { runOnUiThread { Toast.makeText(app, "Não foi possível salvar o teste.", Toast.LENGTH_LONG).show() } }
+                        ops.publishResult(key, run)
+                    }
                 }
-            )
-            if (category == CATEGORY_STREAMING) {
-                val routes = listOf(
-                    LocalAsrBenchmark.Route("local.n320", "local.n320", chunkMs = 320),
-                    LocalAsrBenchmark.Route("local.n560", "local.n560", chunkMs = 560),
-                    LocalAsrBenchmark.Route("local.n1120", "local.n1120", chunkMs = 1120)
-                ).filter { route ->
-                    LocalAsrHost.installer(app).packageInstalled(
-                        LocalAsrHost.packageForRoute(route.routeId), manifest
-                    )
-                }
-                val run = LocalAsrOperations.reserve { ops.cancelled(key) }.use {
-                    benchmark.runStreaming(routes) { ops.cancelled(key) }
-                }
-                if (ops.cancelled(key)) ops.publishResult(key, "Teste cancelado — nenhuma recomendação aplicada")
-                else ops.publishResult(key, run)
-            } else {
-                val routes = mutableListOf<LocalAsrBenchmark.Route>()
-                if (LocalAsrHost.installer(app).packageInstalled("qualcomm-cpu", manifest)) {
-                    routes += LocalAsrBenchmark.Route("local.qualcomm+cpu", "local.qualcomm", "cpu")
-                }
-                if (LocalAsrHost.installer(app).packageInstalled("qualcomm-npu", manifest)) {
-                    routes += LocalAsrBenchmark.Route("local.qualcomm+npu", "local.qualcomm", "npu")
-                }
-                if (LocalAsrHost.installer(app).packageInstalled("tagarela", manifest)) {
-                    routes += LocalAsrBenchmark.Route("local.tagarela", "local.tagarela", "cpu")
-                }
-                val run = LocalAsrOperations.reserve { ops.cancelled(key) }.use {
-                    benchmark.runOffline(routes) { ops.cancelled(key) }
-                }
-                if (ops.cancelled(key)) ops.publishResult(key, "Teste cancelado — nenhuma recomendação aplicada")
-                else ops.publishResult(key, run)
-            }
             } catch (_: java.util.concurrent.CancellationException) {
                 ops.publishResult(key, "Teste cancelado — nenhuma recomendação aplicada")
             } catch (error: Exception) {
@@ -698,48 +780,91 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         }
     }
 
+    // ------------------------------------------------- tabela de resultados
+    // O resultado MEDIDO fica salvo/exibido separado do valor APLICADO: nada
+    // aqui muda threads/modelo sem clique explícito (Aplicar ou Usar este).
+
+    private fun fmtSavedAt(savedAtMs: Long?): String =
+        savedAtMs?.let {
+            java.text.DateFormat.getDateTimeInstance(
+                java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT,
+                java.util.Locale.forLanguageTag("pt-BR")
+            ).format(java.util.Date(it))
+        } ?: ""
+
+    private fun styledDialogButtons(dialog: AlertDialog) {
+        listOf(
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE),
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE),
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+        ).forEach { button -> button?.styleModelButton() }
+    }
+
+    private fun applyThreadsFor(modelId: String, backend: String, threads: Int) {
+        when {
+            isNemotron(modelId) -> LocalAsrSettings.setNemotronThreads(modelId, threads)
+            modelId == LocalAsrCatalog.TAGARELA_ID -> LocalAsrSettings.setTagarelaThreads(threads)
+            LocalAsrCatalog.isQualcomm(modelId) -> LocalAsrSettings.setQualcommThreadsFor(
+                LocalAsrCatalog.backendFor(modelId, backend), threads
+            )
+        }
+    }
+
+    private fun showMeasurements(
+        winner: LocalAsrRecommendation.Winner?,
+        savedAtMs: Long?,
+        delayed: Boolean = false,
+        fill: AsrPerformanceTable.() -> Unit
+    ) {
+        val summary = buildString {
+            if (savedAtMs != null) appendLine("Medido em ${fmtSavedAt(savedAtMs)}")
+            if (winner != null) {
+                append("Sugestão: ${LocalAsrCatalog.titleFor(winner.modelId)} · ${winner.threads} threads")
+            } else append("Nenhuma medição válida para recomendar.")
+            if (delayed) append("\nTodos os modelos apresentaram atraso.")
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Desempenho")
+            .setView(AsrPerformanceTable(this, summary).apply(fill))
+            .setNegativeButton("Fechar", null)
+            .setNeutralButton("Refazer teste") { _, _ -> ensureBenchmarkThenRun() }
+        if (winner != null && winner.threads != null) {
+            builder.setPositiveButton("Aplicar") { _, _ ->
+                val card = cards().firstOrNull { it.modelId == winner.modelId }
+                if (card == null || card.modelId !in installedIds) {
+                    Toast.makeText(this, "Modelo indisponível. Refaça o teste com os modelos instalados.", Toast.LENGTH_LONG).show()
+                } else {
+                    applyThreadsFor(winner.modelId, winner.backend, winner.threads)
+                    useModel(card)
+                }
+            }
+        }
+        styledDialogButtons(builder.show())
+    }
+
     private fun showOfflineBenchmarkResult(run: LocalAsrBenchmark.OfflineRun) {
         if (run.cancelled) {
             Toast.makeText(this, "Teste cancelado — nenhuma recomendação aplicada", Toast.LENGTH_LONG).show()
             return
         }
-        val lines = run.points.joinToString("\n") { point ->
-            if (point.valid) {
-                "${point.routeId} · ${point.threads} threads · " +
-                    "${"%.2f".format(point.computeSeconds)} s · " +
-                    "${"%.2f".format(point.speed)}× (RTF ${"%.2f".format(point.rtf)})"
-            } else {
-                "${point.routeId} · ${point.threads} threads · inválido (${point.error})"
-            }
-        }.ifBlank { "Nenhum ponto válido." }
-        val winner = run.winner
-        val builder = AlertDialog.Builder(this)
-            .setTitle("Qual modelo usar?")
-            .setMessage(
-                "$lines\n\nMede velocidade, não qualidade." +
-                    (winner?.let { "\n\nSugerido: ${it.routeId} · ${it.threads} threads" } ?: "")
-            )
-            .setNegativeButton("Fechar", null)
-        if (winner != null) {
-            builder.setPositiveButton("Aplicar recomendação") { _, _ ->
-                val state = LocalAsrSettings.readStateRaw()
-                val applied = LocalAsrRecommendation.applyWinner(
-                    state, LocalAsrRecommendation.Channel.OFFLINE, winner
-                )
-                LocalAsrSettings.setRestId(applied.restId)
-                if (winner.modelId == LocalAsrCatalog.QUALCOMM_ID && winner.backend.isNotBlank()) {
-                    LocalAsrSettings.setQualcommBackend(winner.backend)
+        showOfflineTable(run.points, run.winner, savedAtMs = null)
+    }
+
+    private fun showOfflineTable(
+        points: List<LocalAsrRecommendation.OfflinePoint>,
+        winner: LocalAsrRecommendation.Winner?,
+        savedAtMs: Long?
+    ) {
+        val best = LocalAsrRecommendation.bestPerRoute(points)
+        showMeasurements(winner, savedAtMs) {
+            for ((route, measurements) in points.groupBy { it.routeId }) {
+                section(measurements.first().modelId)
+                for (p in measurements) {
+                    point(p.threads, p.speed, p.firstTextSeconds?.times(1000), best[route] == p,
+                        if (p.valid) null else p.error)
                 }
-                winner.threads?.let { threads ->
-                    when (winner.modelId) {
-                        LocalAsrCatalog.TAGARELA_ID -> LocalAsrSettings.setTagarelaThreads(threads)
-                        LocalAsrCatalog.QUALCOMM_ID -> LocalAsrSettings.setQualcommThreads(threads)
-                    }
-                }
-                Toast.makeText(this, "Recomendação aplicada", Toast.LENGTH_SHORT).show()
             }
         }
-        builder.show()
     }
 
     private fun showStreamingBenchmarkResult(run: LocalAsrBenchmark.StreamingRun) {
@@ -747,31 +872,25 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             Toast.makeText(this, "Teste cancelado — nenhuma recomendação aplicada", Toast.LENGTH_LONG).show()
             return
         }
-        val lines = run.points.joinToString("\n") { point ->
-            if (point.valid) {
-                "${point.modelId} · p50 ${"%.0f".format(point.p50)} ms · " +
-                    "p95 ${"%.0f".format(point.p95)} ms · ${"%.0f".format(point.onTimePct)}% no prazo · " +
-                    (point.firstPreviewMs?.let { "primeira prévia ${"%.0f".format(it)} ms" } ?: "sem prévia")
-            } else {
-                "${point.modelId} · inválido (${point.error})"
-            }
-        }.ifBlank { "Nenhum ponto válido." }
-        val winner = run.winner
-        val delayedNote = if (run.allDelayed) "\n\nTodos apresentaram atraso" else ""
-        val builder = AlertDialog.Builder(this)
-            .setTitle("Qual modelo usar?")
-            .setMessage(
-                "$lines$delayedNote\n\nMede velocidade e prazo, não qualidade." +
-                    (winner?.let { "\n\nSugerido: ${it.modelId}" } ?: "")
-            )
-            .setNegativeButton("Fechar", null)
-        if (winner != null) {
-            builder.setPositiveButton("Aplicar recomendação") { _, _ ->
-                LocalAsrSettings.setStreamId(winner.modelId)
-                Toast.makeText(this, "Recomendação aplicada", Toast.LENGTH_SHORT).show()
+        showStreamingTable(run.points, run.winner, run.allDelayed, savedAtMs = null)
+    }
+
+    private fun showStreamingTable(
+        points: List<LocalAsrRecommendation.StreamPoint>,
+        winner: LocalAsrRecommendation.Winner?,
+        allDelayed: Boolean,
+        savedAtMs: Long?
+    ) {
+        val best = LocalAsrRecommendation.bestStreamingPerModel(points)
+        showMeasurements(winner, savedAtMs, allDelayed) {
+            for ((modelId, measurements) in points.groupBy { it.modelId }) {
+                section(modelId)
+                for (p in measurements) {
+                    point(p.threads, p.speed, p.firstTextMs, best[modelId] == p,
+                        if (p.valid) null else p.error)
+                }
             }
         }
-        builder.show()
     }
 
     // ------------------------------------------------------------------ apoio

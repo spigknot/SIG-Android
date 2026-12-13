@@ -22,34 +22,42 @@ object LocalAsrCatalog {
         val ready: Boolean
     )
 
+    /** ID legado pré-separação (backend em [LocalAsrSettings.qualcommBackend]); só migração. */
     const val QUALCOMM_ID = "local.qualcomm"
+    const val QUALCOMM_CPU_ID = "local.qualcomm-cpu"
+    const val QUALCOMM_NPU_ID = "local.qualcomm-npu"
     const val TAGARELA_ID = "local.tagarela"
     const val N320_ID = "local.n320"
     const val N560_ID = "local.n560"
     const val N1120_ID = "local.n1120"
 
+    /** IDs Qualcomm pós-separação: o backend é o próprio ID, sem preferência paralela. */
+    val QUALCOMM_IDS: List<String> = listOf(QUALCOMM_CPU_ID, QUALCOMM_NPU_ID)
+
     const val QUALCOMM_TITLE = "Local (Qualcomm Parakeet)"
+    const val QUALCOMM_CPU_TITLE = "Local (Qualcomm Parakeet) - CPU"
+    const val QUALCOMM_NPU_TITLE = "Local (Qualcomm Parakeet) - NPU"
     const val TAGARELA_TITLE = "Local (TAGARELA PT-BR)"
     const val N320_TITLE = "Local (Nemotron 320 ms)"
     const val N560_TITLE = "Local (Nemotron 560 ms)"
     const val N1120_TITLE = "Local (Nemotron 1120 ms)"
 
-    /** Offline no branco e em arquivos, na ordem da matriz. */
-    val OFFLINE_IDS: List<String> = listOf(QUALCOMM_ID, TAGARELA_ID)
+    /** Offline no branco e em arquivos, na ordem da matriz (CPU antes da NPU). */
+    val OFFLINE_IDS: List<String> = listOf(QUALCOMM_CPU_ID, QUALCOMM_NPU_ID, TAGARELA_ID)
 
     /** Online no vermelho, na ordem da matriz. */
     val ONLINE_IDS: List<String> = listOf(N320_ID, N560_ID, N1120_ID)
 
     /** Finalidade canônica por ID local; remotos variam por canal. */
     fun purposeFor(id: String): Purpose = when (id) {
-        QUALCOMM_ID, TAGARELA_ID -> Purpose.FILES
+        QUALCOMM_ID, QUALCOMM_CPU_ID, QUALCOMM_NPU_ID, TAGARELA_ID -> Purpose.FILES
         N320_ID, N560_ID, N1120_ID -> Purpose.RED_STREAM
         else -> Purpose.FILES
     }
 
     /** Tipo canônico por ID local. */
     fun kindFor(id: String): Kind = when (id) {
-        QUALCOMM_ID, TAGARELA_ID -> Kind.DEVICE_OFFLINE
+        QUALCOMM_ID, QUALCOMM_CPU_ID, QUALCOMM_NPU_ID, TAGARELA_ID -> Kind.DEVICE_OFFLINE
         N320_ID, N560_ID, N1120_ID -> Kind.DEVICE_STREAM
         "servidor" -> Kind.SERVER
         else -> Kind.API
@@ -58,10 +66,38 @@ object LocalAsrCatalog {
     /** Título legível por ID local. */
     fun titleFor(id: String): String = when (id) {
         QUALCOMM_ID -> QUALCOMM_TITLE
+        QUALCOMM_CPU_ID -> QUALCOMM_CPU_TITLE
+        QUALCOMM_NPU_ID -> QUALCOMM_NPU_TITLE
         TAGARELA_ID -> TAGARELA_TITLE
         N320_ID -> N320_TITLE
         N560_ID -> N560_TITLE
         N1120_ID -> N1120_TITLE
+        else -> id
+    }
+
+    /** True para os IDs Qualcomm (inclui o legado pré-separação). */
+    fun isQualcomm(id: String): Boolean =
+        id == QUALCOMM_ID || id == QUALCOMM_CPU_ID || id == QUALCOMM_NPU_ID
+
+    /**
+     * Backend de execução do ID: `cpu`/`npu` nos IDs separados; no legado
+     * [QUALCOMM_ID] o backend salvo é quem decide (compat de migração).
+     */
+    fun backendFor(id: String, legacyBackend: String = "cpu"): String = when (id) {
+        QUALCOMM_CPU_ID -> "cpu"
+        QUALCOMM_NPU_ID -> "npu"
+        QUALCOMM_ID -> if (legacyBackend == "npu") "npu" else "cpu"
+        TAGARELA_ID -> "tagarela"
+        else -> "nemotron"
+    }
+
+    /**
+     * Migração pura do legado: [QUALCOMM_ID] + backend salvo vira o ID
+     * separado correspondente; IDs novos e demais valores passam intactos.
+     */
+    fun migratedQualcommId(id: String, legacyBackend: String): String = when (id) {
+        QUALCOMM_CPU_ID, QUALCOMM_NPU_ID -> id
+        QUALCOMM_ID -> if (legacyBackend == "npu") QUALCOMM_NPU_ID else QUALCOMM_CPU_ID
         else -> id
     }
 
@@ -77,9 +113,4 @@ object LocalAsrCatalog {
             Descriptor(id, titleFor(id), Purpose.RED_STREAM, Kind.DEVICE_STREAM, backendFor(id), ready = true)
         }
 
-    private fun backendFor(id: String): String = when (id) {
-        QUALCOMM_ID -> "qualcomm"
-        TAGARELA_ID -> "tagarela"
-        else -> "nemotron"
-    }
 }

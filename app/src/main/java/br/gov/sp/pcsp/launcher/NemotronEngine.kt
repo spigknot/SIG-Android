@@ -197,7 +197,7 @@ internal class SherpaStreamingBackend(
         val mc = OnlineModelConfig().apply {
             transducer = transducerCfg
             tokens = tokensFile.absolutePath
-            numThreads = threads
+            numThreads = threads.coerceIn(1, 64)
             provider = "cpu"
             modelType = "nemo_transducer"
             modelingUnit = ""

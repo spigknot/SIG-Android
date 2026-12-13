@@ -64,7 +64,11 @@ object LocalAsrRecommendation {
         freeBytes: Long,
         marginBytes: Long
     ): Estimate {
-        val order = listOf("local.tagarela", "local.qualcomm+npu", "local.qualcomm+cpu")
+        // IDs novos separados primeiro; os legados `+cpu/+npu` seguem aceitos.
+        val order = listOf(
+            "local.tagarela", "local.qualcomm-npu", "local.qualcomm+npu",
+            "local.qualcomm-cpu", "local.qualcomm+cpu"
+        )
         val picked = order.firstNotNullOfOrNull { routeId ->
             candidates.firstOrNull { it.routeId == routeId && fits(it, freeBytes, marginBytes) }
         }
@@ -104,8 +108,15 @@ object LocalAsrRecommendation {
         val computeSeconds: Double,
         val audioSeconds: Double,
         val valid: Boolean = true,
-        val error: String = ""
+        val error: String = "",
+        /**
+         * Segundos até o 1º texto real (1ª unidade decodificada com texto),
+         * média das passadas válidas; `null` quando nenhuma passada válida
+         * produziu texto — nunca um zero fabricado.
+         */
+        val firstTextSeconds: Double? = null
     ) {
+        /** Velocidade relativa: duração do áudio / tempo de inferência. */
         val speed: Double
             get() = if (valid && computeSeconds > 0.0 && computeSeconds.isFinite()) {
                 audioSeconds / computeSeconds
@@ -132,7 +143,12 @@ object LocalAsrRecommendation {
         if (bestByRoute.isEmpty()) return null
         val bestSpeed = bestByRoute.maxOf { it.speed }
         val contenders = bestByRoute.filter { it.speed >= bestSpeed * 0.95 }
-        val preference = listOf("local.qualcomm+npu", "local.qualcomm+cpu", "local.tagarela")
+        // IDs novos separados e legados `+cpu/+npu` valem o mesmo desempate.
+        val preference = listOf(
+            "local.qualcomm-npu", "local.qualcomm+npu",
+            "local.qualcomm-cpu", "local.qualcomm+cpu",
+            "local.tagarela"
+        )
         val chosen = preference.firstNotNullOfOrNull { routeId ->
             contenders.firstOrNull { it.routeId == routeId }
         } ?: contenders.maxByOrNull { it.speed } ?: return null
@@ -160,10 +176,37 @@ object LocalAsrRecommendation {
         val firstPreviewMs: Double?,
         val finishMs: Double,
         val valid: Boolean = true,
-        val error: String = ""
+        val error: String = "",
+        /** Threads da variante usadas nesta medição; 0 = medição legada sem o dado. */
+        val threads: Int = 0,
+        /**
+         * Ms até o 1º texto real não-vazio: a 1ª prévia observada ou, se ela
+         * nunca apareceu, o instante do texto final do `finish()`. `null`
+         * somente quando nenhum texto real aconteceu — nunca zero fabricado.
+         */
+        val firstTextMs: Double? = null,
+        /** Duração do áudio medido (s), para velocidade relativa derivada. */
+        val audioSeconds: Double = 0.0,
+        /** Custo do `finish()` (ms) medido à parte; entra em [computeSeconds]. */
+        val finishComputeMs: Double = 0.0
     ) {
         /** Houve prévia observada durante a medição. */
         val hasFirstPreview: Boolean get() = firstPreviewMs != null
+        /** Houve 1º texto real medido (prévia ou final). */
+        val hasFirstText: Boolean get() = firstTextMs != null
+        /**
+         * Tempo de inferência (s): rajadas reais pré-finish + custo do
+         * `finish()`, sem os sleeps artificiais do ritmo de reprodução.
+         */
+        val computeSeconds: Double get() = (burstsMs.sum() + finishComputeMs) / 1000.0
+        /** Velocidade relativa: duração do áudio / tempo de inferência. */
+        val speed: Double
+            get() = if (valid && computeSeconds > 0.0 && audioSeconds > 0.0) {
+                audioSeconds / computeSeconds
+            } else {
+                0.0
+            }
+        val rtf: Double get() = if (speed > 0.0) 1.0 / speed else Double.POSITIVE_INFINITY
         val onTimePct: Double
             get() {
                 if (!valid || burstsMs.isEmpty()) return 0.0
@@ -188,23 +231,53 @@ object LocalAsrRecommendation {
         LocalAsrCatalog.N1120_ID
     )
 
+    private fun threadsKey(point: StreamPoint): Int =
+        point.threads.takeIf { it > 0 } ?: Int.MAX_VALUE
+
+    /**
+     * Melhor ponto por modelo/variante: apto vence; entre aptos ou entre
+     * todos, maior % no prazo, menor p95 relativo, menos threads e 1º texto
+     * mais cedo (ausente por último).
+     */
+    fun bestStreamingPerModel(points: List<StreamPoint>): Map<String, StreamPoint> {
+        val valid = points.filter { it.valid && it.burstsMs.isNotEmpty() }
+        return valid.groupBy { it.modelId }.mapValues { (_, modelPoints) ->
+            val pool = modelPoints.filter { it.apto }.ifEmpty { modelPoints }
+            pool.sortedWith(
+                compareByDescending<StreamPoint> { it.onTimePct }
+                    .thenBy { it.p95 / maxOf(1, it.chunkMs) }
+                    .thenBy { threadsKey(it) }
+                    .thenBy { it.firstTextMs ?: Double.POSITIVE_INFINITY }
+            ).first()
+        }
+    }
+
     /** Compara modelos streaming: aptos por prioridade; senao maior % no prazo. */
     fun compareStreaming(points: List<StreamPoint>): Winner? {
-        val valid = points.filter { it.valid && it.burstsMs.isNotEmpty() }
-        if (valid.isEmpty()) return null
-        val aptos = valid.filter { it.apto }
+        val bestByModel = bestStreamingPerModel(points).values
+        if (bestByModel.isEmpty()) return null
+        val aptos = bestByModel.filter { it.apto }
         if (aptos.isNotEmpty()) {
             val chosen = streamPriority.firstNotNullOfOrNull { modelId ->
                 aptos.firstOrNull { it.modelId == modelId }
             } ?: aptos.first()
-            return Winner(chosen.routeId, chosen.modelId, label = chosen.routeId)
+            return Winner(
+                chosen.routeId, chosen.modelId,
+                threads = chosen.threads.takeIf { it > 0 },
+                label = chosen.routeId
+            )
         }
-        val chosen = valid.sortedWith(
+        val chosen = bestByModel.sortedWith(
             compareByDescending<StreamPoint> { it.onTimePct }
                 .thenBy { it.p95 / maxOf(1, it.chunkMs) }
+                .thenBy { threadsKey(it) }
                 .thenBy { streamPriority.indexOf(it.modelId).let { idx -> if (idx < 0) Int.MAX_VALUE else idx } }
         ).firstOrNull() ?: return null
-        return Winner(chosen.routeId, chosen.modelId, label = chosen.routeId)
+        return Winner(
+            chosen.routeId, chosen.modelId,
+            threads = chosen.threads.takeIf { it > 0 },
+            label = chosen.routeId
+        )
     }
 
     /** Aplica o vencedor somente no canal de origem (modelo/rota editavel). */

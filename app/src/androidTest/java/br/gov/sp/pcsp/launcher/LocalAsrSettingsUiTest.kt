@@ -3,7 +3,6 @@ package br.gov.sp.pcsp.launcher
 import android.app.Activity
 import android.content.Intent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.EditText
 import android.widget.Spinner
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -18,15 +17,15 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * Aceite R02-08 (Configurações STT: canais independentes e threads).
+ * Aceite R02-08 (Configurações STT: canais independentes).
  *
  * Exercita a tela REAL de [ModelSettingsActivity]: troca o seletor do branco
  * (REST/offline) e do vermelho (streaming) pelos spinners, prova que as
- * escolhas são independentes e sobrevivem a fechar/reabrir a Activity, digita
- * threads acima dos núcleos (aviso obrigatório), digita valor inválido
- * (nada é gravado) e volta ao padrão. Abre as telas de modelos pelos botões
- * "+ Adicionar" e prova que o streaming Nemotron não ganha campo de threads
- * próprio (o único campo continua o do branco offline).
+ * escolhas são independentes e sobrevivem a fechar/reabrir a Activity.
+ * O Parakeet aparece como IDs separados CPU/NPU (título com `- CPU`/`- NPU`)
+ * e não há mais UI de hardware/threads nesta tela. Abre as telas de modelos
+ * pelos botões "+ Adicionar" e prova que o streaming Nemotron não ganha
+ * campo de threads.
  *
  * Nada é pulado: sem modelo offline instalado ou sem Nemotron instalado, o
  * teste FALHA nomeando o provisionamento (Configurações → Modelos locais).
@@ -47,6 +46,8 @@ class LocalAsrSettingsUiTest {
     private class Originals(
         val state: LocalAsrSettings.State,
         val qualcommThreads: Int,
+        val cpuThreads: Int,
+        val npuThreads: Int,
         val tagarelaThreads: Int,
         val backend: String
     ) {
@@ -55,13 +56,15 @@ class LocalAsrSettingsUiTest {
             LocalAsrSettings.setStreamId(state.streamId)
             LocalAsrSettings.setBatchIds(state.batchIds)
             LocalAsrSettings.setQualcommThreads(qualcommThreads)
+            LocalAsrSettings.setQualcommThreadsFor("cpu", cpuThreads)
+            LocalAsrSettings.setQualcommThreadsFor("npu", npuThreads)
             LocalAsrSettings.setTagarelaThreads(tagarelaThreads)
             LocalAsrSettings.setQualcommBackend(backend)
         }
     }
 
     @Test
-    fun channelsAreIndependent_andPersistAcrossReopen_threadsWarningAndInvalid() {
+    fun channelsAreIndependent_andPersistAcrossReopen() {
         val choice = requireInstalledOffline()
         val originals = captureOriginals()
         var activity: Activity? = null
@@ -86,7 +89,6 @@ class LocalAsrSettingsUiTest {
                 "mudar o branco não pode tocar o lote",
                 batchBefore, LocalAsrSettings.readStateRaw().batchIds
             )
-            await("controles offline visíveis para o branco local") { byRes("stt_offline_controls") != null }
 
             // Vermelho := servidor (via spinner real). Branco intacto.
             selectSpinnerItem("stt_stream_selector", "servidor")
@@ -102,26 +104,6 @@ class LocalAsrSettingsUiTest {
                 batchBefore, LocalAsrSettings.readStateRaw().batchIds
             )
 
-            // Threads acima dos núcleos: aviso visível com o texto obrigatório.
-            val cores = LocalAsrSettings.cores()
-            val tooMany = cores + 1
-            setThreadsText(activity, tooMany.toString())
-            await("aviso de threads > núcleos visível") { byRes("stt_threads_warning")?.visibleBounds?.isEmpty == false }
-            val warningText = byRes("stt_threads_warning")!!.text?.toString().orEmpty()
-            assertEquals(LocalAsrSettings.threadWarningText(cores), warningText)
-            clearThreadsFocus(activity)
-            await("threads persistidas ao perder o foco") {
-                storedThreadsFor(choice.routeId) == tooMany
-            }
-
-            // Valor inválido: campo volta ao gravado e nada muda na persistência.
-            setThreadsText(activity, "0")
-            clearThreadsFocus(activity)
-            await("campo restaurado após valor inválido") {
-                threadsInputText(checkNotNull(activity)) == tooMany.toString()
-            }
-            assertEquals("valor inválido não pode ser gravado", tooMany, storedThreadsFor(choice.routeId))
-
             // Reabertura: nova Activity lê as mesmas escolhas da persistência.
             finishQuietly(activity)
             activity = openSettings()
@@ -132,8 +114,6 @@ class LocalAsrSettingsUiTest {
             assertEquals(choice.routeId, LocalAsrSettings.readStateRaw().restId)
             assertEquals(TranscriptionModelStore.SERVER_NAME, LocalAsrSettings.readStateRaw().streamId)
             assertEquals(batchBefore, LocalAsrSettings.readStateRaw().batchIds)
-            assertEquals(tooMany.toString(), threadsInputText(activity))
-            assertEquals(tooMany, storedThreadsFor(choice.routeId))
         } finally {
             activity?.let { finishQuietly(it) }
             originals.restore()
@@ -168,7 +148,7 @@ class LocalAsrSettingsUiTest {
     }
 
     @Test
-    fun nemotronStream_hasNoOwnThreadsField() {
+    fun nemotronStream_hasNoThreadsFieldAnywhere() {
         val nemotron = requireInstalledOnline()
         val choice = requireInstalledOffline()
         val originals = captureOriginals()
@@ -178,29 +158,27 @@ class LocalAsrSettingsUiTest {
             activity = openSettings()
             awaitInventoryReady(activity)
 
-            // Branco = servidor: controles offline somem (sem campo de threads visível).
+            // Branco = servidor.
             selectSpinnerItem("stt_rest_selector", "servidor")
             await("restId = servidor") {
                 LocalAsrSettings.readStateRaw().restId == TranscriptionModelStore.SERVER_NAME
             }
-            await("controles offline ocultos") { byRes("stt_offline_controls") == null }
 
-            // Vermelho = Nemotron local: nenhum campo de threads aparece para o streaming.
+            // Vermelho = Nemotron local: nenhum campo de threads existe na tela.
             selectSpinnerItem("stt_stream_selector", nemotron.second)
             await("streamId = Nemotron") { LocalAsrSettings.readStateRaw().streamId == nemotron.first }
             assertNull(
-                "streaming Nemotron não pode ganhar campo de threads",
+                "Configurações não pode ter campo de threads",
                 byRes("stt_threads_input")
             )
             assertTrue(
-                "no layout inteiro só existe o campo de threads do branco offline",
-                device.findObjects(By.res(pkg, "stt_threads_input")).size <= 1
+                "nenhum campo de threads no layout inteiro",
+                device.findObjects(By.res(pkg, "stt_threads_input")).isEmpty()
             )
 
-            // Branco volta a offline local: o campo único reaparece (é do branco).
+            // Branco volta a offline local (Parakeet separado ou TAGARELA).
             selectSpinnerItem("stt_rest_selector", choice.labelPart)
             await("restId = offline local") { LocalAsrSettings.readStateRaw().restId == choice.routeId }
-            await("campo de threads do branco visível") { byRes("stt_threads_input") != null }
             assertEquals(
                 "trocar branco e vermelho não pode tocar o lote",
                 originals.state.batchIds, LocalAsrSettings.readStateRaw().batchIds
@@ -222,14 +200,21 @@ class LocalAsrSettingsUiTest {
         val backend = LocalAsrSettings.qualcommBackend()
         val preferredPkg = if (backend == "npu") "qualcomm-npu" else "qualcomm-cpu"
         val otherPkg = if (backend == "npu") "qualcomm-cpu" else "qualcomm-npu"
-        return when {
-            installer.packageInstalled(preferredPkg, manifest) ->
-                OfflineChoice(LocalAsrCatalog.QUALCOMM_ID, "Qualcomm Parakeet", backend)
-            installer.packageInstalled(otherPkg, manifest) ->
+        fun qualcommChoice(pkgId: String): OfflineChoice =
+            if (pkgId == "qualcomm-npu") {
                 OfflineChoice(
-                    LocalAsrCatalog.QUALCOMM_ID, "Qualcomm Parakeet",
-                    if (otherPkg == "qualcomm-npu") "npu" else "cpu"
+                    LocalAsrCatalog.QUALCOMM_NPU_ID,
+                    LocalAsrCatalog.QUALCOMM_NPU_TITLE, "npu"
                 )
+            } else {
+                OfflineChoice(
+                    LocalAsrCatalog.QUALCOMM_CPU_ID,
+                    LocalAsrCatalog.QUALCOMM_CPU_TITLE, "cpu"
+                )
+            }
+        return when {
+            installer.packageInstalled(preferredPkg, manifest) -> qualcommChoice(preferredPkg)
+            installer.packageInstalled(otherPkg, manifest) -> qualcommChoice(otherPkg)
             else -> throw AssertionError(
                 "Nenhum modelo offline instalado (tagarela/qualcomm-cpu/qualcomm-npu). " +
                     "Provisionar em Configurações → Modelos locais antes do aceite §9."
@@ -256,13 +241,11 @@ class LocalAsrSettingsUiTest {
     private fun captureOriginals(): Originals = Originals(
         state = LocalAsrSettings.readStateRaw(),
         qualcommThreads = LocalAsrSettings.qualcommThreads(),
+        cpuThreads = LocalAsrSettings.qualcommThreadsFor("cpu"),
+        npuThreads = LocalAsrSettings.qualcommThreadsFor("npu"),
         tagarelaThreads = LocalAsrSettings.tagarelaThreads(),
         backend = LocalAsrSettings.qualcommBackend()
     )
-
-    private fun storedThreadsFor(routeId: String): Int =
-        if (routeId == LocalAsrCatalog.TAGARELA_ID) LocalAsrSettings.tagarelaThreads()
-        else LocalAsrSettings.qualcommThreads()
 
     // ---------- tela real: abertura e interações ----------
 
@@ -305,30 +288,6 @@ class LocalAsrSettingsUiTest {
             }
         }
         return text
-    }
-
-    private fun threadsInputText(activity: Activity): String? {
-        var text: String? = null
-        runCatching {
-            instrumentation.runOnMainSync {
-                text = activity.findViewById<EditText>(R.id.stt_threads_input).text?.toString()
-            }
-        }
-        return text
-    }
-
-    private fun setThreadsText(activity: Activity, value: String) {
-        instrumentation.runOnMainSync {
-            val field = activity.findViewById<EditText>(R.id.stt_threads_input)
-            check(field.requestFocus()) { "Campo de threads não recebeu foco" }
-            field.setText(value)
-        }
-    }
-
-    private fun clearThreadsFocus(activity: Activity) {
-        instrumentation.runOnMainSync {
-            activity.findViewById<EditText>(R.id.stt_threads_input).clearFocus()
-        }
     }
 
     // ---------- UiAutomator helpers ----------

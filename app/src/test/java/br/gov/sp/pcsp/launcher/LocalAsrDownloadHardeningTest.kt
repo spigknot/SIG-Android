@@ -92,6 +92,48 @@ class LocalAsrDownloadHardeningTest {
     }
 
     @Test
+    fun concurrentDifferentDestinations_downloadInParallel() {
+        // Dois destinos distintos (dois pacotes) baixam ao mesmo tempo: o
+        // primeiro onProgress de cada um só libera quando o outro começou.
+        // Serializados, o latch estouraria o timeout e o teste falharia.
+        repeat(2) {
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(okio.Buffer().write(content))
+                    .throttleBody(100, 100, TimeUnit.MILLISECONDS)
+            )
+        }
+        val bothStarted = java.util.concurrent.CountDownLatch(2)
+        val overlapped = java.util.concurrent.atomic.AtomicBoolean(true)
+        fun progress(): (Long, Long) -> Unit {
+            val first = java.util.concurrent.atomic.AtomicBoolean(true)
+            return { _, _ ->
+                if (first.compareAndSet(true, false)) {
+                    bothStarted.countDown()
+                    if (!bothStarted.await(10, TimeUnit.SECONDS)) overlapped.set(false)
+                }
+            }
+        }
+        fun entryFor(name: String) = LocalAsrManifest.FileEntry(
+            id = "test/$name", key = "test/$name", role = "encoder",
+            bytes = content.size.toLong(), sha256 = sha, abi = null, soc = null
+        )
+        var outA: LocalAsrDownloader.Outcome? = null
+        var outB: LocalAsrDownloader.Outcome? = null
+        val destA = File(dir, "a.bin.part")
+        val destB = File(dir, "b.bin.part")
+        val tA = Thread { outA = downloader().download(entryFor("a.bin"), destA, { false }, progress()) }
+        val tB = Thread { outB = downloader().download(entryFor("b.bin"), destB, { false }, progress()) }
+        tA.start(); tB.start()
+        tA.join(30_000); tB.join(30_000)
+        assertEquals(LocalAsrDownloader.Status.COMPLETE, outA?.status)
+        assertEquals(LocalAsrDownloader.Status.COMPLETE, outB?.status)
+        assertTrue("destinos distintos nao baixaram em paralelo", overlapped.get())
+        assertEquals(sha, sha256File(destA))
+        assertEquals(sha, sha256File(destB))
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
     fun blockedRead_cancelReturnsPromptly() {
         server.enqueue(
             MockResponse().setResponseCode(200).setBody(okio.Buffer().write(content))

@@ -91,6 +91,13 @@ class TagarelaEngine(
         source: File,
         cancel: () -> Boolean,
         progress: (Int) -> Unit
+    ): TranscriptionOutcome = transcribe(source, cancel, progress) { }
+
+    override fun transcribe(
+        source: File,
+        cancel: () -> Boolean,
+        progress: (Int) -> Unit,
+        onFirstText: () -> Unit
     ): TranscriptionOutcome {
         val totalLong = try {
             LocalAsrPcm.sampleCount(source)
@@ -116,6 +123,7 @@ class TagarelaEngine(
             return TranscriptionOutcome.failure("load", error.message ?: error.javaClass.simpleName)
         }
         val words = mutableListOf<String>()
+        var firstTextSignaled = false
         for ((index, block) in blocks.withIndex()) {
             if (cancel()) {
                 return TranscriptionOutcome.cancelled()
@@ -147,6 +155,12 @@ class TagarelaEngine(
                 }
                 val coreText = coreDecoded.text.trim()
                 if (coreText.isNotBlank()) words += coreText.split(Regex("\\s+"))
+            }
+            // 1º texto real: só quando um bloco decodificado rendeu palavra
+            // não-vazia já acumulada — o progresso do bloco, sozinho, não conta.
+            if (!firstTextSignaled && words.isNotEmpty()) {
+                firstTextSignaled = true
+                onFirstText()
             }
             progress(index + 1)
             if (cancel()) return TranscriptionOutcome.cancelled()

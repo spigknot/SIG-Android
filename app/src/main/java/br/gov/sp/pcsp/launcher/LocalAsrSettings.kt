@@ -17,10 +17,15 @@ object LocalAsrSettings {
     const val KEY_FILES_SERIAL = "stt.files.serial"
     const val KEY_QUALCOMM_BACKEND = "stt.qualcomm.backend"
     const val KEY_QUALCOMM_THREADS = "stt.qualcomm.threads"
+    const val KEY_QUALCOMM_CPU_THREADS = "stt.qualcomm.cpu.threads"
+    const val KEY_QUALCOMM_NPU_THREADS = "stt.qualcomm.npu.threads"
     const val KEY_TAGARELA_THREADS = "stt.tagarela.threads"
+    const val KEY_NEMOTRON_THREADS_PREFIX = "stt.nemotron."
     const val KEY_SPLIT_VERSION = "stt.split.version"
 
-    const val SPLIT_VERSION = 1
+    // v2: separação Parakeet CPU/NPU — quem já estava em v1 com o ID legado
+    // `local.qualcomm` precisa remigrar para `local.qualcomm-cpu`/`-npu`.
+    const val SPLIT_VERSION = 2
     const val DEFAULT_QUALCOMM_THREADS = 2
     const val DEFAULT_TAGARELA_THREADS = 4
     const val MIN_THREADS = 1
@@ -41,8 +46,24 @@ object LocalAsrSettings {
     /** Núcleos disponíveis ao processo no aparelho (`C` da matriz §0). */
     fun cores(): Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
 
-    /** Threads automáticas do Nemotron: `max(1, C-1)`, sem override. */
+    /** Threads automáticas do Nemotron: `max(1, C-1)` quando não há override. */
     fun nemotronThreads(cores: Int): Int = maxOf(1, cores.coerceAtLeast(1) - 1)
+
+    /** É uma variante Nemotron (320/560/1120) com threads manuais próprias? */
+    fun isNemotronRoute(routeId: String): Boolean = routeId in setOf(
+        LocalAsrCatalog.N320_ID, LocalAsrCatalog.N560_ID, LocalAsrCatalog.N1120_ID
+    )
+
+    private fun nemotronThreadsKey(modelId: String): String =
+        KEY_NEMOTRON_THREADS_PREFIX + modelId + ".threads"
+
+    /**
+     * Threads efetivas da variante Nemotron (pura): o manual salvo por modelo
+     * (`stored` em 1..64) vence; ausente/inválido volta ao automático `C-1`
+     * daquela variante. `stored` nulo ou <= 0 significa "automático".
+     */
+    fun effectiveNemotronThreads(modelId: String, cores: Int, stored: Int?): Int =
+        stored?.takeIf { it in MIN_THREADS..MAX_THREADS } ?: nemotronThreads(cores)
 
     /** Aviso exibido sempre que o valor escolhido supera `C`. */
     fun needsThreadWarning(value: Int, cores: Int): Boolean = value > cores.coerceAtLeast(1)
@@ -67,8 +88,13 @@ object LocalAsrSettings {
     fun effectiveThreads(id: String, backend: String, stored: Int, cores: Int): Int {
         return when (id) {
             LocalAsrCatalog.N320_ID, LocalAsrCatalog.N560_ID, LocalAsrCatalog.N1120_ID ->
-                nemotronThreads(cores)
-            LocalAsrCatalog.QUALCOMM_ID ->
+                // Manual por variante quando o chamador passou o stored dela;
+                // stored fora de 1..64 (ex.: 0) = automático C-1 da variante.
+                effectiveNemotronThreads(
+                    id, cores, stored.takeIf { it in MIN_THREADS..MAX_THREADS }
+                )
+            LocalAsrCatalog.QUALCOMM_ID, LocalAsrCatalog.QUALCOMM_CPU_ID,
+            LocalAsrCatalog.QUALCOMM_NPU_ID ->
                 // CPU direta ou CPU auxiliar do modo NPU: governa a parte CPU.
                 stored.takeIf { it in MIN_THREADS..MAX_THREADS } ?: DEFAULT_QUALCOMM_THREADS
             LocalAsrCatalog.TAGARELA_ID ->
@@ -77,7 +103,12 @@ object LocalAsrSettings {
         }
     }
 
-    /** Migração pura (§2.3): semeia os três canais a partir do legado válido. */
+    /**
+     * Migração pura (§2.3): semeia os três canais a partir do legado válido.
+     * O ID legado `local.qualcomm` vira `local.qualcomm-cpu`/`-npu` conforme
+     * [legacyQualcommBackend] (mapeado antes da validação em [validNames],
+     * que já não contém o legado), em seed, canais preservados e lote.
+     */
     fun migrateLegacy(
         rawLegacy: String?,
         hasRest: Boolean,
@@ -86,15 +117,18 @@ object LocalAsrSettings {
         validNames: Set<String>,
         existingRest: String? = null,
         existingStream: String? = null,
-        existingBatch: List<String>? = null
+        existingBatch: List<String>? = null,
+        legacyQualcommBackend: String = "cpu"
     ): State {
+        fun mapId(id: String): String =
+            LocalAsrCatalog.migratedQualcommId(id, legacyQualcommBackend)
         val server = TranscriptionModelStore.SERVER_NAME
-        val seed = rawLegacy?.takeIf { it in validNames }
+        val seed = rawLegacy?.let(::mapId)?.takeIf { it in validNames }
             ?: if (server in validNames) server else validNames.firstOrNull() ?: server
         fun preserved(has: Boolean, existing: String?): String =
-            if (has) existing?.takeIf { it.isNotBlank() } ?: seed else seed
+            if (has) existing?.let(::mapId)?.takeIf { it.isNotBlank() } ?: seed else seed
         val batch = if (hasBatch && existingBatch != null) {
-            existingBatch.distinct()
+            existingBatch.map(::mapId).distinct()
         } else {
             listOf(seed)
         }
@@ -121,9 +155,16 @@ object LocalAsrSettings {
 
     // ---- Persistência (domínio privado compartilhado) ----
 
-    /** Leitura bruta do estado atual, sem migrar (usada pela migração). */
+    /**
+     * Leitura bruta do estado atual, sem migrar (usada pela migração).
+     * O ID legado `local.qualcomm` é normalizado na leitura (idempotente)
+     * para o ID separado do backend salvo — quem lê nunca recebe o legado.
+     */
     fun readStateRaw(): State {
         val prefs = preferences()
+        val legacyBackend = prefs.getString(KEY_QUALCOMM_BACKEND, "cpu") ?: "cpu"
+        fun mapId(id: String): String =
+            LocalAsrCatalog.migratedQualcommId(id, legacyBackend)
         val batchJson = prefs.getString(KEY_FILES_IDS, null)
         val batch = if (batchJson.isNullOrBlank()) {
             listOf(TranscriptionModelStore.SERVER_NAME)
@@ -132,14 +173,19 @@ object LocalAsrSettings {
                 val array = JSONArray(batchJson)
                 List(array.length()) { index -> array.optString(index) }
                     .filter { it.isNotBlank() }
+                    .map(::mapId)
                     .distinct()
             }.getOrDefault(listOf(TranscriptionModelStore.SERVER_NAME))
         }
         return State(
-            restId = prefs.getString(KEY_REST_ID, TranscriptionModelStore.SERVER_NAME)
-                ?: TranscriptionModelStore.SERVER_NAME,
-            streamId = prefs.getString(KEY_STREAM_ID, TranscriptionModelStore.SERVER_NAME)
-                ?: TranscriptionModelStore.SERVER_NAME,
+            restId = mapId(
+                prefs.getString(KEY_REST_ID, TranscriptionModelStore.SERVER_NAME)
+                    ?: TranscriptionModelStore.SERVER_NAME
+            ),
+            streamId = mapId(
+                prefs.getString(KEY_STREAM_ID, TranscriptionModelStore.SERVER_NAME)
+                    ?: TranscriptionModelStore.SERVER_NAME
+            ),
             batchIds = batch
         )
     }
@@ -161,7 +207,8 @@ object LocalAsrSettings {
             validNames = validNames,
             existingRest = current.restId,
             existingStream = current.streamId,
-            existingBatch = current.batchIds
+            existingBatch = current.batchIds,
+            legacyQualcommBackend = prefs.getString(KEY_QUALCOMM_BACKEND, "cpu") ?: "cpu"
         )
         prefs.edit()
             .putString(KEY_REST_ID, migrated.restId)
@@ -209,6 +256,40 @@ object LocalAsrSettings {
         return true
     }
 
+    /**
+     * Threads da variante Qualcomm separada (`cpu`/`npu`), independentes:
+     * leitura da chave da variante, com fallback na preferência legada
+     * compartilhada ([qualcommThreads]) enquanto a variante nunca foi salva.
+     */
+    /** Resolução pura CPU/NPU independentes: variante válida vence; senão a legada. */
+    fun resolveQualcommThreads(variantStored: Int?, legacyStored: Int): Int =
+        variantStored?.takeIf { it in MIN_THREADS..MAX_THREADS }
+            ?: legacyStored.takeIf { it in MIN_THREADS..MAX_THREADS }
+            ?: DEFAULT_QUALCOMM_THREADS
+
+    fun qualcommThreadsFor(backend: String): Int {
+        val key = when (backend) {
+            "npu" -> KEY_QUALCOMM_NPU_THREADS
+            "cpu" -> KEY_QUALCOMM_CPU_THREADS
+            else -> return qualcommThreads()
+        }
+        val prefs = preferences()
+        val variant = if (prefs.contains(key)) prefs.getInt(key, 0) else null
+        return resolveQualcommThreads(variant, qualcommThreads())
+    }
+
+    /** Grava só a variante; `false` = nada gravado (backend/valor inválido). */
+    fun setQualcommThreadsFor(backend: String, value: Int): Boolean {
+        if (value !in MIN_THREADS..MAX_THREADS) return false
+        val key = when (backend) {
+            "npu" -> KEY_QUALCOMM_NPU_THREADS
+            "cpu" -> KEY_QUALCOMM_CPU_THREADS
+            else -> return false
+        }
+        preferences().edit().putInt(key, value).apply()
+        return true
+    }
+
     fun tagarelaThreads(): Int = preferences().getInt(KEY_TAGARELA_THREADS, DEFAULT_TAGARELA_THREADS)
         .takeIf { it in MIN_THREADS..MAX_THREADS } ?: DEFAULT_TAGARELA_THREADS
 
@@ -217,4 +298,34 @@ object LocalAsrSettings {
         preferences().edit().putInt(KEY_TAGARELA_THREADS, value).apply()
         return true
     }
+
+    // ---- Threads manuais do Nemotron, por variante (320/560/1120) ----
+
+    /** Manual salvo da variante; `null` = automático (`C-1`) daquela variante. */
+    fun nemotronThreadsStored(modelId: String): Int? {
+        if (!isNemotronRoute(modelId)) return null
+        return preferences().getInt(nemotronThreadsKey(modelId), 0)
+            .takeIf { it in MIN_THREADS..MAX_THREADS }
+    }
+
+    /** Grava o manual da variante; `false` = nada gravado (variante/valor inválido). */
+    fun setNemotronThreads(modelId: String, value: Int): Boolean {
+        if (!isNemotronRoute(modelId) || value !in MIN_THREADS..MAX_THREADS) return false
+        preferences().edit().putInt(nemotronThreadsKey(modelId), value).apply()
+        return true
+    }
+
+    /** Remove o manual da variante: volta ao automático `C-1` dela. */
+    fun clearNemotronThreads(modelId: String): Boolean {
+        if (!isNemotronRoute(modelId)) return false
+        preferences().edit().remove(nemotronThreadsKey(modelId)).apply()
+        return true
+    }
+
+    /**
+     * Threads efetivas da rota Nemotron lendo o manual salvo dela.
+     * Substitui `nemotronThreads(cores())` nos chamadores com a rota em escopo.
+     */
+    fun nemotronThreads(routeId: String): Int =
+        effectiveNemotronThreads(routeId, cores(), nemotronThreadsStored(routeId))
 }

@@ -108,6 +108,32 @@ class LocalAsrSettingsTest {
     }
 
     @Test
+    fun nemotronPerVariant_storedWinsAbsentOrInvalidFallsToAutoCminus1() {
+        // Por variante: manual salvo vale so para aquela; ausente/invalido = C-1.
+        assertEquals(7, LocalAsrSettings.effectiveNemotronThreads("local.n560", 8, null))
+        assertEquals(3, LocalAsrSettings.effectiveNemotronThreads("local.n560", 8, 3))
+        assertEquals(7, LocalAsrSettings.effectiveNemotronThreads("local.n320", 8, 0))
+        assertEquals(7, LocalAsrSettings.effectiveNemotronThreads("local.n1120", 8, 65))
+        assertEquals(1, LocalAsrSettings.effectiveNemotronThreads("local.n560", 1, null))
+    }
+
+    @Test
+    fun effectiveThreads_nemotronUsesVariantStored() {
+        assertEquals(4, LocalAsrSettings.effectiveThreads("local.n320", "", 4, 8))
+        assertEquals(7, LocalAsrSettings.effectiveThreads("local.n1120", "", 0, 8))
+        assertEquals(7, LocalAsrSettings.effectiveThreads("local.n560", "", 99, 8))
+    }
+
+    @Test
+    fun nemotronRoutesPerVariant() {
+        assertTrue(LocalAsrSettings.isNemotronRoute("local.n320"))
+        assertTrue(LocalAsrSettings.isNemotronRoute("local.n560"))
+        assertTrue(LocalAsrSettings.isNemotronRoute("local.n1120"))
+        assertEquals(false, LocalAsrSettings.isNemotronRoute("local.tagarela"))
+        assertEquals(false, LocalAsrSettings.isNemotronRoute("local.qualcomm-npu"))
+    }
+
+    @Test
     fun npuUsesThreadsOnAuxCpu() {
         assertEquals(2, LocalAsrSettings.effectiveThreads("local.qualcomm", "npu", 2, 8))
     }

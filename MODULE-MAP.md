@@ -71,7 +71,8 @@ também é bloqueado.
 | `ApiKeysSettingsActivity.kt` | Chaves de API: digitação, máscara, importação. |
 | `AdvancedSettingsActivity.kt` | Configurações avançadas: paralelismo e tabela de keywords. |
 | `ModelSettingsActivity.kt` | Servidores/modelos de texto e transcrição. |
-| `LocalAsrModelsActivity.kt` | Tela de modelos locais por categoria (offline/streaming): cards, baixar/instalar/excluir, configurar threads e assistente `Qual modelo usar?`. |
+| `LocalAsrModelsActivity.kt` | Tela de modelos locais por categoria: downloads simultâneos, instalação, threads por modelo e tabela de testes. |
+| `ModelControls.kt` | Estilo compartilhado de botões e opções de modelos no instalador, configurações e lote. |
 | `PromptsSettingsActivity.kt` | PROMPTS: abas Histórico/Oitiva, editores System/User independentes, criação por +, importação e atualização R2. |
 | `RemoteSttActivity.kt` | **HOTSPOT**: transcrição remota REST + ao vivo (WS) e Ocorrência; UI e orquestração. |
 | `GraniteActivity.kt` | Transcrição/geração local com Granite (STT/TTS) + assistente. |
@@ -140,7 +141,9 @@ também é bloqueado.
 | `LocalAsrDownloadPolicy.kt` | Plano de download sem dupla contagem (compartilhados uma vez), decisões de retomada HTTP e redirecionamento só para a base pública. |
 | `LocalAsrHardwarePolicy.kt` | Elegibilidade NPU do Qualcomm: arm64-v8a + API 31 + SM8850 + contexto HTP v81 válido; troca sempre exige confirmação. |
 | `LocalAsrRecommendation.kt` | Estimativa sem instalados (espaço/RAM/C/ABI) e comparação medida: empates de 5%, prioridades streaming e aplicação só no canal de origem. |
-| `LocalAsrBenchmark.kt` | Benchmark no aparelho: aquecimento descartado, carga fria separada, duas passagens válidas e rajadas streaming por mudança de prévia. |
+| `LocalAsrBenchmark.kt` | Benchmark no aparelho: varredura de threads até C+4, velocidade e latência do primeiro texto offline e streaming. |
+| `LocalAsrBenchmarkStore.kt` | Grava e restaura a última rodada concluída de cada modo sem alterar a configuração aplicada. |
+| `AsrPerformanceTable.kt` | Tabela rolável de desempenho por modelo, com destaque das threads recomendadas. |
 | `SttControlPolicy.kt` | Canal por microfone (branco/vermelho), painel padrão branco/seguindo o ativo e opções ocultas nos locais sem apagar preferências. |
 | `SttBatchPlan.kt` | Matriz A×M do lote: chave `(runId, entrada, modelo)`, resultados por célula e motivos exatos de problema do relatório. |
 | `SttBatchHtml.kt` | HTML do lote idêntico ao Windows (`html_document`/`write_html_report`), com estatísticas no formato `_batch_report_stats`; sem PDF. |

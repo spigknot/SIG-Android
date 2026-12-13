@@ -89,11 +89,42 @@ class LocalAsrBenchmarkTest {
         }
     }
 
+    /** Motor que avisa o 1o texto no meio da passada (0,2 s de 0,5 s). */
+    private class FakeFirstTextEngine(
+        private val clock: AtomicLong
+    ) : OfflineEngine {
+        override fun transcribe(
+            source: File, cancel: () -> Boolean, progress: (Int) -> Unit
+        ): TranscriptionOutcome = transcribe(source, cancel, progress) { }
+
+        override fun transcribe(
+            source: File,
+            cancel: () -> Boolean,
+            progress: (Int) -> Unit,
+            onFirstText: () -> Unit
+        ): TranscriptionOutcome {
+            clock.addAndGet(200_000_000L)
+            onFirstText()
+            clock.addAndGet(300_000_000L)
+            return TranscriptionOutcome.success("texto de benchmark")
+        }
+
+        override fun close() = Unit
+    }
+
     @Test
     fun offline_synthetic2s_halfSecondPasses_is4x() {
         clock.set(0)
-        val advances = ArrayDeque(listOf(9.0, 1.0, 1.0, 8.0, 0.5, 0.5, 7.0, 0.25, 0.25))
-        // cores=4 -> pontos [1,2,4]; aquecimento consome a 1a advance de cada ponto.
+        val advances = ArrayDeque(
+            listOf(
+                9.0, 3.0, 3.0, // 1 thread: aquecimento + 2 passadas
+                8.0, 0.5, 0.5, // 2 threads
+                7.0, 0.25, 0.25, // 4 threads
+                6.0, 6.0, 6.0, // 6 threads
+                5.0, 5.0, 5.0 // 8 threads
+            )
+        )
+        // cores=4 -> pontos [1,2,4,6,8] (1 e pares ate C+4); aquecimento consome a 1a advance de cada ponto.
         val factory = object : LocalAsrBenchmark.Factory {
             override fun offline(
                 routeId: String, modelId: String, backend: String, threads: Int
@@ -113,6 +144,8 @@ class LocalAsrBenchmarkTest {
         assertEquals(0.5, point2.computeSeconds, 1e-9)
         assertEquals(4.0, point2.speed, 1e-9)
         assertEquals(0.25, point2.rtf, 1e-9)
+        // Fake sem aviso de 1o texto: texto so no fim da passada (0,5 s).
+        assertEquals(0.5, requireNotNull(point2.firstTextSeconds), 1e-9)
         val point4 = run.points.first { it.threads == 4 }
         assertEquals(0.25, point4.computeSeconds, 1e-9)
         assertEquals(8.0, point4.speed, 1e-9)
@@ -194,7 +227,7 @@ class LocalAsrBenchmarkTest {
             cancel = { false }
         )
         assertEquals(false, run.cancelled)
-        val point = run.points.single()
+        val point = run.points.first()
         assertTrue(point.valid)
         assertEquals(listOf(40.0, 55.0), point.burstsMs)
         assertEquals("local.n560", run.winner?.modelId)
@@ -218,12 +251,15 @@ class LocalAsrBenchmarkTest {
             listOf(LocalAsrBenchmark.Route("local.n320", "local.n320", chunkMs = 320)),
             cancel = { false }
         )
-        val point = run.points.single()
+        val point = run.points.first()
         assertTrue(point.valid)
         assertEquals(listOf(30.0), point.burstsMs)
         // A12: nenhuma prévia observada NÃO é uma medição de 0 ms — o campo
         // deve ser ausente (null), nunca 0.0 disfarçado de latência zerada.
         assertNull(point.firstPreviewMs)
+        // 1o texto real: so o finish() tinha texto (600 ms de accepts) — o
+        // instante e o do finish, presente e nunca zero fabricado.
+        assertEquals(600.0, requireNotNull(point.firstTextMs), 1e-9)
         assertEquals("local.n320", run.winner?.modelId)
     }
 
@@ -245,7 +281,7 @@ class LocalAsrBenchmarkTest {
             listOf(LocalAsrBenchmark.Route("local.n560", "local.n560", chunkMs = 560)),
             cancel = { false }
         )
-        val point = run.points.single()
+        val point = run.points.first()
         assertEquals(false, point.valid)
         assertEquals(emptyList<Double>(), point.burstsMs)
         assertNull(run.winner)
@@ -276,12 +312,14 @@ class LocalAsrBenchmarkTest {
             listOf(LocalAsrBenchmark.Route("local.n560", "local.n560", chunkMs = 560)),
             cancel = { false }
         )
-        val point = run.points.single()
+        val point = run.points.first()
         assertTrue(point.valid)
         // Previa muda no 5o tick: capturada antes da pausa do tick, com o
         // relogio no fim do accept (400 + 40), nao apos dormir ate 500.
         // A12 (lado presente): prévia medida continua valor presente, não ausente.
         assertEquals(440.0, requireNotNull(point.firstPreviewMs), 1e-9)
+        // 1o texto real coincide com a 1a previa nao-vazia observada.
+        assertEquals(440.0, requireNotNull(point.firstTextMs), 1e-9)
         // Ritmo absoluto: cada pausa so completa ate o deadline do tick (100 ms).
         assertEquals(listOf(60L, 60L, 60L, 60L), paceRemaining.take(4))
     }
@@ -318,6 +356,101 @@ class LocalAsrBenchmarkTest {
     }
 
     @Test
+    fun threadCandidates_exactOneThenEvensToCoresPlus4_allModels() {
+        clock.set(0)
+        val factory = object : LocalAsrBenchmark.Factory {
+            override fun offline(
+                routeId: String, modelId: String, backend: String, threads: Int
+            ): OfflineEngine = FakeEngine(clock, 0.1)
+
+            override fun streaming(
+                routeId: String, modelId: String, threads: Int
+            ): LocalAsrBenchmark.StreamingHandle = FakeHandle(clock, 10)
+        }
+        val benchmark8 = LocalAsrBenchmark(factory, { clock.get() }, wav2s(), cores = 8)
+        // Aceite exato com 8 nucleos, inclusive NPU e variantes Nemotron.
+        for (modelId in listOf("local.qualcomm-npu", "local.n560", "local.tagarela")) {
+            assertEquals(
+                listOf(1, 2, 4, 6, 8, 10, 12),
+                benchmark8.threadCandidates(modelId)
+            )
+        }
+        val benchmark1 = LocalAsrBenchmark(factory, { clock.get() }, wav2s(), cores = 1)
+        assertEquals(listOf(1, 2, 4), benchmark1.threadCandidates("local.n320"))
+        val benchmark61 = LocalAsrBenchmark(factory, { clock.get() }, wav2s(), cores = 61)
+        val candidates61 = benchmark61.threadCandidates("local.n1120")
+        assertEquals(1, candidates61.first())
+        assertEquals(64, candidates61.last())
+        assertTrue(candidates61.drop(1).all { it % 2 == 0 })
+    }
+
+    @Test
+    fun offline_firstTextCallback_measuredFromPassStart() {
+        clock.set(0)
+        val factory = object : LocalAsrBenchmark.Factory {
+            override fun offline(
+                routeId: String, modelId: String, backend: String, threads: Int
+            ): OfflineEngine = FakeFirstTextEngine(clock)
+
+            override fun streaming(
+                routeId: String, modelId: String, threads: Int
+            ): LocalAsrBenchmark.StreamingHandle = FakeHandle(clock, 10)
+        }
+        val benchmark = LocalAsrBenchmark(factory, { clock.get() }, wav2s(), cores = 1)
+        val run = benchmark.runOffline(
+            listOf(LocalAsrBenchmark.Route("local.tagarela", "local.tagarela")),
+            cancel = { false }
+        )
+        val point = run.points.first { it.threads == 1 }
+        assertEquals(0.5, point.computeSeconds, 1e-9)
+        // Texto real aos 0,2 s da passada — nao o fim (0,5 s) nem o progresso.
+        assertEquals(0.2, requireNotNull(point.firstTextSeconds), 1e-9)
+    }
+
+    @Test
+    fun streaming_sweepThreads_firstTextFromFinish_speedIncludesFinishCost() {
+        clock.set(0)
+        val requested = mutableListOf<Int>()
+        val factory = object : LocalAsrBenchmark.Factory {
+            override fun offline(
+                routeId: String, modelId: String, backend: String, threads: Int
+            ): OfflineEngine = FakeEngine(clock, 0.1)
+
+            override fun streaming(
+                routeId: String, modelId: String, threads: Int
+            ): LocalAsrBenchmark.StreamingHandle {
+                requested += threads
+                return FakeHandle(
+                    clock, 10,
+                    scriptedBurstsMs = listOf(40.0, 55.0),
+                    previewAlwaysBlank = true
+                ).apply {
+                    // finish() custa 100 ms de inferencia (nunca do ritmo).
+                    onFinish = { clock.addAndGet(100_000_000L) }
+                }
+            }
+        }
+        val benchmark = LocalAsrBenchmark(factory, { clock.get() }, wav2s(), cores = 2)
+        val run = benchmark.runStreaming(
+            listOf(LocalAsrBenchmark.Route("local.n560", "local.n560", chunkMs = 560)),
+            cancel = { false }
+        )
+        // Sweep exato da variante: 1 e pares ate C+4=6.
+        assertEquals(listOf(1, 2, 4, 6), requested)
+        assertEquals(listOf(1, 2, 4, 6), run.points.map { it.threads })
+        val point = run.points.first()
+        assertTrue(point.valid)
+        assertEquals(100.0, point.finishComputeMs, 1e-9)
+        // Velocidade: audio 2 s / (rajadas 95 ms + finish 100 ms), sem ritmo.
+        assertEquals(0.195, point.computeSeconds, 1e-9)
+        assertEquals(2.0 / 0.195, point.speed, 1e-9)
+        // Sem previa: 1o texto real no fim do finish (20 accepts*10 + 100 ms).
+        assertNull(point.firstPreviewMs)
+        assertEquals(300.0, requireNotNull(point.firstTextMs), 1e-9)
+        assertEquals(1, run.winner?.threads)
+    }
+
+    @Test
     fun streaming_totalFailure_factoryThrows_winnerNullNotCancelled() {
         clock.set(0)
         val factory = object : LocalAsrBenchmark.Factory {
@@ -340,7 +473,8 @@ class LocalAsrBenchmarkTest {
         )
         assertEquals(false, run.cancelled)
         assertNull(run.winner)
-        assertEquals(2, run.points.size)
+        // 2 rotas x sweep de 7 threads (cores=8 -> 1,2,4,6,8,10,12).
+        assertEquals(14, run.points.size)
         assertTrue(run.points.none { it.valid })
     }
 
@@ -364,7 +498,7 @@ class LocalAsrBenchmarkTest {
             listOf(LocalAsrBenchmark.Route("local.n560", "local.n560", chunkMs = 560)),
             cancel = { false }
         )
-        val point = run.points.single()
+        val point = run.points.first()
         assertEquals(false, point.valid)
         assertNull(run.winner)
     }

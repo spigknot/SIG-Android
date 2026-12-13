@@ -43,6 +43,14 @@ class ParakeetTdtTest {
     }
 
     @Test
+    fun tokenIsObservedImmediately_notAtWindowEndOrOnBlank() {
+        val stepper = FakeStepper(ArrayDeque(listOf(8192 to 1, 100 to 1, 200 to 1)))
+        val observed = mutableListOf<Pair<Int, Int>>()
+        ParakeetTdt(stepper) { id -> observed += id to stepper.decCalls }.decode(encFrames(3), 3) { false }
+        assertEquals(listOf(100 to 1, 200 to 2), observed)
+    }
+
+    @Test
     fun zeroDurationTenTimes_forcesAdvance() {
         val script = ArrayDeque<Pair<Int, Int>>()
         repeat(31) { script.addLast(200 to 0) }

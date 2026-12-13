@@ -143,6 +143,13 @@ class QualcommParakeetEngine(
         source: File,
         cancel: () -> Boolean,
         progress: (Int) -> Unit
+    ): TranscriptionOutcome = transcribe(source, cancel, progress) { }
+
+    override fun transcribe(
+        source: File,
+        cancel: () -> Boolean,
+        progress: (Int) -> Unit,
+        onFirstText: () -> Unit
     ): TranscriptionOutcome {
         if (closed) return TranscriptionOutcome.failure("load", "motor fechado")
         val total = try {
@@ -163,7 +170,14 @@ class QualcommParakeetEngine(
         val activeFrontend = frontend ?: return TranscriptionOutcome.failure("load", "frontend ausente")
         val env = OrtEnvironment.getEnvironment()
         val stepper = OrtStepper(env, decoder, joint)
-        val tdt = ParakeetTdt(stepper)
+        var firstTextSignaled = false
+        val tdt = ParakeetTdt(stepper) { id ->
+            // Registra a emissão no decoder, não a conclusão da janela inteira.
+            if (!firstTextSignaled && activeTokenizer.decode(listOf(id)).isNotBlank()) {
+                firstTextSignaled = true
+                onFirstText()
+            }
+        }
 
         val janelas = ParakeetWindows.planeja(total)
         val toksPorJanela = mutableListOf<List<ParakeetStitch.Tok>>()

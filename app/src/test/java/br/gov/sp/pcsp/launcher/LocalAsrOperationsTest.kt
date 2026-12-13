@@ -26,6 +26,38 @@ class LocalAsrOperationsTest {
         } finally { ops.shutdown() }
     }
 
+    @Test fun progressLabel_isBasenameAndGroupedMb() {
+        val ops = LocalAsrOperations()
+        try {
+            ops.setState("cpu", "DOWNLOADING")
+            ops.publishProgress(
+                "cpu", "qualcomm/cpu/encoder.onnx", 500L, 2_000L,
+                1_150_000_000L, 1_470_000_000L
+            )
+            assertEquals(
+                "encoder.onnx · 1.150 / 1.470 MB",
+                ops.stateOf("progress:cpu")
+            )
+        } finally { ops.shutdown() }
+    }
+
+    @Test fun differentPackages_downloadInParallel() {
+        val ops = LocalAsrOperations()
+        val bothStarted = CountDownLatch(2)
+        try {
+            fun task() = {
+                bothStarted.countDown()
+                // Se downloads de pacotes diferentes fossem serializados, o
+                // primeiro esperaria o segundo aqui ate o timeout.
+                bothStarted.await(10, TimeUnit.SECONDS)
+            }
+            val cpu = checkNotNull(ops.submitPackage("download", "qualcomm-cpu", task()))
+            val tagarela = checkNotNull(ops.submitPackage("download", "tagarela", task()))
+            assertTrue(cpu.awaitResult(15, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(tagarela.awaitResult(15, java.util.concurrent.TimeUnit.SECONDS))
+        } finally { ops.shutdown() }
+    }
+
     @Test fun incompatiblePackageJobsCannotOverlap() {
         val ops = LocalAsrOperations()
         val release = java.util.concurrent.CountDownLatch(1)

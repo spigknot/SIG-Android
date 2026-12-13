@@ -20,19 +20,6 @@
                 <Spinner android:id="@+id/stt_rest_selector" android:layout_width="match_parent" android:layout_height="wrap_content" android:contentDescription="Transcrição REST / offline, microfone branco" />
                 <TextView android:id="@+id/stt_rest_unavailable" style="@style/SettingsError" android:text="Modelo indisponível — selecione outro" android:visibility="gone" />
                 <Button android:id="@+id/stt_add_offline" android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="0dp" android:text="+ Adicionar modelo local" android:textAllCaps="false" />
-                <LinearLayout android:id="@+id/stt_offline_controls" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone">
-                    <LinearLayout android:id="@+id/stt_qualcomm_hardware_row" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical" android:visibility="gone">
-                        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Hardware:" android:textColor="#FFFFFFFF" />
-                        <Spinner android:id="@+id/stt_qualcomm_hardware" android:layout_width="wrap_content" android:layout_height="wrap_content" android:contentDescription="Hardware do Qualcomm Parakeet" />
-                    </LinearLayout>
-                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">
-                        <TextView android:id="@+id/stt_threads_label" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Threads:" android:textColor="#FFFFFFFF" />
-                        <EditText android:id="@+id/stt_threads_input" android:layout_width="64dp" android:layout_height="wrap_content" android:inputType="number" android:textColor="#FFFFFFFF" android:contentDescription="Threads do modelo offline" />
-                        <Button android:id="@+id/stt_threads_default" android:layout_width="wrap_content" android:layout_height="wrap_content" android:minWidth="0dp" android:text="Padrão" android:textAllCaps="false" />
-                    </LinearLayout>
-                    <TextView android:id="@+id/stt_threads_warning" android:layout_width="match_parent" android:layout_height="wrap_content" android:background="#FFD54F" android:padding="6dp" android:textColor="#FF000000" android:textStyle="bold" android:visibility="gone" />
-                    <TextView android:id="@+id/stt_hardware_effective" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#FFB0BEC5" />
-                </LinearLayout>
             </LinearLayout>
 
             <TextView style="@style/SettingsHeader" android:text="Transcrição streaming / WebSocket · microfone vermelho" />

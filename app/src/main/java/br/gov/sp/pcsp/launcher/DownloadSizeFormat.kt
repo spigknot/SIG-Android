@@ -42,6 +42,29 @@ object DownloadSizeFormat {
      * "885 KB" por division exata. O truque é manter "B" só abaixo de 1000 e
      * arredondar o resto — nunca mostrar "0 MB" para um arquivo de 885 KB.
      */
+    /**
+     * MB decimais agrupados em pt-BR, inteiros: 1_150_000_000 -> "1.150".
+     *
+     * Para o contador de progresso dos downloads do ASR local, que mostra
+     * quantos MB do pacote ja foram (sempre na casa dos MB, com o separador
+     * de milhar). Trunca para o MB completo ja baixado; nunca negativo.
+     */
+    fun mbAgrupado(bytes: Long): String {
+        val mb = bytes.coerceAtLeast(0L) / 1_000_000L
+        return java.text.NumberFormat.getIntegerInstance(
+            Locale.forLanguageTag("pt-BR")
+        ).format(mb)
+    }
+
+    /**
+     * Rotulo de progresso de UM arquivo dentro do pacote: só o basename da
+     * chave e o contador agrupado do pacote em MB ("encoder.onnx · 1.150 / 1.470 MB").
+     */
+    fun rotuloProgresso(fileKey: String, downloadedBytes: Long, totalBytes: Long): String {
+        val nome = fileKey.substringAfterLast('/').ifBlank { fileKey }
+        return "$nome · ${mbAgrupado(downloadedBytes)} / ${mbAgrupado(totalBytes)} MB"
+    }
+
     fun legivel(bytes: Long): String {
         if (bytes < 0L) return "0 B"
         if (bytes < 1000L) return "$bytes B"

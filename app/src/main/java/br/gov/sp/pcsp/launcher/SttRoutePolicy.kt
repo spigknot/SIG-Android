@@ -39,23 +39,21 @@ object SttRoutePolicy {
     fun eligibleOnline(installedLocal: Set<String>): List<LocalAsrCatalog.Descriptor> =
         LocalAsrCatalog.onlineDescriptors(installedLocal)
 
-    /** IDs locais derivados dos blocos completos da ABI atual, sem substituir o backend escolhido. */
+    /**
+     * IDs locais derivados dos blocos completos da ABI atual.
+     * CPU e NPU do Parakeet são IDs separados: cada bloco instalado (com o
+     * common) certifica o seu ID, sem depender de backend escolhido.
+     */
     fun quickInstalledModelIds(
         abi: String,
         sherpaRuntimeReady: Boolean,
-        qualcommBackend: String,
         installedBlocks: Set<String>
     ): Set<String> {
         val sherpaReady = sherpaRuntimeReady && "sherpa-runtime-$abi" in installedBlocks
-        val qualcommBlock = when (qualcommBackend) {
-            "cpu" -> "qualcomm-cpu"
-            "npu" -> "qualcomm-npu"
-            else -> null
-        }
         val result = mutableSetOf<String>()
-        if (qualcommBlock != null && "qualcomm-common" in installedBlocks &&
-            qualcommBlock in installedBlocks) {
-            result += LocalAsrCatalog.QUALCOMM_ID
+        if ("qualcomm-common" in installedBlocks) {
+            if ("qualcomm-cpu" in installedBlocks) result += LocalAsrCatalog.QUALCOMM_CPU_ID
+            if ("qualcomm-npu" in installedBlocks) result += LocalAsrCatalog.QUALCOMM_NPU_ID
         }
         if (sherpaReady && "tagarela" in installedBlocks) {
             result += LocalAsrCatalog.TAGARELA_ID

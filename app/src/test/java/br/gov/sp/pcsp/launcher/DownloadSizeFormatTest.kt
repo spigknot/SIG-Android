@@ -24,6 +24,30 @@ class DownloadSizeFormatTest {
     private fun num(s: String) = s.replace(',', '.')
 
     @Test
+    fun `mbAgrupado conta MB decimais com separador pt-BR`() {
+        assertEquals("0", DownloadSizeFormat.mbAgrupado(0L))
+        assertEquals("0", DownloadSizeFormat.mbAgrupado(999_999L))
+        assertEquals("1", DownloadSizeFormat.mbAgrupado(1_000_000L))
+        assertEquals("1.150", DownloadSizeFormat.mbAgrupado(1_150_000_000L))
+        assertEquals("1.470", DownloadSizeFormat.mbAgrupado(1_470_999_999L))
+        assertEquals("0", DownloadSizeFormat.mbAgrupado(-5L))
+    }
+
+    @Test
+    fun `rotuloProgresso mostra so basename e contador MB do pacote`() {
+        assertEquals(
+            "encoder.onnx · 1.150 / 1.470 MB",
+            DownloadSizeFormat.rotuloProgresso(
+                "qualcomm/cpu/encoder.onnx", 1_150_000_000L, 1_470_000_000L
+            )
+        )
+        assertEquals(
+            "file.bin · 0 / 0 MB",
+            DownloadSizeFormat.rotuloProgresso("file.bin", 17L, 100L)
+        )
+    }
+
+    @Test
     fun `legivel usa base decimal em todas as unidades`() {
         // 1 KB = 1000 B, 1 MB = 1000 KB, 1 GB = 1000 MB — não 1024.
         assertEquals("1.0 KB", num(DownloadSizeFormat.legivel(1_000L)))

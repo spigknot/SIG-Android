@@ -116,10 +116,14 @@ class LocalAsrRecommendationTest {
     }
 
     private fun streamPoint(
-        modelId: String, chunkMs: Int, bursts: List<Double>, valid: Boolean = true
+        modelId: String, chunkMs: Int, bursts: List<Double>, valid: Boolean = true,
+        threads: Int = 0, firstTextMs: Double? = 100.0,
+        audioSeconds: Double = 10.0, finishComputeMs: Double = 0.0
     ) = LocalAsrRecommendation.StreamPoint(
         routeId = modelId, modelId = modelId, chunkMs = chunkMs,
-        burstsMs = bursts, firstPreviewMs = 100.0, finishMs = 1000.0, valid = valid
+        burstsMs = bursts, firstPreviewMs = 100.0, finishMs = 1000.0, valid = valid,
+        threads = threads, firstTextMs = firstTextMs,
+        audioSeconds = audioSeconds, finishComputeMs = finishComputeMs
     )
 
     @Test
@@ -150,6 +154,50 @@ class LocalAsrRecommendationTest {
         )
         assertNull(LocalAsrRecommendation.compareStreaming(points))
         assertNull(LocalAsrRecommendation.compareOffline(emptyList()))
+    }
+
+    @Test
+    fun offlineSpeed_3sAudioOver1sCompute_is3x_firstTextNullWhenAbsent() {
+        val point = point("local.tagarela", 4, compute = 1.0, audio = 3.0)
+        assertEquals(3.0, point.speed, 1e-9)
+        assertEquals(1.0 / 3.0, point.rtf, 1e-9)
+        // Sem medicao de 1o texto: ausente, nunca zero fabricado.
+        assertNull(point.firstTextSeconds)
+    }
+
+    @Test
+    fun streamingSpeed_audioOverBurstsPlusFinishCost() {
+        val point = streamPoint(
+            "local.n560", 560, listOf(40.0, 55.0),
+            audioSeconds = 2.0, finishComputeMs = 100.0
+        )
+        // (40 + 55 + finish 100) ms de inferencia; ritmo fora da conta.
+        assertEquals(0.195, point.computeSeconds, 1e-9)
+        assertEquals(2.0 / 0.195, point.speed, 1e-9)
+        assertEquals(0.195 / 2.0, point.rtf, 1e-9)
+    }
+
+    @Test
+    fun streamingFirstTextAbsent_isNullNotZero() {
+        val point = streamPoint("local.n320", 320, listOf(10.0), firstTextMs = null)
+        assertNull(point.firstTextMs)
+        assertEquals(false, point.hasFirstText)
+    }
+
+    @Test
+    fun bestStreamingPerModel_aptoThenFewerThreads_winnerCarriesThreads() {
+        val points = listOf(
+            streamPoint("local.n560", 560, listOf(600.0), threads = 2), // atraso
+            streamPoint("local.n560", 560, listOf(100.0), threads = 6), // apto
+            streamPoint("local.n560", 560, listOf(100.0), threads = 4), // apto
+            streamPoint("local.n320", 320, listOf(100.0), threads = 1) // apto
+        )
+        val best = LocalAsrRecommendation.bestStreamingPerModel(points)
+        assertEquals(4, best.getValue("local.n560").threads)
+        assertEquals(1, best.getValue("local.n320").threads)
+        val winner = LocalAsrRecommendation.compareStreaming(points)
+        assertEquals("local.n560", winner?.modelId)
+        assertEquals(4, winner?.threads)
     }
 
     @Test

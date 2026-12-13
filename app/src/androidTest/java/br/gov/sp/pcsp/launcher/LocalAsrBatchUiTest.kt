@@ -70,6 +70,25 @@ class LocalAsrBatchUiTest {
     }
 
     @Test
+    fun occurrence_keepsMicrophonesWithoutChannelSelector() {
+        val activity = instrumentation.startActivitySync(
+            Intent(context, RemoteSttActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(RemoteSttActivity.EXTRA_MODE, RemoteSttActivity.MODE_OCCURRENCE)
+        )
+        try {
+            await("microfones visíveis") {
+                byRes("button_recording_action") != null && byRes("button_live_mic_stop") != null
+            }
+            assertNull(byRes("stt_config_white"))
+            assertNull(byRes("stt_config_red"))
+            assertNull(byText("Configurar:"))
+        } finally {
+            finishQuietly(activity)
+        }
+    }
+
+    @Test
     fun batchButton_doesNotEraseUnavailablePersistedSelection() {
         val unavailable = "local.extra-inexistente"
         val original = LocalAsrSettings.readStateRaw()
@@ -83,9 +102,9 @@ class LocalAsrBatchUiTest {
                 LocalAsrSettings.readStateRaw().batchIds.contains(unavailable)
             )
             byRes("button_batch_models")!!.click()
-            await("diálogo Modelos para os arquivos") { byText("Modelos para os arquivos") != null }
+            await("seletor de modelos") { byText("Um por vez") != null }
             awaitObject("Concluído") { byText("Concluído") }.click()
-            await("diálogo fechado") { byText("Modelos para os arquivos") == null }
+            await("diálogo fechado") { byText("Um por vez") == null }
             assertTrue(
                 "confirmar o diálogo apagou a seleção indisponível",
                 LocalAsrSettings.readStateRaw().batchIds.contains(unavailable)
@@ -110,7 +129,7 @@ class LocalAsrBatchUiTest {
             activity = openTranscription()
             await("botão Modelos do lote") { byRes("button_batch_models") != null }
             byRes("button_batch_models")!!.click()
-            await("diálogo Modelos para os arquivos") { byText("Modelos para os arquivos") != null }
+            await("seletor de modelos") { byText("Um por vez") != null }
 
             val box = awaitObject("checkbox do modelo ${choice.title}") { byTextContains(choice.title) }
             if (!box.isChecked) box.click()
@@ -123,18 +142,12 @@ class LocalAsrBatchUiTest {
             serialBox.click()
             await("serial alternado") { LocalAsrSettings.batchSerial() != serialBefore }
 
-            awaitObject("diálogo de threads ao tocar Configurar") { byTextContains("Configurar") }.click()
-            await("diálogo Threads com campo de edição") {
-                device.findObject(By.clazz("android.widget.EditText")) != null
-            }
-            awaitObject("Cancelar do diálogo de threads") { byText("Cancelar") }.click()
-            await("diálogo de threads fechado") { byText("Cancelar") == null && byRes("button_batch_models") != null }
-            // O botão negativo Configurar fecha o seletor antes de abrir o editor.
-            awaitObject("reabrir modelos após configurar") { byRes("button_batch_models") }.click()
-            await("seleção mantida após configurar") { byTextContains(choice.title)?.isChecked == true }
+            assertTrue(byTextContains("Configurar") == null)
+            assertTrue(byText("Modelos para os arquivos") == null)
+            assertTrue(byTextContains("Os arquivos também serão enviados") == null)
             awaitObject("Concluído") { byText("Concluído") }.click()
             await("diálogo fechado e botão com contagem") {
-                byText("Modelos para os arquivos") == null &&
+                byText("Um por vez") == null &&
                     byRes("button_batch_models")?.text?.contains("Modelos:") == true
             }
 
@@ -144,7 +157,7 @@ class LocalAsrBatchUiTest {
                 byTextContains(choice.title)?.isChecked == true
             }
             awaitObject("Concluído (2)") { byText("Concluído") }.click()
-            await("diálogo fechado (2)") { byText("Modelos para os arquivos") == null }
+            await("diálogo fechado (2)") { byText("Um por vez") == null }
 
             // Reabre a Activity inteira: a escolha continua na persistência.
             finishQuietly(activity)
@@ -190,6 +203,10 @@ class LocalAsrBatchUiTest {
                 byRes("selected_file")?.text == "1 arquivo selecionado"
             }
 
+            val arrow = awaitObject("seta de saída") { byRes("arrow_input_output") }.visibleBounds
+            val picker = awaitObject("seletor do lote") { byRes("button_batch_models") }.visibleBounds
+            assertTrue("Modelos deve ficar sob a seta", picker.top >= arrow.bottom)
+            assertTrue("Modelos deve ficar centralizado", kotlin.math.abs(picker.centerX() - arrow.centerX()) <= 1)
             val transcribe = awaitObject("botão transcrever habilitado") {
                 byRes("button_transcribe")?.takeIf { it.isEnabled }
             }
@@ -199,6 +216,11 @@ class LocalAsrBatchUiTest {
             await("lote concluído com ações de saída", timeoutMs = 600_000) {
                 byRes("output_actions")?.visibleBounds?.isEmpty == false ||
                     byRes("status")?.text?.contains("Lote concluído") == true
+            }
+            await("estatísticas visíveis ao concluir o lote") {
+                val status = byRes("status")?.text.orEmpty()
+                status.contains("Total de arquivos: 1") && status.contains("Total áudio:") &&
+                    status.contains("Eficiência geral:")
             }
             assertNotNull("output_actions visível ao concluir", byRes("output_actions")?.takeIf { !it.visibleBounds.isEmpty })
 
@@ -258,14 +280,21 @@ class LocalAsrBatchUiTest {
         val backend = LocalAsrSettings.qualcommBackend()
         val preferredPkg = if (backend == "npu") "qualcomm-npu" else "qualcomm-cpu"
         val otherPkg = if (backend == "npu") "qualcomm-cpu" else "qualcomm-npu"
-        return when {
-            installer.packageInstalled(preferredPkg, manifest) ->
-                OfflineChoice(LocalAsrCatalog.QUALCOMM_ID, LocalAsrCatalog.QUALCOMM_TITLE, backend)
-            installer.packageInstalled(otherPkg, manifest) ->
+        fun qualcommChoice(pkgId: String): OfflineChoice =
+            if (pkgId == "qualcomm-npu") {
                 OfflineChoice(
-                    LocalAsrCatalog.QUALCOMM_ID, LocalAsrCatalog.QUALCOMM_TITLE,
-                    if (otherPkg == "qualcomm-npu") "npu" else "cpu"
+                    LocalAsrCatalog.QUALCOMM_NPU_ID,
+                    LocalAsrCatalog.QUALCOMM_NPU_TITLE, "npu"
                 )
+            } else {
+                OfflineChoice(
+                    LocalAsrCatalog.QUALCOMM_CPU_ID,
+                    LocalAsrCatalog.QUALCOMM_CPU_TITLE, "cpu"
+                )
+            }
+        return when {
+            installer.packageInstalled(preferredPkg, manifest) -> qualcommChoice(preferredPkg)
+            installer.packageInstalled(otherPkg, manifest) -> qualcommChoice(otherPkg)
             else -> throw AssertionError(
                 "Nenhum modelo offline instalado (tagarela/qualcomm-cpu/qualcomm-npu). " +
                     "Provisionar em Configurações → Modelos locais antes do aceite §9."

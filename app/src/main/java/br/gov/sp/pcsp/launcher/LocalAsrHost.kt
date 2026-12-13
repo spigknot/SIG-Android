@@ -97,6 +97,14 @@ object LocalAsrHost {
 
     private val downloadCancels = ConcurrentHashMap<String, AtomicBoolean>()
 
+    // Trava por arquivo do manifesto: dois pacotes baixando ao mesmo tempo
+    // serializam só o arquivo compartilhado (download+promoção juntos, com
+    // rechecagem de validade ao entrar); arquivos/pacotes distintos seguem
+    // em paralelo.
+    private val downloadFileLocks = ConcurrentHashMap<String, Any>()
+    private fun downloadFileLock(key: String): Any =
+        downloadFileLocks.computeIfAbsent(key) { Any() }
+
     // Cache de validade por (caminho, sha esperado) -> (fingerprint, valido):
     // o hash integral de GB roda uma vez por geracao do arquivo (R02-05).
     private val finalValidCache = ConcurrentHashMap<String, Pair<Long, Boolean>>()
@@ -151,8 +159,10 @@ object LocalAsrHost {
         return LocalAsrManifest.parse(json, expectedSha256 = null)
     }
 
-    /** Pacotes instalaveis de cada modelo (a variante Qualcomm e por backend). */
+    /** Pacotes instalaveis de cada modelo (CPU/NPU separados; legado aceita ambos). */
     fun packagesForModel(modelId: String): List<String> = when (modelId) {
+        LocalAsrCatalog.QUALCOMM_CPU_ID -> listOf("qualcomm-cpu")
+        LocalAsrCatalog.QUALCOMM_NPU_ID -> listOf("qualcomm-npu")
         LocalAsrCatalog.QUALCOMM_ID -> listOf("qualcomm-cpu", "qualcomm-npu")
         LocalAsrCatalog.TAGARELA_ID -> listOf("tagarela")
         LocalAsrCatalog.N320_ID -> listOf("nemotron-320ms")
@@ -190,7 +200,8 @@ object LocalAsrHost {
         }
     }
 
-    // Serializa também pacotes diferentes que compartilham arquivos/ABI.
+    // Serializa instalação/exclusão (nunca o download: pacotes diferentes
+    // baixam em paralelo, serializando só por arquivo — ver downloadFileLock).
     private val downloadWriter = Any()
 
     fun requiredBytes(context: Context, plan: LocalAsrDownloadPolicy.Plan): Long {
@@ -210,14 +221,16 @@ object LocalAsrHost {
         QairtDependencyManager.htpArchitecture(context) == "81"
     )
 
-    /** Serializa do recálculo do plano até a promoção do último arquivo compartilhado. */
+    /**
+     * Baixa os pacotes sem serializar pacotes diferentes: a concorrência é
+     * por arquivo ([downloadFileLock]) e o plano é recalculado por chamada,
+     * então baixar CPU e NPU ao mesmo tempo não duplica o compartilhado.
+     */
     fun downloadPackages(
         context: Context,
         packageIds: List<String>,
         onProgress: (Long, Long) -> Unit
-    ): LocalAsrDownloader.Outcome = synchronized(downloadWriter) {
-        downloadReserved(context, packageIds, onProgress)
-    }
+    ): LocalAsrDownloader.Outcome = downloadReserved(context, packageIds, onProgress)
 
     private fun downloadReserved(
         context: Context,
@@ -227,67 +240,102 @@ object LocalAsrHost {
         val manifest = manifest(context)
         val rt = runtime(context)
         val store = installer(context).store
-        val plan = LocalAsrDownloadPolicy.plan(
-            manifest, packageIds, LocalAsrEngines.abi(), existingFiles(context, manifest)
-        )
         val key = packageIds.joinToString("+")
-        val hardware = if ("qualcomm-npu" in packageIds) LocalAsrHardwarePolicy.npuDownload(npuFacts(context)) else null
-        if (hardware?.eligible == false || rt.rootDir.usableSpace < requiredBytes(context, plan)) {
-            return LocalAsrDownloader.Outcome(LocalAsrDownloader.Status.FAILED, 0L,
-                hardware?.reason?.takeIf { it.isNotBlank() } ?: "Espaço insuficiente para baixar e instalar")
+        // Planejamento + reserva de estado sob downloadWriter (sem I/O de
+        // rede): o delete lê os pacotes vivos do store sob a mesma trava,
+        // então apagar nunca corre contra um download ainda não reservado
+        // (que apagaria o arquivo compartilhado em voo). A rede fica fora.
+        val (plan, token) = synchronized(downloadWriter) {
+            val plan = LocalAsrDownloadPolicy.plan(
+                manifest, packageIds, LocalAsrEngines.abi(), existingFiles(context, manifest)
+            )
+            val hardware = if ("qualcomm-npu" in packageIds) {
+                LocalAsrHardwarePolicy.npuDownload(npuFacts(context))
+            } else null
+            if (hardware?.eligible == false || rt.rootDir.usableSpace < requiredBytes(context, plan)) {
+                return LocalAsrDownloader.Outcome(LocalAsrDownloader.Status.FAILED, 0L,
+                    hardware?.reason?.takeIf { it.isNotBlank() } ?: "Espaço insuficiente para baixar e instalar")
+            }
+            // Token unico por chave em voo: cancelamento tardio nao troca o alvo.
+            val newToken = AtomicBoolean(false)
+            val token = downloadCancels.putIfAbsent(key, newToken) ?: newToken
+            packageIds.forEach { store.save(it, LocalAsrPackageState.DOWNLOADING) }
+            operations().setState(key, "DOWNLOADING")
+            plan to token
         }
-        // Token unico por chave em voo: cancelamento tardio nao troca o alvo.
-        val newToken = AtomicBoolean(false)
-        val token = downloadCancels.putIfAbsent(key, newToken) ?: newToken
-        packageIds.forEach { store.save(it, LocalAsrPackageState.DOWNLOADING) }
-        operations().setState(key, "DOWNLOADING")
         var completedBytes = plan.validSkipped.sumOf { it.bytes }
         try {
             for (file in plan.filesToDownload) {
-                val part = File(rt.downloadsDir, file.key + ".part")
-                val base = completedBytes
-                val outcome = downloader(context).download(
-                    file = file,
-                    destPart = part,
-                    cancel = { token.get() || operations().cancelled("download:$key") },
-                    onProgress = { fileBytes, _ ->
-                        val total = base + fileBytes
-                        operations().publishProgress(key, file.key, fileBytes, file.bytes, total, plan.totalBytes)
-                        onProgress(total, plan.totalBytes)
-                    }
-                )
-                when (outcome.status) {
-                    LocalAsrDownloader.Status.COMPLETE,
-                    LocalAsrDownloader.Status.ALREADY_COMPLETE -> {
-                        val target = rt.downloadedFile(file.key)
-                        val partMeta = File(part.path + ".meta.json")
-                        val promoted = LocalAsrPromote.promote(part, target) &&
-                            if (partMeta.exists()) {
-                                LocalAsrPromote.promote(
-                                    partMeta, File(target.path + ".meta.json")
-                                )
-                            } else {
-                                true
-                            }
-                        if (!promoted) {
-                            val failure = LocalAsrDownloader.Outcome(
-                                LocalAsrDownloader.Status.FAILED,
-                                part.length(),
-                                "rename do download falhou: ${file.key}"
-                            )
-                            packageIds.forEach {
-                                store.save(it, LocalAsrPackageState.PARTIAL, failure.message)
-                            }
-                            operations().setState(key, "PARTIAL")
-                            return failure
-                        }
+                // Um arquivo por vez entre downloads concorrentes: quem entra
+                // depois recheca o alvo que o anterior promoveu e não volta
+                // à rede pelo compartilhado.
+                synchronized(downloadFileLock(file.key)) {
+                    val target = rt.downloadedFile(file.key)
+                    if (LocalAsrPromote.finalFileValid(
+                            target, File(target.path + ".meta.json"),
+                            file.bytes, file.sha256
+                        ) { sha256File(it) }
+                    ) {
                         completedBytes += file.bytes
                         onProgress(completedBytes, plan.totalBytes)
+                        return@synchronized
                     }
-                    else -> {
-                        packageIds.forEach { store.save(it, LocalAsrPackageState.PARTIAL, outcome.message) }
+                    val part = File(rt.downloadsDir, file.key + ".part")
+                    val missing = file.bytes - part.length().coerceIn(0L, file.bytes)
+                    if (missing > 0L && rt.rootDir.usableSpace < missing) {
+                        val failure = LocalAsrDownloader.Outcome(
+                            LocalAsrDownloader.Status.FAILED, part.length(),
+                            "Espaço insuficiente para baixar e instalar"
+                        )
+                        packageIds.forEach {
+                            store.save(it, LocalAsrPackageState.PARTIAL, failure.message)
+                        }
                         operations().setState(key, "PARTIAL")
-                        return outcome
+                        return failure
+                    }
+                    val base = completedBytes
+                    val outcome = downloader(context).download(
+                        file = file,
+                        destPart = part,
+                        cancel = { token.get() || operations().cancelled("download:$key") },
+                        onProgress = { fileBytes, _ ->
+                            val total = base + fileBytes
+                            operations().publishProgress(key, file.key, fileBytes, file.bytes, total, plan.totalBytes)
+                            onProgress(total, plan.totalBytes)
+                        }
+                    )
+                    when (outcome.status) {
+                        LocalAsrDownloader.Status.COMPLETE,
+                        LocalAsrDownloader.Status.ALREADY_COMPLETE -> {
+                            val partMeta = File(part.path + ".meta.json")
+                            val promoted = LocalAsrPromote.promote(part, target) &&
+                                if (partMeta.exists()) {
+                                    LocalAsrPromote.promote(
+                                        partMeta, File(target.path + ".meta.json")
+                                    )
+                                } else {
+                                    true
+                                }
+                            if (!promoted) {
+                                val failure = LocalAsrDownloader.Outcome(
+                                    LocalAsrDownloader.Status.FAILED,
+                                    part.length(),
+                                    "rename do download falhou: ${file.key}"
+                                )
+                                packageIds.forEach {
+                                    store.save(it, LocalAsrPackageState.PARTIAL, failure.message)
+                                }
+                                operations().setState(key, "PARTIAL")
+                                return failure
+                            }
+                            completedBytes += file.bytes
+                            onProgress(completedBytes, plan.totalBytes)
+                        }
+                        else -> {
+                            packageIds.forEach { store.save(it, LocalAsrPackageState.PARTIAL, outcome.message) }
+                            operations().setState(key, "PARTIAL")
+                            return outcome
+                        }
                     }
                 }
             }
@@ -381,12 +429,21 @@ object LocalAsrHost {
         }
     }
 
+    /** Tabela persistida do benchmark (ultima rodada por modo, em benchmarkDir). */
+    fun benchmarkStore(context: Context): LocalAsrBenchmarkStore =
+        LocalAsrBenchmarkStore(runtime(context).benchmarkDir)
+
     /** Fabrica de produto para o benchmark no aparelho. */
     fun benchmarkFactory(context: Context, runtime: LocalAsrRuntime): LocalAsrBenchmark.Factory =
         object : LocalAsrBenchmark.Factory {
             override fun offline(
                 routeId: String, modelId: String, backend: String, threads: Int
             ): OfflineEngine = when (modelId) {
+                LocalAsrCatalog.QUALCOMM_CPU_ID, LocalAsrCatalog.QUALCOMM_NPU_ID ->
+                    LocalAsrEngines.createQualcomm(
+                        context, runtime,
+                        backend.ifBlank { LocalAsrCatalog.backendFor(modelId) }, threads
+                    )
                 LocalAsrCatalog.QUALCOMM_ID ->
                     LocalAsrEngines.createQualcomm(context, runtime, backend.ifBlank { "cpu" }, threads)
                 else -> LocalAsrEngines.createTagarela(runtime, threads)

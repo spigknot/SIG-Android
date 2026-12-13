@@ -369,7 +369,6 @@ class RemoteSttActivity : AppCompatActivity() {
     private var batchModelsButton: Button? = null
     @Volatile private var localLiveGeneration = 0
     private val whiteLocalCancel = java.util.concurrent.atomic.AtomicBoolean(false)
-    private var optionsChannel: SttControlPolicy.MicChannel = SttControlPolicy.MicChannel.WHITE_REST
     @Volatile private var activeMicChannel: SttControlPolicy.MicChannel? = null
     private var liveUploadExecutor: ExecutorService? = null
     @Volatile private var liveAudioRecord: AudioRecord? = null
@@ -791,18 +790,9 @@ class RemoteSttActivity : AppCompatActivity() {
         refineButton = findViewById(R.id.button_refine_recording)
         refineButton?.setOnClickListener { refineRecording() }
         buttonLiveMicTest?.setOnClickListener { toggleMicPause() }
-        findViewById<View>(R.id.stt_config_white)?.setOnClickListener {
-            optionsChannel = SttControlPolicy.MicChannel.WHITE_REST
-            refreshGrokApiControls()
-            updateProviderOptionVisibility()
-        }
-        findViewById<View>(R.id.stt_config_red)?.setOnClickListener {
-            optionsChannel = SttControlPolicy.MicChannel.RED_STREAM
-            refreshGrokApiControls()
-            updateProviderOptionVisibility()
-        }
         findViewById<Button>(R.id.button_batch_models)?.also { button ->
             batchModelsButton = button
+            button.styleModelButton()
             button.setOnClickListener { showBatchModelsDialog() }
         }
         buttonLiveMicStop?.setOnClickListener {
@@ -1309,7 +1299,7 @@ class RemoteSttActivity : AppCompatActivity() {
     private fun isLocalRouteId(id: String): Boolean = SttRoutePolicy.isLocalId(id)
 
     private fun updateProviderOptionVisibility() {
-        val channel = SttControlPolicy.optionsChannel(optionsChannel, activeMicChannel)
+        val channel = SttControlPolicy.optionsChannel(null, activeMicChannel)
         val state = currentSttState()
         val routeId = if (channel == SttControlPolicy.MicChannel.WHITE_REST) {
             state.restId
@@ -1438,7 +1428,7 @@ class RemoteSttActivity : AppCompatActivity() {
         buttonLiveMicStop?.contentDescription = "Finalizar transcrição ao vivo"
         updateProviderOptionVisibility()
         val app = applicationContext
-        val threads = LocalAsrSettings.nemotronThreads(LocalAsrSettings.cores())
+        val threads = LocalAsrSettings.nemotronThreads(modelId)
         localLiveLoading = true
         LocalAsrHost.operations().submitOnce(LocalAsrOperations.sessionKey("local-live-load")) {
             var session: LocalAsrLiveSession? = null
@@ -1751,6 +1741,10 @@ class RemoteSttActivity : AppCompatActivity() {
     private data class LocalOptions(
         val backend: String = LocalAsrSettings.qualcommBackend(),
         val qThreads: Int = LocalAsrSettings.qualcommThreads(),
+        // Snapshot por variante (CPU/NPU independentes, fallback legado):
+        // capturado uma vez aqui, nunca consultado por arquivo no lote.
+        val cpuThreads: Int = LocalAsrSettings.qualcommThreadsFor("cpu"),
+        val npuThreads: Int = LocalAsrSettings.qualcommThreadsFor("npu"),
         val tagThreads: Int = LocalAsrSettings.tagarelaThreads(),
         val cores: Int = LocalAsrSettings.cores()
     )
@@ -4501,7 +4495,7 @@ class RemoteSttActivity : AppCompatActivity() {
     private fun optionsRemoteConfig(): TranscriptionModelStore.Config? {
         val state = currentSttState()
         if (transcriptionMode) return state.batchIds.firstNotNullOfOrNull { TranscriptionModelStore.exactConfig(it) }
-        return when (SttControlPolicy.optionsChannel(optionsChannel, activeMicChannel)) {
+        return when (SttControlPolicy.optionsChannel(null, activeMicChannel)) {
             SttControlPolicy.MicChannel.WHITE_REST ->
                 if (activeMicChannel == SttControlPolicy.MicChannel.WHITE_REST) whiteRemoteConfig
                 else TranscriptionModelStore.exactConfig(state.restId)
@@ -5311,7 +5305,6 @@ class RemoteSttActivity : AppCompatActivity() {
         return SttRoutePolicy.quickInstalledModelIds(
             abi = currentAbi,
             sherpaRuntimeReady = "sherpa-runtime-$currentAbi" in installedBlocks,
-            qualcommBackend = LocalAsrSettings.qualcommBackend(),
             installedBlocks = installedBlocks
         )
     }
@@ -5325,7 +5318,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 modelId = descriptor.id,
                 title = descriptor.title,
                 isLocal = true,
-                backend = LocalAsrSettings.qualcommBackend()
+                backend = descriptor.backend
             )
         }
         val remotes = TranscriptionModelStore.remoteDescriptors().map { descriptor ->
@@ -5360,13 +5353,13 @@ class RemoteSttActivity : AppCompatActivity() {
         val checked = SttRoutePolicy.batchExecutableIds(persistedIds, availableIds).toMutableSet()
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 24, 48, 0)
+            setPadding(dp(16), dp(16), dp(16), dp(8))
+            setBackgroundColor(0xff09151e.toInt())
         }
-        val scroll = ScrollView(this)
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scroll.addView(list)
+        val scroll = ScrollView(this).apply { addView(list) }
         container.addView(scroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
         ))
         if (available.isEmpty()) {
             list.addView(TextView(this).apply {
@@ -5374,17 +5367,11 @@ class RemoteSttActivity : AppCompatActivity() {
                 setTextColor(Color.WHITE)
             })
         }
-        val checkboxes = mutableMapOf<String, android.widget.CheckBox>()
         for (model in available) {
-            val label = if (model.isLocal && model.modelId == LocalAsrCatalog.QUALCOMM_ID) {
-                "${model.title} · ${if (LocalAsrSettings.qualcommBackend() == "npu") "NPU" else "CPU"}"
-            } else {
-                model.title
-            }
             val check = android.widget.CheckBox(this).apply {
-                text = label
+                styleModelButton()
+                text = model.title
                 isChecked = model.routeId in checked
-                setTextColor(Color.WHITE)
                 setOnCheckedChangeListener { _, isChecked ->
                     if (isChecked) checked += model.routeId else checked -= model.routeId
                     val ordered = available
@@ -5394,117 +5381,37 @@ class RemoteSttActivity : AppCompatActivity() {
                     refreshBatchModelsButton()
                 }
             }
-            checkboxes[model.routeId] = check
-            list.addView(check)
-        }
-        val remotesChecked = available.filter { !it.isLocal && it.routeId in checked }
-        if (remotesChecked.isNotEmpty()) {
-            list.addView(TextView(this).apply {
-                text = "Os arquivos também serão enviados a: " +
-                    remotesChecked.joinToString(", ") { it.title }
-                setTextColor(Color.YELLOW)
-                setPadding(0, 16, 0, 0)
-            })
+            list.addView(check, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) })
         }
         val serialCheck = android.widget.CheckBox(this).apply {
+            styleModelButton()
             text = "Um por vez"
             isChecked = LocalAsrSettings.batchSerial()
-            setTextColor(Color.WHITE)
             setOnCheckedChangeListener { _, isChecked ->
                 LocalAsrSettings.setBatchSerial(isChecked)
             }
         }
-        container.addView(serialCheck)
-        AlertDialog.Builder(this)
-            .setTitle("Modelos para os arquivos")
-            .setView(container)
-            .setPositiveButton("Concluído") { _, _ -> refreshBatchModelsButton() }
-            .setNegativeButton("Configurar…") { _, _ ->
-                val offlineModel = available.firstOrNull {
-                    it.isLocal && it.routeId in checked
-                }
-                if (offlineModel != null) {
-                    showOfflineThreadsDialog(offlineModel.modelId)
-                } else {
-                    Toast.makeText(this, "Marque um modelo local para configurar.", Toast.LENGTH_SHORT).show()
-                }
-            }
-            .show()
-    }
-
-    private fun showOfflineThreadsDialog(modelId: String) {
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 32, 48, 0)
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
         }
-        val backend = LocalAsrSettings.qualcommBackend()
-        val input = EditText(this).apply {
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            val stored = if (modelId == LocalAsrCatalog.TAGARELA_ID) {
-                LocalAsrSettings.tagarelaThreads()
-            } else {
-                LocalAsrSettings.qualcommThreads()
-            }
-            setText(stored.toString())
-            if (modelId == LocalAsrCatalog.QUALCOMM_ID && backend == "npu") {
-                hint = "Threads da CPU"
-            }
+        container.addView(footer)
+        footer.addView(serialCheck, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val dialog = AlertDialog.Builder(this).setView(container).create()
+        footer.addView(Button(this).apply {
+            styleModelButton()
+            text = "Concluído"
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8) })
+        dialog.setOnDismissListener {
+            refreshBatchModelsButton()
+            refreshGrokApiControls()
+            updateBatchOptionVisibility()
+            updateTranscribeEnabled()
         }
-        val warning = TextView(this).apply {
-            setBackgroundColor(0xFFD54F.toInt())
-            setTextColor(Color.BLACK)
-            setPadding(16, 16, 16, 16)
-            visibility = View.GONE
-        }
-        input.addTextChangedListener(object : TextWatcher {
-            override fun afterTextChanged(s: Editable?) {
-                val parsed = LocalAsrSettings.parseThreads(s?.toString().orEmpty())
-                val cores = LocalAsrSettings.cores()
-                if (parsed != null && LocalAsrSettings.needsThreadWarning(parsed, cores)) {
-                    warning.text = LocalAsrSettings.threadWarningText(cores)
-                    warning.visibility = View.VISIBLE
-                } else {
-                    warning.visibility = View.GONE
-                }
-            }
-
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-        })
-        container.addView(TextView(this).apply {
-            text = if (modelId == LocalAsrCatalog.QUALCOMM_ID && backend == "npu") {
-                "Threads da CPU:"
-            } else {
-                "Threads:"
-            }
-            setTextColor(Color.WHITE)
-        })
-        container.addView(input)
-        container.addView(warning)
-        AlertDialog.Builder(this)
-            .setTitle("Threads")
-            .setView(container)
-            .setNegativeButton("Cancelar", null)
-            .setPositiveButton("Salvar", null)
-            .create()
-            .also { dialog ->
-                dialog.setOnShowListener {
-                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                        val parsed = LocalAsrSettings.parseThreads(input.text?.toString().orEmpty())
-                        if (parsed == null) {
-                            input.error = "Use um inteiro de 1 a 64"
-                        } else {
-                            val saved = if (modelId == LocalAsrCatalog.TAGARELA_ID) {
-                                LocalAsrSettings.setTagarelaThreads(parsed)
-                            } else {
-                                LocalAsrSettings.setQualcommThreads(parsed)
-                            }
-                            if (saved) dialog.dismiss()
-                        }
-                    }
-                }
-            }
-            .show()
+        dialog.show()
     }
 
     private fun sanitizeFailureDetail(message: String?): String =
@@ -5615,17 +5522,25 @@ class RemoteSttActivity : AppCompatActivity() {
                 TranscriptionReport.appendLog(logLines, "Arquivos: ${items.size}")
                 TranscriptionReport.appendLog(logLines, "Modelos: ${models.joinToString(", ") { it.title }}")
 
-                fun preparedFor(index: Int): PreparedUpload = preparedCache.get(index, { cancelRequested }) {
-                    prepareUploadTask(
-                        items, prepareMode, tempDir, terminalLines, index, items[index],
-                        vadStats, runTimings,
-                        applyVad = snapshotVadMode != LocalVad.Mode.NONE,
-                        useTimeline = true,
-                        timelineStartMs = snapshotTimelineStartMs,
-                        timelineEndMs = snapshotTimelineEndMs,
-                        vadMode = snapshotVadMode,
-                        vadLevel = snapshotVadLevel
-                    ).call()
+                // Durações dos preparados para o bloco final de estatísticas
+                // (item 13): só entram os arquivos que de fato foram preparados.
+                val preparedInputs = java.util.concurrent.ConcurrentHashMap<Int, PreparedUpload>()
+
+                fun preparedFor(index: Int): PreparedUpload {
+                    val prepared = preparedCache.get(index, { cancelRequested }) {
+                        prepareUploadTask(
+                            items, prepareMode, tempDir, terminalLines, index, items[index],
+                            vadStats, runTimings,
+                            applyVad = snapshotVadMode != LocalVad.Mode.NONE,
+                            useTimeline = true,
+                            timelineStartMs = snapshotTimelineStartMs,
+                            timelineEndMs = snapshotTimelineEndMs,
+                            vadMode = snapshotVadMode,
+                            vadLevel = snapshotVadLevel
+                        ).call()
+                    }
+                    preparedInputs[index] = prepared
+                    return prepared
                 }
 
                 fun localWavFor(index: Int): File = localWavCache.get(index, { cancelRequested }) {
@@ -5760,7 +5675,9 @@ class RemoteSttActivity : AppCompatActivity() {
                     multiModel = models.size > 1,
                     parallelRequests = if (serial) 1 else 2,
                     totalSentBytes = results.totalSentBytes(),
-                    vadSpeechText = vadSnapshot?.let { "VAD" },
+                    vadSpeechText = vadSnapshot?.let {
+                        BatchStatsFormat.vadSpeechText(it.filteredMs, it.originalMs)
+                    },
                     vadInputText = vadSnapshot?.beforeBytes?.let { DownloadSizeFormat.legivel(it) },
                     vadOutputText = vadSnapshot?.afterBytes?.let { DownloadSizeFormat.legivel(it) },
                     vadReductionText = vadSnapshot?.let { snap ->
@@ -5773,10 +5690,10 @@ class RemoteSttActivity : AppCompatActivity() {
                             ""
                         }
                     },
-                    vadProcessingText = vadSnapshot?.elapsedMs?.let { formatElapsedCompact(it) },
+                    vadProcessingText = vadSnapshot?.elapsedMs?.let { BatchStatsFormat.durationMs(it) },
                     validCount = results.validRowCount(),
                     problemCount = htmlJobs.size - results.validRowCount(),
-                    elapsedText = formatElapsedCompact(elapsedMs)
+                    elapsedText = BatchStatsFormat.durationMs(elapsedMs)
                 )
                 val (mainHtml, problemsHtml) = SttBatchHtml.buildDocuments(
                     htmlJobs,
@@ -5792,8 +5709,35 @@ class RemoteSttActivity : AppCompatActivity() {
                 htmlFile.writeText(mainHtml, Charsets.UTF_8)
                 problemsFile.writeText(problemsHtml, Charsets.UTF_8)
                 val report = "Lote concluído: ${results.validRowCount()}/${htmlJobs.size} arquivo(s) na tabela" +
-                    " · ${formatElapsedCompact(elapsedMs)}"
+                    " · ${BatchStatsFormat.durationMs(elapsedMs)}"
                 TranscriptionReport.appendLog(logLines, report)
+                // Estatísticas finais iguais às do SIG Windows (item 13): bloco
+                // entre separadores (totais + eficiências) no log e no terminal.
+                // Cada entrada conta uma vez, mesmo com vários modelos. Áudio = soma
+                // dos preparados (selecionado, antes do VAD); com VAD, o total
+                // do bloco é o filtrado e a linha mostra o antes -> depois.
+                val preparedAudioSeconds = preparedInputs.values.sumOf { it.durationMs } / 1000.0
+                val filteredVadSeconds = vadSnapshot?.filteredSeconds?.takeIf { it > 0.0 }
+                val multiTimings = runTimings.snapshot(
+                    totalMs = elapsedMs,
+                    firstRequestMs = serverStartedAt.get().takeIf { it > 0L }
+                        ?.let { (it - startedAt).coerceAtLeast(0L) },
+                    serverWindowMs = calculateServerElapsedMs(serverStartedAt, serverFinishedAt)
+                )
+                val statsBlock = BatchStatsFormat.summaryBlockLines(
+                    fileCount = preparedInputs.size,
+                    audioSeconds = filteredVadSeconds ?: preparedAudioSeconds,
+                    sentBytes = preparedInputs.values.sumOf { it.uploadFile.file.length() },
+                    elapsedMs = elapsedMs,
+                    audioBeforeVadSeconds = filteredVadSeconds?.let { preparedAudioSeconds },
+                    serverWindowMs = multiTimings.serverWindowMs,
+                    serverProcessingMs = multiTimings.serverProcessingMs,
+                    serverAudioSeconds = multiTimings.serverAudioMs?.let { it / 1000.0 }
+                )
+                statsBlock.forEach { line ->
+                    TranscriptionReport.appendLog(logLines, line)
+                    appendTerminal(terminalLines, line)
+                }
                 logFile.writeText(logLines.toString(), Charsets.UTF_8)
                 terminalFile.writeText(snapshotText(terminalLines), Charsets.UTF_8)
                 appendTerminal(terminalLines, report)
@@ -5804,7 +5748,8 @@ class RemoteSttActivity : AppCompatActivity() {
                         return@runOnUiThread
                     }
                     lastSession = OutputSession(sessionDir, txtFile, htmlFile, logFile, terminalFile)
-                    status.text = if (cancelRequested) "Transcrição cancelada (parcial)." else report
+                    val headline = if (cancelRequested) "Transcrição cancelada (parcial)." else report
+                    status.text = (listOf(headline) + statsBlock).joinToString("\n")
                     outputFileName?.visibility = View.GONE
                     outputActions?.visibility = View.VISIBLE
                     buttonOutputFolder?.visibility = View.GONE
@@ -5849,7 +5794,15 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun openOffline(app: android.content.Context, modelId: String, options: LocalOptions): OfflineEngine {
+        // Pós-separação o backend vem do ID; o legado usa o backend das opções.
+        val qualcommBackend = if (LocalAsrCatalog.isQualcomm(modelId)) {
+            LocalAsrCatalog.backendFor(modelId, options.backend)
+        } else {
+            options.backend
+        }
         val packageId = when (modelId) {
+            LocalAsrCatalog.QUALCOMM_CPU_ID -> "qualcomm-cpu"
+            LocalAsrCatalog.QUALCOMM_NPU_ID -> "qualcomm-npu"
             LocalAsrCatalog.QUALCOMM_ID -> "qualcomm-${options.backend}"
             LocalAsrCatalog.TAGARELA_ID -> "tagarela"
             else -> error("Modelo offline desconhecido: $modelId")
@@ -5858,8 +5811,15 @@ class RemoteSttActivity : AppCompatActivity() {
             "Pacote indisponível: $packageId. Instale ou repare o modelo selecionado."
         }
         val runtime = LocalAsrHost.runtime(app)
-        return if (modelId == LocalAsrCatalog.QUALCOMM_ID) {
-            LocalAsrEngines.createQualcomm(app, runtime, options.backend, options.qThreads, cores = options.cores)
+        return if (LocalAsrCatalog.isQualcomm(modelId)) {
+            val threads = when (qualcommBackend) {
+                "npu" -> options.npuThreads
+                "cpu" -> options.cpuThreads
+                else -> options.qThreads
+            }
+            LocalAsrEngines.createQualcomm(
+                app, runtime, qualcommBackend, threads, cores = options.cores
+            )
         } else LocalAsrEngines.createTagarela(runtime, options.tagThreads)
     }
 
@@ -5971,6 +5931,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 }
 
                 var totalSentSeconds = 0.0
+                var totalSentBytes = 0L
                 var submittedUploads = 0
                 try {
                     repeat(items.size) {
@@ -5978,6 +5939,7 @@ class RemoteSttActivity : AppCompatActivity() {
                         val prepared = prepareCompletion.take().get()
                         ensureNotCancelled()
                         totalSentSeconds += prepared.durationMs / 1000.0
+                        totalSentBytes += prepared.uploadFile.file.length()
                         if (onlyConvert || onlyVad || sendZip) {
                             preparedUploads += prepared
                         } else {
@@ -6046,7 +6008,7 @@ class RemoteSttActivity : AppCompatActivity() {
                             zipLevel = selectedZipLevel.toString(),
                             validCount = legacyValid,
                             problemCount = legacyJobs.size - legacyValid,
-                            elapsedText = formatElapsedCompact(elapsedMs)
+                            elapsedText = BatchStatsFormat.durationMs(elapsedMs)
                         )
                     )
                     val (legacyMain, legacyProblems) = SttBatchHtml.buildDocuments(
@@ -6069,7 +6031,9 @@ class RemoteSttActivity : AppCompatActivity() {
                     firstRequestMs = firstRequestMs,
                     serverWindowMs = serverElapsedMs
                 )
-                val report = buildReport(items.size, totalSentSeconds, reportTimings, prepareMode, vadStats)
+                val report = buildReport(
+                    items.size, totalSentSeconds, totalSentBytes, reportTimings, prepareMode, vadStats
+                )
                 TranscriptionReport.appendLog(logLines, report)
                 logFile.writeText(logLines.toString(), Charsets.UTF_8)
                 terminalFile.writeText(snapshotText(terminalLines), Charsets.UTF_8)
@@ -6822,7 +6786,7 @@ class RemoteSttActivity : AppCompatActivity() {
         val reducedSamples = (originalSamples - filteredSamples).coerceAtLeast(0L)
         val reductionPercent = if (originalSamples > 0L) reducedSamples * 100.0 / originalSamples else 0.0
         val elapsed = SystemClock.elapsedRealtime() - startedAt
-        vadStats.record(readyWav.length(), filteredWav.length(), elapsed)
+        vadStats.record(readyWav.length(), filteredWav.length(), elapsed, originalSamples, filteredSamples)
         appendTerminal(
             terminalLines,
             "[${item.name}] VAD concluído: $segments segmentos; reduziu ${String.format(Locale.US, "%.2f", reducedSamples / 16000.0)}s " +
@@ -7051,6 +7015,7 @@ class RemoteSttActivity : AppCompatActivity() {
         buttonOriginalFiles?.isEnabled = notProcessing
         buttonSelectOutputFolder?.isEnabled = notProcessing
         findViewById<View>(R.id.button_select_media)?.isEnabled = notProcessing
+        batchModelsButton?.isEnabled = notProcessing
         buttonPlayPause?.isEnabled = notProcessing
         buttonSpeedDown?.isEnabled = notProcessing
         buttonSpeedUp?.isEnabled = notProcessing
@@ -8234,25 +8199,39 @@ class RemoteSttActivity : AppCompatActivity() {
     private fun buildReport(
         fileCount: Int,
         totalAudioSeconds: Double,
+        totalSentBytes: Long,
         timings: TranscriptionRunTimings,
         mode: PrepareMode,
         vadStats: VadRunStats
     ): String {
+        // Estatísticas finais iguais às do SIG Windows (item 13): bloco entre
+        // separadores com Total de arquivos/Total áudio/Tamanho total e as
+        // eficiências. Com VAD, o total de áudio é o PÓS-filtro e a linha
+        // mostra o antes -> depois ("Total áudio: 12m15s (VAD -> 10m40s)").
+        val vad = vadStats.snapshot()
+        val filteredSeconds = vad?.filteredSeconds?.takeIf { it > 0.0 }
+        val audioSeconds = filteredSeconds ?: totalAudioSeconds
         val lines = mutableListOf(
             "Servidor: ${liveRemoteConfig?.url.orEmpty()}",
-            "Formato enviado: ${mode.reportLabel}",
-            "Arquivos: $fileCount",
-            "Total de áudio enviado: ${formatSeconds(totalAudioSeconds)}s"
+            "Formato enviado: ${mode.reportLabel}"
         )
-        lines += timings.reportLines(totalAudioSeconds)
-        vadStats.snapshot()?.let { summary ->
+        lines += BatchStatsFormat.totalsLines(
+            fileCount = fileCount,
+            audioSeconds = audioSeconds,
+            sentBytes = totalSentBytes,
+            audioBeforeVadSeconds = filteredSeconds?.let { totalAudioSeconds }
+        )
+        lines += timings.reportLines(audioSeconds)
+        lines += BatchStatsFormat.SEPARATOR
+        vad?.let { summary ->
             lines += "VAD: ${selectedVadMode.label}, nível $selectedVadLevel (${summary.files} arquivo(s))"
-            lines += "Tempo de filtragem VAD: ${formatElapsedCompact(summary.elapsedMs)}"
+            lines += "Tempo de filtragem VAD: ${BatchStatsFormat.durationMs(summary.elapsedMs)}"
             lines += "Tamanho antes do VAD: ${summary.beforeBytes} bytes"
             lines += "Tamanho após o VAD: ${summary.afterBytes} bytes"
-            // Com VAD ligado, o "Total de áudio enviado" acima é o áudio
-            // SELECIONADO (antes do VAD); o servidor informa o que processou.
-            timings.serverAudioMs?.let { lines += "Áudio efetivamente processado no servidor: ${formatSeconds(it)}s" }
+            // O servidor informa o áudio que efetivamente processou (pós-VAD).
+            timings.serverAudioMs?.let {
+                lines += "Áudio efetivamente processado no servidor: ${formatSeconds(it)}s"
+            }
         }
         return lines.joinToString("\n")
     }
@@ -8522,26 +8501,47 @@ class RemoteSttActivity : AppCompatActivity() {
         val files: Int,
         val beforeBytes: Long,
         val afterBytes: Long,
-        val elapsedMs: Long
-    )
+        val elapsedMs: Long,
+        // Durações do filtro a partir das amostras (WAV 16 kHz mono): alimentam
+        // o "Total áudio (VAD -> ...)" e o "VAD — voz detectada" das estatísticas.
+        val originalMs: Long = 0L,
+        val filteredMs: Long = 0L
+    ) {
+        val originalSeconds: Double get() = originalMs / 1000.0
+        val filteredSeconds: Double get() = filteredMs / 1000.0
+    }
 
     private class VadRunStats {
         private var files = 0
         private var beforeBytes = 0L
         private var afterBytes = 0L
         private var elapsedMs = 0L
+        private var originalMs = 0L
+        private var filteredMs = 0L
 
         @Synchronized
-        fun record(before: Long, after: Long, elapsed: Long) {
+        fun record(
+            before: Long,
+            after: Long,
+            elapsed: Long,
+            originalSamples: Long = 0L,
+            filteredSamples: Long = 0L
+        ) {
             files++
             beforeBytes += before
             afterBytes += after
             elapsedMs += elapsed
+            originalMs += originalSamples * 1000L / 16_000L
+            filteredMs += filteredSamples * 1000L / 16_000L
         }
 
         @Synchronized
         fun snapshot(): VadRunSnapshot? {
-            return if (files == 0) null else VadRunSnapshot(files, beforeBytes, afterBytes, elapsedMs)
+            return if (files == 0) {
+                null
+            } else {
+                VadRunSnapshot(files, beforeBytes, afterBytes, elapsedMs, originalMs, filteredMs)
+            }
         }
     }
 

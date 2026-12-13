@@ -29,6 +29,20 @@ interface OfflineEngine {
         progress: (Int) -> Unit
     ): TranscriptionOutcome
 
+    /**
+     * Como o `transcribe` de 3 args, avisando no instante em que a primeira
+     * unidade decodificada produz texto não-vazio (1º texto/token real).
+     * O aviso dispara no máximo uma vez por chamada e somente com texto real
+     * já decodificado — progresso de bloco/janela não conta. Motores sem
+     * suporte nunca avisam; o chamador usa então o fim da passada.
+     */
+    fun transcribe(
+        source: File,
+        cancel: () -> Boolean,
+        progress: (Int) -> Unit,
+        onFirstText: () -> Unit
+    ): TranscriptionOutcome = transcribe(source, cancel, progress)
+
     /** Libera sessoes/recognizers; idempotente. */
     fun close()
 }

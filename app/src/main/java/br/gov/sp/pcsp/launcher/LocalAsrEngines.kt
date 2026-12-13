@@ -129,7 +129,7 @@ object LocalAsrEngines {
                     threads = threads.coerceIn(1, 64)
                 )
             },
-            threads = threads
+            threads = threads.coerceIn(1, 64)
         )
 
     fun createNemotron(
@@ -144,6 +144,9 @@ object LocalAsrEngines {
             LocalAsrCatalog.N560_ID -> "nemotron-560ms"
             else -> "nemotron-1120ms"
         }
+        val effectiveThreads = threads.coerceIn(
+            LocalAsrSettings.MIN_THREADS, LocalAsrSettings.MAX_THREADS
+        )
         return NemotronEngine(
             backendFactory = {
                 check(ensureSherpaRuntime(runtime)) { "JNI Sherpa indisponível para ${abi()}" }
@@ -152,11 +155,11 @@ object LocalAsrEngines {
                     decoder = blockFile(runtime, "nemotron-common", "decoder.int8.onnx"),
                     joiner = blockFile(runtime, "nemotron-common", "joiner.int8.onnx"),
                     tokens = blockFile(runtime, "nemotron-common", "tokens.txt"),
-                    threads = threads.coerceAtLeast(1)
+                    threads = effectiveThreads
                 )
             },
             chunkMs = chunkMs,
-            threads = threads,
+            threads = effectiveThreads,
             onPreview = onPreview
         )
     }
@@ -196,7 +199,9 @@ object LocalAsrEngines {
             encoderModelFile = encoderFile,
             backend = backend,
             threads = LocalAsrSettings.effectiveThreads(
-                LocalAsrCatalog.QUALCOMM_ID, backend, threads, cores
+                if (backend == "npu") LocalAsrCatalog.QUALCOMM_NPU_ID
+                else LocalAsrCatalog.QUALCOMM_CPU_ID,
+                backend, threads, cores
             ),
             htpOptions = htpOptions,
             prepareAdspPath = {
@@ -373,10 +378,11 @@ object LocalAsrEngines {
         manifest: LocalAsrManifest.Manifest
     ): Set<String> {
         val result = mutableSetOf<String>()
-        if (installer.packageInstalled("qualcomm-cpu", manifest) ||
-            installer.packageInstalled("qualcomm-npu", manifest)
-        ) {
-            result += LocalAsrCatalog.QUALCOMM_ID
+        if (installer.packageInstalled("qualcomm-cpu", manifest)) {
+            result += LocalAsrCatalog.QUALCOMM_CPU_ID
+        }
+        if (installer.packageInstalled("qualcomm-npu", manifest)) {
+            result += LocalAsrCatalog.QUALCOMM_NPU_ID
         }
         if (installer.packageInstalled("tagarela", manifest)) {
             result += LocalAsrCatalog.TAGARELA_ID

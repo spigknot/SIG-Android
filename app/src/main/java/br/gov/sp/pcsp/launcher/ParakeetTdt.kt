@@ -7,7 +7,7 @@ package br.gov.sp.pcsp.launcher
  * mesmo frame forca avanco de 1 (guarda de progresso); empate de logit fica
  * com o menor id (argmax estrito). Logits nao-finitos falham limpo.
  */
-class ParakeetTdt(private val stepper: Stepper) {
+class ParakeetTdt(private val stepper: Stepper, private val onToken: ((Int) -> Unit)? = null) {
 
     /** Tensorial real (ORT) ou roteiro de teste, abstrato neste nucleo. */
     interface Stepper {
@@ -60,6 +60,7 @@ class ParakeetTdt(private val stepper: Stepper) {
                 nonBlankNoFrame = 0
             } else {
                 tokens += Tok(predToken, t, predDur)
+                onToken?.invoke(predToken)
                 val (nextDecOut, nextH, nextC) = stepper.decoder(predToken, h, c)
                 decOut = nextDecOut
                 h = nextH

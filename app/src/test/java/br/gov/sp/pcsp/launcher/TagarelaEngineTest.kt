@@ -120,6 +120,29 @@ class TagarelaEngineTest {
     }
 
     @Test
+    fun engine_onFirstText_onceWhenWordsActuallyDecoded() {
+        val dir = Files.createTempDirectory("asr-tag").toFile()
+        // 65 s = 3 núcleos. O último não deve gerar uma segunda notificação. Bloco 1 decodifica palavra fora do proprio nucleo
+        // (30,5 s cai no nucleo seguinte): nada e acumulado, sem sinal.
+        // Bloco 2 decodifica "final" no nucleo dele: 1o texto real, 1 sinal.
+        val wav = longWav(dir, seconds = 65)
+        val backend = ScriptedBackend(
+            listOf(
+                TagarelaEngine.DecodedBlock(listOf("fora" to 30.5f), "fora"),
+                TagarelaEngine.DecodedBlock(listOf("final" to 5.0f), "final")
+            )
+        )
+        val engine = TagarelaEngine(backendFactory = { backend }, threads = 4)
+        val signals = mutableListOf<Int>()
+        val result = engine.transcribe(wav, { false }, { }) { signals += backend.calls }
+        assertEquals(TranscriptionOutcome.Status.SUCCESS, result.status)
+        assertEquals("final", result.text)
+        assertEquals(listOf(2), signals)
+        assertEquals(3, backend.calls)
+        engine.close()
+    }
+
+    @Test
     fun engine_cancelMidway_returnsCancelledNoText() {
         val dir = Files.createTempDirectory("asr-tag").toFile()
         val wav = File(dir, "long.wav")

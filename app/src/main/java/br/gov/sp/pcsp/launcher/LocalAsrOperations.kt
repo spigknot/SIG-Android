@@ -58,7 +58,7 @@ class LocalAsrOperations(
     fun publishProgress(key: String, file: String, bytes: Long, size: Long, total: Long, expected: Long) {
         synchronized(listeners) {
             if (states[key] != "DOWNLOADING" || expected <= 0) return
-            val label = "$file · $bytes/$size B · $total/$expected B"
+            val label = DownloadSizeFormat.rotuloProgresso(file, total, expected)
             transfers[key] = Progress(label, (100.0 * total / expected).toInt().coerceIn(0, 100))
             setState("progress:$key", label)
         }

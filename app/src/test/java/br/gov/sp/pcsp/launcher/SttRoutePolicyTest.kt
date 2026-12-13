@@ -99,13 +99,18 @@ class SttRoutePolicyTest {
     @Test
     fun afterInstallAll_onlyTwoOfflineAndThreeOnline() {
         val installed = setOf(
-            "local.qualcomm", "local.tagarela",
+            "local.qualcomm-cpu", "local.qualcomm-npu", "local.tagarela",
             "local.n320", "local.n560", "local.n1120"
         )
         val offline = SttRoutePolicy.eligibleOffline(installed)
         val online = SttRoutePolicy.eligibleOnline(installed)
-        assertEquals(2, offline.size)
+        assertEquals(3, offline.size)
         assertEquals(3, online.size)
+        // Ordem da matriz pós-separação: Parakeet CPU, Parakeet NPU, TAGARELA.
+        assertEquals(
+            listOf("local.qualcomm-cpu", "local.qualcomm-npu", "local.tagarela"),
+            offline.map { it.id }
+        )
     }
 
     @Test
@@ -120,7 +125,6 @@ class SttRoutePolicyTest {
         val wrongAbi = SttRoutePolicy.quickInstalledModelIds(
             abi = "arm64-v8a",
             sherpaRuntimeReady = false,
-            qualcommBackend = "cpu",
             installedBlocks = setOf("sherpa-runtime-x86_64", "tagarela")
         )
         assertTrue(wrongAbi.isEmpty())
@@ -129,7 +133,6 @@ class SttRoutePolicyTest {
         val missingRuntime = SttRoutePolicy.quickInstalledModelIds(
             abi = "arm64-v8a",
             sherpaRuntimeReady = false,
-            qualcommBackend = "cpu",
             installedBlocks = setOf("nemotron-560ms")
         )
         assertTrue(missingRuntime.isEmpty())
@@ -138,61 +141,47 @@ class SttRoutePolicyTest {
         val tagarela = SttRoutePolicy.quickInstalledModelIds(
             abi = "arm64-v8a",
             sherpaRuntimeReady = true,
-            qualcommBackend = "cpu",
             installedBlocks = setOf("sherpa-runtime-arm64-v8a", "tagarela")
         )
         assertEquals(setOf("local.tagarela"), tagarela)
 
-        // Qualcomm entra com common + bloco do backend escolhido (catalogo: qualcomm-cpu/npu).
+        // Pos-separacao: cada variante instalada certifica o seu proprio ID,
+        // independente de qualquer backend escolhido (nao ha mais essa nocao).
         val cpuOnly = SttRoutePolicy.quickInstalledModelIds(
             abi = "arm64-v8a",
             sherpaRuntimeReady = false,
-            qualcommBackend = "cpu",
             installedBlocks = setOf("qualcomm-common", "qualcomm-cpu")
         )
-        assertEquals(setOf("local.qualcomm"), cpuOnly)
+        assertEquals(setOf("local.qualcomm-cpu"), cpuOnly)
 
         val npuOnly = SttRoutePolicy.quickInstalledModelIds(
             abi = "arm64-v8a",
             sherpaRuntimeReady = false,
-            qualcommBackend = "npu",
             installedBlocks = setOf("qualcomm-common", "qualcomm-npu")
         )
-        assertEquals(setOf("local.qualcomm"), npuOnly)
+        assertEquals(setOf("local.qualcomm-npu"), npuOnly)
 
-        // Sem nenhum backend instalado, common sozinho nao certifica Qualcomm.
-        val commonOnlyCpu = SttRoutePolicy.quickInstalledModelIds(
+        val both = SttRoutePolicy.quickInstalledModelIds(
             abi = "arm64-v8a",
             sherpaRuntimeReady = false,
-            qualcommBackend = "cpu",
+            installedBlocks = setOf("qualcomm-common", "qualcomm-cpu", "qualcomm-npu")
+        )
+        assertEquals(setOf("local.qualcomm-cpu", "local.qualcomm-npu"), both)
+
+        val commonOnly = SttRoutePolicy.quickInstalledModelIds(
+            abi = "arm64-v8a",
+            sherpaRuntimeReady = false,
             installedBlocks = setOf("qualcomm-common")
         )
-        assertTrue(commonOnlyCpu.isEmpty())
+        assertTrue(commonOnly.isEmpty())
 
-        val commonOnlyNpu = SttRoutePolicy.quickInstalledModelIds(
+        // Sem o common, nenhuma variante conta.
+        val noCommon = SttRoutePolicy.quickInstalledModelIds(
             abi = "arm64-v8a",
             sherpaRuntimeReady = false,
-            qualcommBackend = "npu",
-            installedBlocks = setOf("qualcomm-common")
+            installedBlocks = setOf("qualcomm-cpu", "qualcomm-npu")
         )
-        assertTrue(commonOnlyNpu.isEmpty())
-
-        // Sem troca: backend escolhido diferente do instalado nao conta.
-        val cpuSelectedNpuOnly = SttRoutePolicy.quickInstalledModelIds(
-            abi = "arm64-v8a",
-            sherpaRuntimeReady = false,
-            qualcommBackend = "cpu",
-            installedBlocks = setOf("qualcomm-common", "qualcomm-npu")
-        )
-        assertTrue(cpuSelectedNpuOnly.isEmpty())
-
-        val npuSelectedCpuOnly = SttRoutePolicy.quickInstalledModelIds(
-            abi = "arm64-v8a",
-            sherpaRuntimeReady = false,
-            qualcommBackend = "npu",
-            installedBlocks = setOf("qualcomm-common", "qualcomm-cpu")
-        )
-        assertTrue(npuSelectedCpuOnly.isEmpty())
+        assertTrue(noCommon.isEmpty())
     }
 
     @Test
@@ -213,6 +202,8 @@ class SttRoutePolicyTest {
     @Test
     fun noLocalDependsOnHealth() {
         assertFalse(SttRoutePolicy.localRequiresHealth("local.qualcomm"))
+        assertFalse(SttRoutePolicy.localRequiresHealth("local.qualcomm-cpu"))
+        assertFalse(SttRoutePolicy.localRequiresHealth("local.qualcomm-npu"))
         assertFalse(SttRoutePolicy.localRequiresHealth("local.n560"))
     }
 }
