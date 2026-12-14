@@ -144,8 +144,8 @@ android {
         }
         minSdk 24
         targetSdk 35
-        versionCode 83
-        versionName "1.520"
+        versionCode 84
+        versionName "1.521"
         // R6/VACINA: teste instrumentado de contrato de locks (ANR).
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
