@@ -1760,6 +1760,7 @@ class RemoteSttActivity : AppCompatActivity() {
         val cpuThreads: Int = LocalAsrSettings.qualcommThreadsFor("cpu"),
         val npuThreads: Int = LocalAsrSettings.qualcommThreadsFor("npu"),
         val tagThreads: Int = LocalAsrSettings.tagarelaThreads(),
+        val parakeetPtBr30sThreads: Int = LocalAsrSettings.parakeetPtBr30sThreads(),
         val cores: Int = LocalAsrSettings.cores()
     )
     private var whiteLocalOptions: LocalOptions? = null
@@ -5310,6 +5311,13 @@ class RemoteSttActivity : AppCompatActivity() {
             installedBlocks += "qualcomm-npu"
         }
         if (marker("tagarela", "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt")) installedBlocks += "tagarela"
+        if (marker(
+                "parakeet-ptbr-30s", "nemo128.onnx", "encoder-model.int8.onnx",
+                "decoder_joint-model.int8.onnx", "vocab.txt", "config.json"
+            )
+        ) {
+            installedBlocks += "parakeet-ptbr-30s"
+        }
         if (marker("nemotron-common", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt")) installedBlocks += "nemotron-common"
         if (marker("nemotron-320ms", "encoder.int8.onnx")) installedBlocks += "nemotron-320ms"
         if (marker("nemotron-560ms", "encoder.int8.onnx")) installedBlocks += "nemotron-560ms"
@@ -5838,13 +5846,15 @@ class RemoteSttActivity : AppCompatActivity() {
             LocalAsrCatalog.QUALCOMM_NPU_ID -> "qualcomm-npu"
             LocalAsrCatalog.QUALCOMM_ID -> "qualcomm-${options.backend}"
             LocalAsrCatalog.TAGARELA_ID -> "tagarela"
+            LocalAsrCatalog.PARAKEET_PTBR_30S_ID -> "parakeet-ptbr-30s"
             else -> error("Modelo offline desconhecido: $modelId")
         }
         check(LocalAsrHost.installer(app).packageInstalled(packageId, LocalAsrHost.manifest(app))) {
             "Pacote indisponível: $packageId. Instale ou repare o modelo selecionado."
         }
         val runtime = LocalAsrHost.runtime(app)
-        return if (LocalAsrCatalog.isQualcomm(modelId)) {
+        return when {
+        LocalAsrCatalog.isQualcomm(modelId) -> {
             val threads = when (qualcommBackend) {
                 "npu" -> options.npuThreads
                 "cpu" -> options.cpuThreads
@@ -5853,7 +5863,13 @@ class RemoteSttActivity : AppCompatActivity() {
             LocalAsrEngines.createQualcomm(
                 app, runtime, qualcommBackend, threads, cores = options.cores
             )
-        } else LocalAsrEngines.createTagarela(runtime, options.tagThreads)
+        }
+        modelId == LocalAsrCatalog.PARAKEET_PTBR_30S_ID ->
+            LocalAsrEngines.createParakeetPtBr30s(
+                app, runtime, options.parakeetPtBr30sThreads
+            )
+        else -> LocalAsrEngines.createTagarela(runtime, options.tagThreads)
+    }
     }
 
     private fun supportsBatchZip(config: TranscriptionModelStore.Config): Boolean =

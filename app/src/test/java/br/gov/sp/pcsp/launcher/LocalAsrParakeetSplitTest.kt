@@ -21,7 +21,10 @@ class LocalAsrParakeetSplitTest {
             LocalAsrCatalog.titleFor(LocalAsrCatalog.QUALCOMM_NPU_ID)
         )
         assertEquals(
-            listOf("local.qualcomm-cpu", "local.qualcomm-npu", "local.tagarela"),
+            listOf(
+                "local.qualcomm-cpu", "local.qualcomm-npu", "local.tagarela",
+                "local.parakeet-ptbr-30s"
+            ),
             LocalAsrCatalog.OFFLINE_IDS
         )
         assertTrue(LocalAsrCatalog.isQualcomm("local.qualcomm-cpu"))

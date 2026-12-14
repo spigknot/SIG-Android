@@ -46,7 +46,38 @@ function New-FakeWorld {
                 $hex = ([System.BitConverter]::ToString($sha.Hash) -replace '-', '').ToLowerInvariant()
             } finally { $fs.Dispose(); $sha.Dispose() }
             if ($state.corruptStored) { $hex = '0' * 64 }
-            $state.store[$key] = @{ bytes = (Get-Item $path).Length; sha256 = $hex }
+            $entry = @{ bytes = (Get-Item $path).Length; sha256 = $hex; json = $null }
+            if ($key -like '*/manifest.json') {
+                $entry.json = (Get-Content -Raw -Encoding UTF8 $path | ConvertFrom-Json)
+            }
+            $state.store[$key] = $entry
+            return $true
+        }.GetNewClosure()
+        GetJson = {
+            param($key)
+            if (-not $state.store.ContainsKey($key)) { throw "objeto ausente: $key" }
+            return $state.store[$key].json
+        }.GetNewClosure()
+        PutManifest = {
+            param($key, $path)
+            $state.calls += "PUT $key"
+            if ($key -notlike '*/manifest.json') { throw "PutManifest fora do manifesto: $key" }
+            if (-not $state.store.ContainsKey($key)) { throw "manifesto remoto ausente: $key" }
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $fs = [System.IO.File]::OpenRead($path)
+            try {
+                $buf = New-Object byte[] (8 * 1MB)
+                while (($readNow = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
+                    $sha.TransformBlock($buf, 0, $readNow, $null, 0) | Out-Null
+                }
+                $sha.TransformFinalBlock($buf, 0, 0) | Out-Null
+                $hex = ([System.BitConverter]::ToString($sha.Hash) -replace '-', '').ToLowerInvariant()
+            } finally { $fs.Dispose(); $sha.Dispose() }
+            $state.store[$key] = @{
+                bytes = (Get-Item $path).Length
+                sha256 = $hex
+                json = (Get-Content -Raw -Encoding UTF8 $path | ConvertFrom-Json)
+            }
             return $true
         }.GetNewClosure()
         GetPublicSha256 = {
@@ -231,5 +262,59 @@ exit 0
         $src = Get-Content $publisher -Raw
         $count = ([regex]::Matches($src, 'SIG-Android-Publisher/1\.0')).Count
         Assert-True ($count -ge 2) "User-Agent identificado nas duas leituras publicas (GET e Range), achou=$count"
+    }
+
+    It 'manifesto existente e aditivo e atualizado por ultimo sem reescrever payloads' {
+        $w = New-FakeWorld; $t = New-TinyCatalog
+        $first = Publish-Inventory $t.catalog $w.client $t.origins 'sig-android' 'models/asr-local/v1/'
+        Assert-Equal $first.manifestAction 'created' 'primeiro manifesto criado'
+        $w.state.calls = @()
+        $dir = Join-Path $env:TEMP ("asr-pub-add-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        $p3 = Join-Path $dir 'b.bin'
+        [System.IO.File]::WriteAllText($p3, 'conteudo-b')
+        $t.catalog.files += [pscustomobject][ordered]@{
+            id = 'y/b.bin'; key = 'y/b.bin'; role = 'encoder'
+            bytes = (Get-Item $p3).Length; sha256 = (Get-FileSha256Streaming $p3)
+        }
+        $t.catalog.packages += [pscustomobject][ordered]@{
+            id = 'p2'; backend = 'fake'; fileIds = @('y/b.bin'); requires = @()
+        }
+        $t.origins['y/b.bin'] = $p3
+        $mb = Get-ManifestBytes $t.catalog
+        $t.catalog.manifestSha256 = Get-ObjectSha256Hex $mb
+        $second = Publish-Inventory $t.catalog $w.client $t.origins 'sig-android' 'models/asr-local/v1/'
+        Assert-Equal $second.manifestAction 'updated-additive' 'manifesto aditivo atualizado'
+        Assert-True ($second.skipped -contains 'x/a.bin') 'payload antigo reutilizado'
+        Assert-True ($second.skipped -contains 'qualcomm/cpu/encoder.data') 'payload antigo reutilizado (2)'
+        Assert-True (-not ($w.state.calls -contains 'PUT models/asr-local/v1/x/a.bin')) 'payload antigo nao reescrito'
+        $puts = @($w.state.calls | Where-Object { $_ -like 'PUT *' })
+        Assert-Equal $puts[-1] 'PUT models/asr-local/v1/manifest.json' 'manifesto por ultimo'
+    }
+
+    It 'manifesto aditivo recusa payload removido sem PUT' {
+        $w = New-FakeWorld; $t = New-TinyCatalog
+        $null = Publish-Inventory $t.catalog $w.client $t.origins 'sig-android' 'models/asr-local/v1/'
+        $w.state.calls = @()
+        $t.catalog.files = @($t.catalog.files | Where-Object { $_.key -ne 'x/a.bin' })
+        $mb = Get-ManifestBytes $t.catalog
+        $t.catalog.manifestSha256 = Get-ObjectSha256Hex $mb
+        $threw = $false
+        try { Publish-Inventory $t.catalog $w.client $t.origins 'sig-android' 'models/asr-local/v1/' | Out-Null } catch { $threw = $true }
+        Assert-True $threw 'remocao de payload deveria recusar'
+        Assert-True (-not ($w.state.calls -contains 'PUT models/asr-local/v1/manifest.json')) 'manifesto nao pode ser gravado'
+    }
+
+    It 'manifesto aditivo recusa pacote removido sem PUT' {
+        $w = New-FakeWorld; $t = New-TinyCatalog
+        $null = Publish-Inventory $t.catalog $w.client $t.origins 'sig-android' 'models/asr-local/v1/'
+        $w.state.calls = @()
+        $t.catalog.packages = @($t.catalog.packages | Where-Object { $_.id -ne 'p1' })
+        $mb = Get-ManifestBytes $t.catalog
+        $t.catalog.manifestSha256 = Get-ObjectSha256Hex $mb
+        $threw = $false
+        try { Publish-Inventory $t.catalog $w.client $t.origins 'sig-android' 'models/asr-local/v1/' | Out-Null } catch { $threw = $true }
+        Assert-True $threw 'remocao de pacote deveria recusar'
+        Assert-True (-not ($w.state.calls -contains 'PUT models/asr-local/v1/manifest.json')) 'manifesto nao pode ser gravado'
     }
 }

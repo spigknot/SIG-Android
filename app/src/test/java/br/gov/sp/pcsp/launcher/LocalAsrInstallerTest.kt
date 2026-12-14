@@ -112,6 +112,10 @@ class LocalAsrInstallerTest {
             installer.blockIdForKey("qualcomm/npu/sm8850-htp-v81/encoder_ctx.onnx")
         )
         assertEquals("tagarela", installer.blockIdForKey("tagarela/int8/encoder.int8.onnx"))
+        assertEquals(
+            "parakeet-ptbr-30s",
+            installer.blockIdForKey("parakeet-ptbr-30s/int8/nemo128.onnx")
+        )
         assertEquals("nemotron-common", installer.blockIdForKey("nemotron/common/tokens.txt"))
         assertEquals("nemotron-560ms", installer.blockIdForKey("nemotron/560ms/encoder.int8.onnx"))
         assertEquals(

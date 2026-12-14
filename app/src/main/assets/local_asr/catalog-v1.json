@@ -27,6 +27,13 @@
       "sha256": "68ab15501d02eef311f809afa9a824852cd6a6ee2419f0be1e914107a69662b2"
     },
     {
+      "id": "licenses/parakeet-ptbr-30s/NOTICE.txt",
+      "key": "licenses/parakeet-ptbr-30s/NOTICE.txt",
+      "role": "license",
+      "bytes": 1221,
+      "sha256": "a8527657dd1c05b30f060b20cbf4e5c0ad6ddeeca570f58700adb15bb87ba5bc"
+    },
+    {
       "id": "licenses/qualcomm/NOTICE.txt",
       "key": "licenses/qualcomm/NOTICE.txt",
       "role": "license",
@@ -88,6 +95,41 @@
       "role": "tokens",
       "bytes": 131440,
       "sha256": "729cc103155bafa785f9cd45746cd41cabe97eab7182fc04d594129587958f8a"
+    },
+    {
+      "id": "parakeet-ptbr-30s/int8/config.json",
+      "key": "parakeet-ptbr-30s/int8/config.json",
+      "role": "config",
+      "bytes": 91,
+      "sha256": "6a2577a06b9de8dc201d08722d2fe8b27c5ba13cd5386ed3cf1edaa8807e7102"
+    },
+    {
+      "id": "parakeet-ptbr-30s/int8/decoder_joint-model.int8.onnx",
+      "key": "parakeet-ptbr-30s/int8/decoder_joint-model.int8.onnx",
+      "role": "decoder-joint",
+      "bytes": 18309430,
+      "sha256": "c6ff05fd0e7babc0fce036421d3cc7f979cb2e64e3a7afcab95b29b39bc03c5d"
+    },
+    {
+      "id": "parakeet-ptbr-30s/int8/encoder-model.int8.onnx",
+      "key": "parakeet-ptbr-30s/int8/encoder-model.int8.onnx",
+      "role": "encoder",
+      "bytes": 654315598,
+      "sha256": "2c5ebaa2c0a67ef05cc20e794a0d61006d4733054d1f469b42c2a9aad0e40710"
+    },
+    {
+      "id": "parakeet-ptbr-30s/int8/nemo128.onnx",
+      "key": "parakeet-ptbr-30s/int8/nemo128.onnx",
+      "role": "preprocessor",
+      "bytes": 139764,
+      "sha256": "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"
+    },
+    {
+      "id": "parakeet-ptbr-30s/int8/vocab.txt",
+      "key": "parakeet-ptbr-30s/int8/vocab.txt",
+      "role": "tokenizer",
+      "bytes": 93939,
+      "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"
     },
     {
       "id": "qualcomm/common/decoder.data",
@@ -254,6 +296,18 @@
       ]
     },
     {
+      "id": "parakeet-ptbr-30s",
+      "backend": "ort-tdt-cpu",
+      "fileIds": [
+        "parakeet-ptbr-30s/int8/encoder-model.int8.onnx",
+        "parakeet-ptbr-30s/int8/decoder_joint-model.int8.onnx",
+        "parakeet-ptbr-30s/int8/nemo128.onnx",
+        "parakeet-ptbr-30s/int8/vocab.txt",
+        "parakeet-ptbr-30s/int8/config.json"
+      ],
+      "requires": []
+    },
+    {
       "id": "nemotron-320ms",
       "backend": "sherpa-streaming",
       "fileIds": [
@@ -330,6 +384,11 @@
       "noticeKey": "licenses/tagarela/NOTICE.txt"
     },
     {
+      "id": "parakeet-ptbr-30s",
+      "license": "CC-BY-4.0",
+      "noticeKey": "licenses/parakeet-ptbr-30s/NOTICE.txt"
+    },
+    {
       "id": "nemotron",
       "license": "NVIDIA Open Model License",
       "noticeKey": "licenses/nemotron/NOTICE.txt"
@@ -345,5 +404,5 @@
       "noticeKey": "licenses/benchmark/NOTICE.txt"
     }
   ],
-  "manifestSha256": "f32923d6241082fef1790606458cb52ad52358922ca034e758a6beaf83ce5c8e"
+  "manifestSha256": "db8a020b2893f27dc955ae4eb4019285aaa870e0cf7e4596275f21ecf6f27df1"
 }

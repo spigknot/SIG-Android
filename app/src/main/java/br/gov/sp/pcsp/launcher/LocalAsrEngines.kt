@@ -132,6 +132,33 @@ object LocalAsrEngines {
             threads = threads.coerceIn(1, 64)
         )
 
+    fun createParakeetPtBr30s(
+        context: Context,
+        runtime: LocalAsrRuntime,
+        threads: Int,
+        graph: Map<String, File>? = null
+    ): ParakeetOnnxTdtEngine {
+        // ORT antes da primeira classe ai.onnxruntime; o pacote nativo nao muda.
+        NativeDependencyManager.loadOrtRuntime(context).getOrThrow()
+        val dir = graph?.get("parakeet-ptbr-30s")
+            ?: runtime.installedBlockDir("parakeet-ptbr-30s")
+        val effectiveThreads = threads.coerceIn(
+            LocalAsrSettings.MIN_THREADS, LocalAsrSettings.MAX_THREADS
+        )
+        return ParakeetOnnxTdtEngine(
+            backendFactory = {
+                ParakeetOnnxTdtEngine.ortBackend(
+                    nemo = File(dir, "nemo128.onnx"),
+                    encoder = File(dir, "encoder-model.int8.onnx"),
+                    decoderJoint = File(dir, "decoder_joint-model.int8.onnx"),
+                    vocab = File(dir, "vocab.txt"),
+                    threads = effectiveThreads
+                )
+            },
+            threads = effectiveThreads
+        )
+    }
+
     fun createNemotron(
         runtime: LocalAsrRuntime,
         modelId: String,
@@ -236,6 +263,19 @@ object LocalAsrEngines {
                 } finally {
                     try { engine.close() } finally { wav.delete() }
                 }
+            } else if (id == "parakeet-ptbr-30s") {
+                val engine = createParakeetPtBr30s(context, runtime, 2, graph = graph)
+                val wav = File.createTempFile("asr-smoke-", ".wav", context.cacheDir)
+                try {
+                    LocalAsrPcm.writeWav16Mono(wav, ShortArray(16000))
+                    val result = engine.transcribe(wav, { false }) { }
+                    result.status in setOf(
+                        TranscriptionOutcome.Status.SUCCESS,
+                        TranscriptionOutcome.Status.NO_SPEECH
+                    )
+                } finally {
+                    try { engine.close() } finally { wav.delete() }
+                }
             } else {
                 val runtimeId = "sherpa-runtime-${abi()}"
                 val dir = graph.getValue(runtimeId)
@@ -319,6 +359,23 @@ object LocalAsrEngines {
                         backend.closeAll()
                     }
                 }
+                blockId == "parakeet-ptbr-30s" -> {
+                    val engine = createParakeetPtBr30s(
+                        context, runtime, 2,
+                        graph = mapOf("parakeet-ptbr-30s" to stagingDir)
+                    )
+                    val wav = File.createTempFile("asr-block-", ".wav", context.cacheDir)
+                    try {
+                        LocalAsrPcm.writeWav16Mono(wav, ShortArray(16000))
+                        val result = engine.transcribe(wav, { false }) { }
+                        result.status in setOf(
+                            TranscriptionOutcome.Status.SUCCESS,
+                            TranscriptionOutcome.Status.NO_SPEECH
+                        )
+                    } finally {
+                        try { engine.close() } finally { wav.delete() }
+                    }
+                }
                 blockId == "qualcomm-common" -> {
                     val env = OrtEnvironment.getEnvironment()
                     listOf("decoder.onnx", "joint.onnx").forEach { name ->
@@ -387,6 +444,9 @@ object LocalAsrEngines {
         if (installer.packageInstalledQuick("tagarela", manifest)) {
             result += LocalAsrCatalog.TAGARELA_ID
         }
+        if (installer.packageInstalledQuick("parakeet-ptbr-30s", manifest)) {
+            result += LocalAsrCatalog.PARAKEET_PTBR_30S_ID
+        }
         if (installer.packageInstalledQuick("nemotron-320ms", manifest)) result += LocalAsrCatalog.N320_ID
         if (installer.packageInstalledQuick("nemotron-560ms", manifest)) result += LocalAsrCatalog.N560_ID
         if (installer.packageInstalledQuick("nemotron-1120ms", manifest)) result += LocalAsrCatalog.N1120_ID
@@ -408,6 +468,9 @@ object LocalAsrEngines {
         }
         if (installer.packageInstalled("tagarela", manifest)) {
             result += LocalAsrCatalog.TAGARELA_ID
+        }
+        if (installer.packageInstalled("parakeet-ptbr-30s", manifest)) {
+            result += LocalAsrCatalog.PARAKEET_PTBR_30S_ID
         }
         if (installer.packageInstalled("nemotron-320ms", manifest)) result += LocalAsrCatalog.N320_ID
         if (installer.packageInstalled("nemotron-560ms", manifest)) result += LocalAsrCatalog.N560_ID

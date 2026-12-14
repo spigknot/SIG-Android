@@ -5,6 +5,7 @@ cc497fe8f033b52b3b8b00a7669e9661435432f9d4cd43f7ed24400c01507a93  hymt2/Hy-MT2-1
 8cdb920d51fc1db93b3ec45c0ff9e9b32998630cd9407e29339837064161c37b  asr-local/v1/benchmark/bench_10s.wav
 6e315543137bb45efe3b00e2debbd732befb83f549b9b2c7985bee767621eac0  asr-local/v1/licenses/benchmark/NOTICE.txt
 68ab15501d02eef311f809afa9a824852cd6a6ee2419f0be1e914107a69662b2  asr-local/v1/licenses/nemotron/NOTICE.txt
+a8527657dd1c05b30f060b20cbf4e5c0ad6ddeeca570f58700adb15bb87ba5bc  asr-local/v1/licenses/parakeet-ptbr-30s/NOTICE.txt
 9c4cde1daf366418a1425e7ef0de5b21597a44d829b47043da04952fd7ff84dc  asr-local/v1/licenses/qualcomm/NOTICE.txt
 9acc5f72e8e3c57644db045726a4592d5297b3bf660112535c8f160fc9b80df2  asr-local/v1/licenses/sherpa-onnx/NOTICE.txt
 16297622c3ddc4adb53a1f860b4c2650abb95b8364272457cae9f7ad41c55d6b  asr-local/v1/licenses/tagarela/NOTICE.txt
@@ -14,6 +15,11 @@ f79c3fcc149f268b54b7d5754bdc2ba5c47c16b1fc70d15728a56f6efbf60ca5  asr-local/v1/n
 19f9c98fc6d0a2c33a65a43b36fdb2e914c26c0aa9764be3aebc502a1e982fb0  asr-local/v1/nemotron/common/decoder.int8.onnx
 4101c7c679a0bc30483794b27a059e34e79232aa2068d78d51231a22c8b0d7ce  asr-local/v1/nemotron/common/joiner.int8.onnx
 729cc103155bafa785f9cd45746cd41cabe97eab7182fc04d594129587958f8a  asr-local/v1/nemotron/common/tokens.txt
+6a2577a06b9de8dc201d08722d2fe8b27c5ba13cd5386ed3cf1edaa8807e7102  asr-local/v1/parakeet-ptbr-30s/int8/config.json
+c6ff05fd0e7babc0fce036421d3cc7f979cb2e64e3a7afcab95b29b39bc03c5d  asr-local/v1/parakeet-ptbr-30s/int8/decoder_joint-model.int8.onnx
+2c5ebaa2c0a67ef05cc20e794a0d61006d4733054d1f469b42c2a9aad0e40710  asr-local/v1/parakeet-ptbr-30s/int8/encoder-model.int8.onnx
+a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f  asr-local/v1/parakeet-ptbr-30s/int8/nemo128.onnx
+d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d  asr-local/v1/parakeet-ptbr-30s/int8/vocab.txt
 b85453f6a1bdae960f6cd9c0b361f3f5ef6b768a6db18f0b2423ca699983afc1  asr-local/v1/qualcomm/common/decoder.data
 4c64331c9a78a0c8bbf1437e37d49f97d52645da2e659f97f2beab9a9b945aad  asr-local/v1/qualcomm/common/decoder.onnx
 12b39eada4d0778936724fcdbf8a2948fef38d09fad5a99eda668adb449cb6fc  asr-local/v1/qualcomm/common/especiais.txt

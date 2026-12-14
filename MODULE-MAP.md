@@ -260,6 +260,7 @@ também é bloqueado.
 | `ParakeetStitch.kt` | Janelas K1 (passo/contextos/fronteiras) + costura W2 por palavra com normalização N3; sem segunda passada. |
 | `QualcommParakeetEngine.kt` | Qualcomm CPU/HTP por janelas K1+W2: encoder por caminho, threads na CPU (auxiliar no NPU), tensores fechados por passo. |
 | `TagarelaEngine.kt` | TAGARELA Sherpa CPU em blocos ≤30 s com contexto de 1 s e corte no silêncio; palavras por timestamp ao núcleo dono, sem carregar o áudio inteiro. |
+| `ParakeetOnnxTdtEngine.kt` | Parakeet TDT v3 PT-BR 30s (onnx-asr INT8) em ORT CPU: `nemo128` + encoder + `decoder_joint` fundido, blocos ≤30 s por `TagarelaBlocks`, palavras por frame absoluto de 80 ms; loop TDT puro em `ParakeetTdt`. |
 | `NemotronEngine.kt` | Nemotron online isolado: `/32768f`, dreno sem polling, `pt-BR` todo stream, final nativo único e reset só do stream. |
 | `LocalAsrLiveSession.kt` | Sessão ao vivo local: produtor sem inferência, fila limitada com spool em disco, pausa sem contar fala e final nativo único no stop. |
 | `WhisperNative.kt` | Ponte JNI do Whisper (load/transcribe/cancel). |

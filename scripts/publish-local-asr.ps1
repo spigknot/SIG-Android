@@ -80,6 +80,13 @@ function Get-OriginMap {
         'tagarela/int8/decoder.int8.onnx' = 'E:/SIG2/BENCH-PC/t01/models/parakeet-tagarela-int8/decoder.int8.onnx'
         'tagarela/int8/joiner.int8.onnx' = 'E:/SIG2/BENCH-PC/t01/models/parakeet-tagarela-int8/joiner.int8.onnx'
         'tagarela/int8/tokens.txt' = 'E:/SIG2/BENCH-PC/t01/models/parakeet-tagarela-int8/tokens.txt'
+        # Parakeet PT-BR 30s: origens preservadas na pasta da rodada Android
+        # (nao compartilhadas com a rodada Windows).
+        'parakeet-ptbr-30s/int8/encoder-model.int8.onnx' = 'E:/SIG2/SIG-ANDROID-PARAKEET-PTBR-30S/t01/origem/encoder-model.int8.onnx'
+        'parakeet-ptbr-30s/int8/decoder_joint-model.int8.onnx' = 'E:/SIG2/SIG-ANDROID-PARAKEET-PTBR-30S/t01/origem/decoder_joint-model.int8.onnx'
+        'parakeet-ptbr-30s/int8/nemo128.onnx' = 'E:/SIG2/SIG-ANDROID-PARAKEET-PTBR-30S/t01/origem/nemo128.onnx'
+        'parakeet-ptbr-30s/int8/vocab.txt' = 'E:/SIG2/SIG-ANDROID-PARAKEET-PTBR-30S/t01/origem/vocab.txt'
+        'parakeet-ptbr-30s/int8/config.json' = 'E:/SIG2/SIG-ANDROID-PARAKEET-PTBR-30S/t01/origem/config.json'
         'nemotron/common/decoder.int8.onnx' = 'E:/SIG2/BENCH-PC/t01/models/nemotron-320ms-int8/decoder.int8.onnx'
         'nemotron/common/joiner.int8.onnx' = 'E:/SIG2/BENCH-PC/t01/models/nemotron-320ms-int8/joiner.int8.onnx'
         'nemotron/common/tokens.txt' = 'E:/SIG2/BENCH-PC/t01/models/nemotron-320ms-int8/tokens.txt'
@@ -89,7 +96,7 @@ function Get-OriginMap {
         'runtime/sherpa-onnx/2.0.4/arm64-v8a/libsherpa-onnx-jni.so' = "$prep/runtime/arm64-v8a/libsherpa-onnx-jni.so"
         'runtime/sherpa-onnx/2.0.4/x86_64/libsherpa-onnx-jni.so' = "$prep/runtime/x86_64/libsherpa-onnx-jni.so"
     }
-    foreach ($id in @('qualcomm', 'tagarela', 'nemotron', 'sherpa-onnx', 'benchmark')) {
+    foreach ($id in @('qualcomm', 'tagarela', 'parakeet-ptbr-30s', 'nemotron', 'sherpa-onnx', 'benchmark')) {
         $map["licenses/$id/NOTICE.txt"] = Join-Path $RepoRoot "docs/local-asr/notices/$id.txt"
     }
     return $map
@@ -213,6 +220,75 @@ function Test-CredentialFile {
     return $cfg
 }
 
+function Test-AdditiveManifest {
+    # Atualizacao controlada do manifesto: o catalogo novo precisa ser um
+    # SUPERCONJUNTO estrito do remoto. Payload/pacote/atribuicao/benchmark
+    # existente que suma ou mude de bytes/SHA recusa a atualizacao. So o
+    # manifesto pode ser substituido; objetos de payload continuam imutaveis.
+    param(
+        [Parameter(Mandatory=$true)]$Remote,
+        [Parameter(Mandatory=$true)]$Catalog
+    )
+    if ($null -eq $Remote) { throw 'Manifesto remoto ilegivel para atualizacao aditiva' }
+    $newFiles = @{}
+    foreach ($f in $Catalog.files) { $newFiles[[string]$f.key] = $f }
+    if ($null -ne $Remote.files) {
+        foreach ($rf in $Remote.files) {
+            $key = [string]$rf.key
+            if (-not $newFiles.ContainsKey($key)) {
+                throw "Atualizacao nao aditiva: payload removido do manifesto: $key"
+            }
+            $nf = $newFiles[$key]
+            if ([long]$nf.bytes -ne [long]$rf.bytes -or [string]$nf.sha256 -ne [string]$rf.sha256) {
+                throw "Atualizacao nao aditiva: payload alterado no manifesto: $key"
+            }
+        }
+    }
+    $newPackages = @{}
+    foreach ($p in $Catalog.packages) { $newPackages[[string]$p.id] = $p }
+    if ($null -ne $Remote.packages) {
+        foreach ($rp in $Remote.packages) {
+            $id = [string]$rp.id
+            if (-not $newPackages.ContainsKey($id)) {
+                throw "Atualizacao nao aditiva: pacote removido do manifesto: $id"
+            }
+            $np = $newPackages[$id]
+            $oldIds = @($rp.fileIds | ForEach-Object { [string]$_ }) -join '|'
+            $newIds = @($np.fileIds | ForEach-Object { [string]$_ }) -join '|'
+            $oldReq = @($rp.requires | ForEach-Object { [string]$_ }) -join '|'
+            $newReq = @($np.requires | ForEach-Object { [string]$_ }) -join '|'
+            if ([string]$rp.backend -ne [string]$np.backend -or $oldIds -ne $newIds -or $oldReq -ne $newReq) {
+                throw "Atualizacao nao aditiva: pacote alterado no manifesto: $id"
+            }
+        }
+    }
+    $newAttributions = @{}
+    foreach ($a in $Catalog.attributions) { $newAttributions[[string]$a.id] = $a }
+    if ($null -ne $Remote.attributions) {
+        foreach ($ra in $Remote.attributions) {
+            $id = [string]$ra.id
+            if (-not $newAttributions.ContainsKey($id)) {
+                throw "Atualizacao nao aditiva: atribuicao removida do manifesto: $id"
+            }
+            $na = $newAttributions[$id]
+            if ([string]$ra.license -ne [string]$na.license -or
+                [string]$ra.noticeKey -ne [string]$na.noticeKey) {
+                throw "Atualizacao nao aditiva: atribuicao alterada no manifesto: $id"
+            }
+        }
+    }
+    if ($null -ne $Remote.benchmark) {
+        $nb = $Catalog.benchmark
+        if ($null -eq $nb -or [string]$Remote.benchmark.id -ne [string]$nb.id -or
+            [string]$Remote.benchmark.key -ne [string]$nb.key -or
+            [long]$Remote.benchmark.bytes -ne [long]$nb.bytes -or
+            [string]$Remote.benchmark.sha256 -ne [string]$nb.sha256) {
+            throw 'Atualizacao nao aditiva: benchmark alterado no manifesto'
+        }
+    }
+    return $true
+}
+
 function Publish-Inventory {
     # Cliente injetavel: hashtable com scriptblocks Head/GetSha256/PutIfAbsent/
     # GetPublicSha256/TestRange/AbortOwnMultipart. Nenhuma operacao de delete.
@@ -264,12 +340,27 @@ function Publish-Inventory {
         $published += $key
     }
 
-    # Manifesto por ultimo.
+    # Manifesto por ultimo. Ausente: criacao condicional. Presente com outro
+    # SHA: atualizacao aditiva controlada (nunca remove/altera payload,
+    # pacote, atribuicao ou benchmark ja publicado); so o manifesto e mutavel.
     $manifestKey = $Prefix + 'manifest.json'
+    $manifestAction = 'reused'
     $mHead = & $Client.Head $manifestKey
     if ($mHead.exists) {
         $remoteSha = & $Client.GetSha256 $manifestKey
-        if ($remoteSha -ne $manifestSha) { throw "Colisao no manifesto remoto" }
+        if ($remoteSha -ne $manifestSha) {
+            $remoteManifest = & $Client.GetJson $manifestKey
+            Test-AdditiveManifest $remoteManifest $Catalog | Out-Null
+            $tmpManifest = Join-Path $env:TEMP ("asr-manifest-pub-" + [guid]::NewGuid().ToString('N') + ".json")
+            try {
+                [System.IO.File]::WriteAllBytes($tmpManifest, $manifestBytes)
+                $updated = & $Client.PutManifest $manifestKey $tmpManifest
+                if (-not $updated) { throw "Atualizacao condicional do manifesto recusada (concorrencia)" }
+            } finally { Remove-Item $tmpManifest -Force -ErrorAction SilentlyContinue }
+            $storedSha = & $Client.GetSha256 $manifestKey
+            if ($storedSha -ne $manifestSha) { throw "SHA no bucket do manifesto diverge" }
+            $manifestAction = 'updated-additive'
+        }
     } else {
         $tmpManifest = Join-Path $env:TEMP ("asr-manifest-pub-" + [guid]::NewGuid().ToString('N') + ".json")
         try {
@@ -279,8 +370,9 @@ function Publish-Inventory {
         } finally { Remove-Item $tmpManifest -Force -ErrorAction SilentlyContinue }
         $storedSha = & $Client.GetSha256 $manifestKey
         if ($storedSha -ne $manifestSha) { throw "SHA no bucket do manifesto diverge" }
+        $manifestAction = 'created'
     }
-    return @{ published = $published; skipped = $skipped; manifestSha256 = $manifestSha }
+    return @{ published = $published; skipped = $skipped; manifestSha256 = $manifestSha; manifestAction = $manifestAction }
 }
 
 function Invoke-VerifyRemote {
@@ -331,6 +423,25 @@ elif op == "get_sha256":
         if not chunk: break
         h.update(chunk)
     out({"sha256": h.hexdigest()})
+elif op == "get_json":
+    body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+    out({"json": json.loads(body.decode("utf-8"))})
+elif op == "put_manifest":
+    if not key.endswith("/manifest.json"):
+        raise RuntimeError("put_manifest so pode gravar manifest.json")
+    path = req["path"]
+    head = s3.head_object(Bucket=bucket, Key=key)
+    etag = head.get("ETag")
+    kwargs = {"IfMatch": etag} if etag else {}
+    try:
+        s3.put_object(Bucket=bucket, Key=key, Body=open(path, "rb"), **kwargs)
+        out({"created": True, "conditional": bool(etag)})
+    except ClientError as e:
+        code = e.response["Error"]["Code"]
+        if code in ("PreconditionFailed", "412"):
+            out({"created": False})
+        else:
+            raise
 elif op == "put_if_absent":
     path = req["path"]
     try:
@@ -400,6 +511,12 @@ else:
     return @{
         Head = { param($key) & $makeReq 'head' $key $null }.GetNewClosure()
         GetSha256 = { param($key) (& $makeReq 'get_sha256' $key $null).sha256 }.GetNewClosure()
+        GetJson = { param($key) (& $makeReq 'get_json' $key $null).json }.GetNewClosure()
+        PutManifest = {
+            param($key, $path)
+            if ($key -ne ($Prefix + 'manifest.json')) { throw "PutManifest recusado fora do manifesto: $key" }
+            (& $makeReq 'put_manifest' $key @{ path = $path }).created
+        }.GetNewClosure()
         PutIfAbsent = { param($key, $path) (& $makeReq 'put_if_absent' $key @{ path = $path }).created }.GetNewClosure()
         GetPublicSha256 = {
             param($key)
@@ -454,6 +571,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             $receiptDir = Split-Path $ReceiptPath -Parent
             if ($receiptDir) { New-Item -ItemType Directory -Force $receiptDir | Out-Null }
             @{ bucket = $Bucket; prefix = $Prefix; manifestSha256 = $result.manifestSha256;
+               manifestAction = $result.manifestAction;
                published = $result.published; skipped = $result.skipped } |
               ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 $ReceiptPath
             Write-Output "PUBLISH_OK manifesto_sha256=$($result.manifestSha256)"

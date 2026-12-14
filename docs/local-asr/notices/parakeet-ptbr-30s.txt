@@ -1,0 +1,26 @@
+Parakeet TDT V3 PT-BR 30s (ONNX INT8, onnx-asr/nemo-conformer-tdt)
+
+Cadeia de origem:
+- Exportacao ONNX INT8 e empacotamento onnx-asr: alefiury
+  (https://huggingface.co/alefiury/parakeet-tdt-v3-ptBR-30s-onnx),
+  commit 467eab0884532adfb9d532c074efa1230962ce34, licenca CC BY 4.0.
+- Ajuste fino PT-BR: Alexandre Costa Ferro Filho
+  (https://huggingface.co/alexandreacff/parakeet-tdt-v3-ptBR-30s).
+- Modelo base multilingue: NVIDIA Parakeet TDT 0.6B V3
+  (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), CC BY 4.0.
+- Estrutura de inferencia: onnx-asr (https://github.com/istupakov/onnx-asr).
+
+Licenca dos pesos e da exportacao: Creative Commons Attribution 4.0
+International (CC BY 4.0) —
+https://creativecommons.org/licenses/by/4.0/legalcode.en
+(atribuicao aos autores acima exigida nas redistribuicoes).
+
+O extrator `nemo128.onnx` traz em seus metadados a indicacao de autoria
+"Ilya Stupakov" e "MIT License"; o aviso MIT e preservado junto deste
+NOTICE para esse componente.
+
+Arquivos redistribuidos sem alteracao de bytes (SHA-256 fixado no
+manifesto): encoder-model.int8.onnx, decoder_joint-model.int8.onnx,
+nemo128.onnx, vocab.txt e config.json.
+
+Esta redistribuicao nao implica endosso pelos autores citados.

@@ -6,16 +6,40 @@ package br.gov.sp.pcsp.launcher
  * predita; token nao-blank alimenta o decoder; duracao zero repetida 10x no
  * mesmo frame forca avanco de 1 (guarda de progresso); empate de logit fica
  * com o menor id (argmax estrito). Logits nao-finitos falham limpo.
+ *
+ * As dimensoes sao parametricas para servir ao Parakeet Qualcomm
+ * (`encoderDim == lstmHidden == 640`) e ao `decoder_joint` fundido do
+ * onnx-asr (`encoderDim=1024`, `lstmHidden=640`), mantendo os defaults
+ * historicos dos testes e do motor Qualcomm.
  */
-class ParakeetTdt(private val stepper: Stepper, private val onToken: ((Int) -> Unit)? = null) {
+class ParakeetTdt(
+    private val stepper: Stepper,
+    private val vocabSize: Int = VOCAB_SIZE,
+    private val numDurations: Int = NUM_DURATIONS,
+    private val lstmLayers: Int = LSTM_LAYERS,
+    private val encoderDim: Int = HIDDEN,
+    private val lstmHidden: Int = HIDDEN,
+    private val decStart: Int = DEC_START,
+    private val blankId: Int = BLANK,
+    private val maxFrames: Int = ENC_FRAMES,
+    private val onToken: ((Int) -> Unit)? = null
+) {
 
     /** Tensorial real (ORT) ou roteiro de teste, abstrato neste nucleo. */
     interface Stepper {
         /** (decoder_out, h_out, c_out) para o token corrente. */
         fun decoder(token: Int, h: FloatArray, c: FloatArray): Triple<FloatArray, FloatArray, FloatArray>
 
-        /** Logits [8198] do joint para o frame do encoder e a saida do decoder. */
+        /** Logits do joint para o frame do encoder e a saida do decoder. */
         fun joint(encFrame: FloatArray, decOut: FloatArray): FloatArray
+
+        /**
+         * Variante com o indice do frame corrente, para steppers fundidos que
+         * calculam o joint de todos os frames de uma vez (onnx-asr
+         * `decoder_joint`). O default preserva os steppers de um frame.
+         */
+        fun joint(encFrame: FloatArray, decOut: FloatArray, frameIndex: Int): FloatArray =
+            joint(encFrame, decOut)
     }
 
     /** Token nao-blank emitido (frame/duracao no TDT). */
@@ -31,31 +55,32 @@ class ParakeetTdt(private val stepper: Stepper, private val onToken: ((Int) -> U
     )
 
     fun decode(encOut: FloatArray, validFrames: Int, cancel: () -> Boolean): Outcome {
-        val encFrames = if (HIDDEN == 0) 0 else encOut.size / HIDDEN
+        val jointOut = vocabSize + numDurations
+        val encFrames = if (encoderDim == 0) 0 else encOut.size / encoderDim
         val nv = validFrames.coerceIn(0, encFrames)
-        var h = FloatArray(LSTM_LAYERS * HIDDEN)
-        var c = FloatArray(LSTM_LAYERS * HIDDEN)
-        val (initialDecOut, initH, initC) = stepper.decoder(DEC_START, h, c)
+        var h = FloatArray(lstmLayers * lstmHidden)
+        var c = FloatArray(lstmLayers * lstmHidden)
+        val (initialDecOut, initH, initC) = stepper.decoder(decStart, h, c)
         var decOut = initialDecOut
         h = initH
         c = initC
 
         val tokens = mutableListOf<Tok>()
-        val cap = 10 * ENC_FRAMES * 4
-        val encFrame = FloatArray(HIDDEN)
+        val cap = 10 * maxFrames * 4
+        val encFrame = FloatArray(encoderDim)
         var t = 0
         var nonBlankNoFrame = 0
         var forced = 0
         while (t < nv && tokens.size < cap) {
             if (cancel()) return Outcome(tokens, forced, cancelled = true)
-            encOut.copyInto(encFrame, 0, t * HIDDEN, (t + 1) * HIDDEN)
-            val logits = stepper.joint(encFrame, decOut)
-            if (logits.size < JOINT_OUT || logits.take(JOINT_OUT).any { it.isNaN() || it.isInfinite() }) {
+            encOut.copyInto(encFrame, 0, t * encoderDim, (t + 1) * encoderDim)
+            val logits = stepper.joint(encFrame, decOut, t)
+            if (logits.size < jointOut || logits.take(jointOut).any { it.isNaN() || it.isInfinite() }) {
                 return Outcome(emptyList(), forced, failed = true, error = "logits NaN/infinitos no joint")
             }
-            val predToken = argmax(logits, 0, VOCAB_SIZE)
-            val predDur = argmax(logits, VOCAB_SIZE, JOINT_OUT) - VOCAB_SIZE
-            if (predToken == VOCAB_SIZE - 1) {
+            val predToken = argmax(logits, 0, vocabSize)
+            val predDur = argmax(logits, vocabSize, jointOut) - vocabSize
+            if (predToken == blankId) {
                 t += if (predDur > 0) predDur else 1
                 nonBlankNoFrame = 0
             } else {

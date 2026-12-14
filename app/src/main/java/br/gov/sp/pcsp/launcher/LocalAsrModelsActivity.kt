@@ -181,6 +181,11 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             PackageCard(
                 "tagarela", LocalAsrCatalog.TAGARELA_ID, "Local (TAGARELA PT-BR)",
                 "Ajustado para pt-BR. Full CPU."
+            ),
+            PackageCard(
+                "parakeet-ptbr-30s", LocalAsrCatalog.PARAKEET_PTBR_30S_ID,
+                LocalAsrCatalog.PARAKEET_PTBR_30S_TITLE,
+                "Ajustado para pt-BR. Full CPU (ONNX Runtime)."
             )
         )
     }
@@ -286,6 +291,8 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     private fun currentThreadsFor(card: PackageCard): Int = when {
         isNemotron(card.modelId) -> LocalAsrSettings.nemotronThreads(card.modelId)
         LocalAsrCatalog.isQualcomm(card.modelId) -> LocalAsrSettings.qualcommThreadsFor(card.backend)
+        card.modelId == LocalAsrCatalog.PARAKEET_PTBR_30S_ID ->
+            LocalAsrSettings.parakeetPtBr30sThreads()
         else -> LocalAsrSettings.tagarelaThreads()
     }
 
@@ -674,6 +681,12 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                 bytesOf("qualcomm-npu"),
                 eligible = npuEligibilityNow().eligible,
                 ineligibilityReason = npuEligibilityNow().reason
+            ),
+            LocalAsrRecommendation.Candidate(
+                LocalAsrCatalog.PARAKEET_PTBR_30S_ID,
+                LocalAsrCatalog.PARAKEET_PTBR_30S_ID,
+                "parakeet-ptbr-30s",
+                bytesOf("parakeet-ptbr-30s")
             )
         )
         val streaming = listOf(
@@ -949,6 +962,13 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                     if (LocalAsrHost.installer(app).packageInstalled("tagarela", manifest)) {
                         routes += LocalAsrBenchmark.Route("local.tagarela", "local.tagarela", "cpu")
                     }
+                    if (LocalAsrHost.installer(app).packageInstalled("parakeet-ptbr-30s", manifest)) {
+                        routes += LocalAsrBenchmark.Route(
+                            LocalAsrCatalog.PARAKEET_PTBR_30S_ID,
+                            LocalAsrCatalog.PARAKEET_PTBR_30S_ID,
+                            "parakeet-ptbr-30s"
+                        )
+                    }
                     val run = LocalAsrOperations.reserve { ops.cancelled(key) }.use {
                         benchmark.runOffline(routes, { ops.cancelled(key) }) {
                             ops.publishBenchmarkProgress(key, it)
@@ -1075,6 +1095,8 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         when {
             isNemotron(modelId) -> LocalAsrSettings.setNemotronThreads(modelId, threads)
             modelId == LocalAsrCatalog.TAGARELA_ID -> LocalAsrSettings.setTagarelaThreads(threads)
+            modelId == LocalAsrCatalog.PARAKEET_PTBR_30S_ID ->
+                LocalAsrSettings.setParakeetPtBr30sThreads(threads)
             LocalAsrCatalog.isQualcomm(modelId) -> LocalAsrSettings.setQualcommThreadsFor(
                 LocalAsrCatalog.backendFor(modelId, backend), threads
             )

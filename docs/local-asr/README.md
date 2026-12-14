@@ -14,6 +14,7 @@ dos arquivos ficam também em `.github/r2-models.sha256`
 |---|---|---|
 | Qualcomm Parakeet (NVIDIA/Qualcomm AI Hub, ONNX float + contexto HTP v81) | CC BY 4.0 (modelo original) | `notices/qualcomm.txt` |
 | TAGARELA PT-BR (cadeia alexandreacff → joaorura, INT8) | CC BY 4.0 | `notices/tagarela.txt` |
+| Parakeet TDT v3 PT-BR 30s (onnx-asr INT8, `alefiury`) | CC BY 4.0 (+ MIT no `nemo128.onnx`) | `notices/parakeet-ptbr-30s.txt` |
 | Nemotron Speech 0.6B streaming (INT8 sherpa-onnx 320/560/1120 ms) | NVIDIA Open Model License | `notices/nemotron.txt` |
 | Runtime Sherpa-ONNX 2.0.4 (JNI estático arm64-v8a/x86_64) | Apache-2.0 | `notices/sherpa-onnx.txt` |
 | Amostra `bench_10s.wav` (SIG Windows) | projeto SIG | `notices/benchmark.txt` |

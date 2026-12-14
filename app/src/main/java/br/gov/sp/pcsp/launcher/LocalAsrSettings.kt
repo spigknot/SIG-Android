@@ -20,6 +20,7 @@ object LocalAsrSettings {
     const val KEY_QUALCOMM_CPU_THREADS = "stt.qualcomm.cpu.threads"
     const val KEY_QUALCOMM_NPU_THREADS = "stt.qualcomm.npu.threads"
     const val KEY_TAGARELA_THREADS = "stt.tagarela.threads"
+    const val KEY_PARAKEET_PTBR_30S_THREADS = "stt.parakeet-ptbr-30s.threads"
     const val KEY_NEMOTRON_THREADS_PREFIX = "stt.nemotron."
     const val KEY_SPLIT_VERSION = "stt.split.version"
 
@@ -99,6 +100,8 @@ object LocalAsrSettings {
                 // CPU direta ou CPU auxiliar do modo NPU: governa a parte CPU.
                 stored.takeIf { it in MIN_THREADS..MAX_THREADS } ?: defaultThreads(cores)
             LocalAsrCatalog.TAGARELA_ID ->
+                stored.takeIf { it in MIN_THREADS..MAX_THREADS } ?: defaultThreads(cores)
+            LocalAsrCatalog.PARAKEET_PTBR_30S_ID ->
                 stored.takeIf { it in MIN_THREADS..MAX_THREADS } ?: defaultThreads(cores)
             else -> stored.coerceIn(MIN_THREADS, MAX_THREADS)
         }
@@ -302,6 +305,23 @@ object LocalAsrSettings {
     fun setTagarelaThreads(value: Int): Boolean {
         if (value !in MIN_THREADS..MAX_THREADS) return false
         preferences().edit().putInt(KEY_TAGARELA_THREADS, value).apply()
+        return true
+    }
+
+    /** Threads do Parakeet PT-BR 30s (ORT): padrao `C-1` sem override. */
+    fun parakeetPtBr30sThreads(): Int {
+        val prefs = preferences()
+        val stored = if (prefs.contains(KEY_PARAKEET_PTBR_30S_THREADS)) {
+            prefs.getInt(KEY_PARAKEET_PTBR_30S_THREADS, 0)
+        } else {
+            null
+        }
+        return stored?.takeIf { it in MIN_THREADS..MAX_THREADS } ?: defaultThreads(cores())
+    }
+
+    fun setParakeetPtBr30sThreads(value: Int): Boolean {
+        if (value !in MIN_THREADS..MAX_THREADS) return false
+        preferences().edit().putInt(KEY_PARAKEET_PTBR_30S_THREADS, value).apply()
         return true
     }
 

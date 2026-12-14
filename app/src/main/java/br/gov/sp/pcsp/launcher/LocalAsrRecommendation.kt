@@ -67,7 +67,7 @@ object LocalAsrRecommendation {
         // IDs novos separados primeiro; os legados `+cpu/+npu` seguem aceitos.
         val order = listOf(
             "local.tagarela", "local.qualcomm-npu", "local.qualcomm+npu",
-            "local.qualcomm-cpu", "local.qualcomm+cpu"
+            "local.qualcomm-cpu", "local.qualcomm+cpu", "local.parakeet-ptbr-30s"
         )
         val picked = order.firstNotNullOfOrNull { routeId ->
             candidates.firstOrNull { it.routeId == routeId && fits(it, freeBytes, marginBytes) }
@@ -147,7 +147,7 @@ object LocalAsrRecommendation {
         val preference = listOf(
             "local.qualcomm-npu", "local.qualcomm+npu",
             "local.qualcomm-cpu", "local.qualcomm+cpu",
-            "local.tagarela"
+            "local.tagarela", "local.parakeet-ptbr-30s"
         )
         val chosen = preference.firstNotNullOfOrNull { routeId ->
             contenders.firstOrNull { it.routeId == routeId }

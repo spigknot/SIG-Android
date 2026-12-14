@@ -30,6 +30,7 @@ object LocalAsrCatalog {
     const val N320_ID = "local.n320"
     const val N560_ID = "local.n560"
     const val N1120_ID = "local.n1120"
+    const val PARAKEET_PTBR_30S_ID = "local.parakeet-ptbr-30s"
 
     /** IDs Qualcomm pós-separação: o backend é o próprio ID, sem preferência paralela. */
     val QUALCOMM_IDS: List<String> = listOf(QUALCOMM_CPU_ID, QUALCOMM_NPU_ID)
@@ -41,23 +42,27 @@ object LocalAsrCatalog {
     const val N320_TITLE = "Local (Nemotron 320 ms)"
     const val N560_TITLE = "Local (Nemotron 560 ms)"
     const val N1120_TITLE = "Local (Nemotron 1120 ms)"
+    const val PARAKEET_PTBR_30S_TITLE = "Local (Parakeet PT-BR 30s)"
 
     /** Offline no branco e em arquivos, na ordem da matriz (CPU antes da NPU). */
-    val OFFLINE_IDS: List<String> = listOf(QUALCOMM_CPU_ID, QUALCOMM_NPU_ID, TAGARELA_ID)
+    val OFFLINE_IDS: List<String> =
+        listOf(QUALCOMM_CPU_ID, QUALCOMM_NPU_ID, TAGARELA_ID, PARAKEET_PTBR_30S_ID)
 
     /** Online no vermelho, na ordem da matriz. */
     val ONLINE_IDS: List<String> = listOf(N320_ID, N560_ID, N1120_ID)
 
     /** Finalidade canônica por ID local; remotos variam por canal. */
     fun purposeFor(id: String): Purpose = when (id) {
-        QUALCOMM_ID, QUALCOMM_CPU_ID, QUALCOMM_NPU_ID, TAGARELA_ID -> Purpose.FILES
+        QUALCOMM_ID, QUALCOMM_CPU_ID, QUALCOMM_NPU_ID, TAGARELA_ID,
+        PARAKEET_PTBR_30S_ID -> Purpose.FILES
         N320_ID, N560_ID, N1120_ID -> Purpose.RED_STREAM
         else -> Purpose.FILES
     }
 
     /** Tipo canônico por ID local. */
     fun kindFor(id: String): Kind = when (id) {
-        QUALCOMM_ID, QUALCOMM_CPU_ID, QUALCOMM_NPU_ID, TAGARELA_ID -> Kind.DEVICE_OFFLINE
+        QUALCOMM_ID, QUALCOMM_CPU_ID, QUALCOMM_NPU_ID, TAGARELA_ID,
+        PARAKEET_PTBR_30S_ID -> Kind.DEVICE_OFFLINE
         N320_ID, N560_ID, N1120_ID -> Kind.DEVICE_STREAM
         "servidor" -> Kind.SERVER
         else -> Kind.API
@@ -72,6 +77,7 @@ object LocalAsrCatalog {
         N320_ID -> N320_TITLE
         N560_ID -> N560_TITLE
         N1120_ID -> N1120_TITLE
+        PARAKEET_PTBR_30S_ID -> PARAKEET_PTBR_30S_TITLE
         else -> id
     }
 
@@ -88,6 +94,7 @@ object LocalAsrCatalog {
         QUALCOMM_NPU_ID -> "npu"
         QUALCOMM_ID -> if (legacyBackend == "npu") "npu" else "cpu"
         TAGARELA_ID -> "tagarela"
+        PARAKEET_PTBR_30S_ID -> "parakeet-ptbr-30s"
         else -> "nemotron"
     }
 

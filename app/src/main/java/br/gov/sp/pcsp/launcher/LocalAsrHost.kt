@@ -165,6 +165,7 @@ object LocalAsrHost {
         LocalAsrCatalog.QUALCOMM_NPU_ID -> listOf("qualcomm-npu")
         LocalAsrCatalog.QUALCOMM_ID -> listOf("qualcomm-cpu", "qualcomm-npu")
         LocalAsrCatalog.TAGARELA_ID -> listOf("tagarela")
+        LocalAsrCatalog.PARAKEET_PTBR_30S_ID -> listOf("parakeet-ptbr-30s")
         LocalAsrCatalog.N320_ID -> listOf("nemotron-320ms")
         LocalAsrCatalog.N560_ID -> listOf("nemotron-560ms")
         LocalAsrCatalog.N1120_ID -> listOf("nemotron-1120ms")
@@ -480,6 +481,8 @@ object LocalAsrHost {
                     )
                 LocalAsrCatalog.QUALCOMM_ID ->
                     LocalAsrEngines.createQualcomm(context, runtime, backend.ifBlank { "cpu" }, threads)
+                LocalAsrCatalog.PARAKEET_PTBR_30S_ID ->
+                    LocalAsrEngines.createParakeetPtBr30s(context, runtime, threads)
                 else -> LocalAsrEngines.createTagarela(runtime, threads)
             }
 

@@ -58,6 +58,9 @@ object SttRoutePolicy {
         if (sherpaReady && "tagarela" in installedBlocks) {
             result += LocalAsrCatalog.TAGARELA_ID
         }
+        if ("parakeet-ptbr-30s" in installedBlocks) {
+            result += LocalAsrCatalog.PARAKEET_PTBR_30S_ID
+        }
         if (sherpaReady && "nemotron-common" in installedBlocks) {
             if ("nemotron-320ms" in installedBlocks) result += LocalAsrCatalog.N320_ID
             if ("nemotron-560ms" in installedBlocks) result += LocalAsrCatalog.N560_ID

@@ -102,6 +102,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         exit 1
     }
     $total = ((Get-Content -Encoding UTF8 $ManifestPath) | Where-Object { $_.Trim() -ne '' }).Count
-    Write-Output "R02-05-INVENTORY-OK total=$total legacy=4 asr=28"
+    $legacyCount = (Get-R02LegacyExpected).Count
+    $asrCount = $total - $legacyCount
+    Write-Output "R02-05-INVENTORY-OK total=$total legacy=$legacyCount asr=$asrCount"
     exit 0
 }
