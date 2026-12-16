@@ -8156,6 +8156,20 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         )
         liveResumoPublicado = true
         liveRecusaTextoFinal = "Ao vivo — terminal ${terminal.wire} (contrato ASW4B)"
+        // ASW5 — telemetria do recibo por passada (cadência/térmica/Parar).
+        // O evento é aditivo: não muda decisão, texto, terminal nem UI.
+        val cadenciaJson = sessao.cadence.entries.joinToString(",", "[", "]") { e ->
+            val o = org.json.JSONObject()
+            o.put("pass", e.passIndex)
+            o.put("profile", e.profile)
+            o.put("step_ms", e.stepMs)
+            o.put("adjusted_by", e.adjustedBy ?: org.json.JSONObject.NULL)
+            o.put("reason", e.reason)
+            o.put("skin_c", e.skinC ?: org.json.JSONObject.NULL)
+            o.put("thermal_status", e.thermalStatus)
+            o.put("headroom", e.headroom ?: org.json.JSONObject.NULL)
+            o.toString()
+        }
         liveEvent(
             "live_stream_terminal",
             sessionGeneration,
@@ -8166,11 +8180,19 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 "\"closure_tail\":${receipt.closureTail},\"coverage_gaps\":${receipt.coverageGap}," +
                 "\"lost_samples\":${receipt.lostSamples},\"inflight_at_click\":${receipt.inflightAtClick}," +
                 "\"inflight_reused\":${receipt.inflightReused},\"inflight_reason\":\"${receipt.inflightReason}\"," +
-                "\"final_reason\":\"${receipt.finalPassReason}\",\"pad_ms\":${receipt.finalPassPadMs}," +
+                "\"click_wait_ms\":${receipt.clickWaitMs},\"final_reason\":\"${receipt.finalPassReason}\"," +
+                "\"pad_ms\":${receipt.finalPassPadMs},\"final_pass_seq\":${receipt.finalPassSeq}," +
+                "\"final_prefix_cut\":${receipt.finalCommittedPrefixCut}," +
+                "\"stop_final_ok\":${receipt.stopFinalReasonOk}," +
+                "\"final_audio_end_s\":${receipt.finalAudioEndSample / 16000.0}," +
+                "\"final_window_end_s\":${receipt.finalWindowEndSampleExact / 16000.0}," +
+                "\"discarded_over_silence\":${receipt.discardedOverSilence}," +
+                "\"loop_legit_repeated\":${receipt.loopLegitRepeated}," +
+                "\"provisional_at_export_empty\":${receipt.provisionalAtExport.isEmpty()}," +
                 "\"click_to_terminal_s\":${receipt.clickToTerminalS}," +
                 "\"ledger_publicado\":${publicado != null},\"audit_vazio\":${publicado?.audit()?.isEmpty() ?: false}," +
                 "\"wer_elegivel\":${publicado?.werEligible ?: false},\"chars\":${textoFinal.length}," +
-                "\"reader\":\"${readerReason.get()}\""
+                "\"cadence\":$cadenciaJson,\"reader\":\"${readerReason.get()}\""
         )
         val summary = LiveTerminalSummary(
             cancelled = terminal == JobTerminalState.CANCELLED,

@@ -1,9 +1,11 @@
 package br.gov.sp.pcsp.launcher
 
 import android.app.Activity
+import android.os.Build
 import android.os.Debug
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import android.view.View
@@ -238,6 +240,9 @@ object WhisperLabDrive {
     /** STOP do job ao vivo após o status virar "Ouvindo..." (robusto ao tempo
      * de load). Uma vez por fase "Ouvindo" (2º job re-arma após veredito). */
     @Volatile var stopAfterOuvindoMs = -1L
+    /** ASW5 — clique real no Parar quando `currentThermalStatus >=` este valor
+     * enquanto o job está "Ouvindo" (-1 = desligado). Só existe no lab. */
+    @Volatile var stopOnThermalStatus = -1
 
     // ---- R8/A2+A3: sequência de UI REAL (controles do painel avançado) ----
     // ex.: "vulkan_on,silencio,cpu_on,vulkan_off,opencl_on,cancel_progress,recovery"
@@ -293,6 +298,7 @@ object WhisperLabDrive {
         finishOnStatusPrefix = null; finishOnStatusContains = null
         hardFinishMs = -1L
         stopAfterOuvindoMs = -1L
+        stopOnThermalStatus = -1
         beamToSet = null; bestOfToSet = null; vadToSet = null
         threadsToSet = 0
         // R06b — sem herança entre células: o braço de controle do audio_ctx
@@ -977,11 +983,66 @@ object WhisperLabDrive {
                     } else if (ended && !armed) {
                         armed = true   // re-arma para o próximo job da mesma instância
                     }
-                    main.postDelayed(this, 300L)
+                    main.postDelayed(this, 100L)
                 }
             }
-            main.postDelayed(stopWatch, 300L)
+            main.postDelayed(stopWatch, 100L)
         }
+
+        // ASW5 — STOP TÉRMICO real: o protocolo da rodada manda parar a sessão
+        // quando `currentThermalStatus >= 3`; sem isto o job seguiria até o
+        // teto de tempo já estrangulado. Só dispara com o job "Ouvindo".
+        if (stopOnThermalStatus >= 0) {
+            val pm = activity.getSystemService(android.content.Context.POWER_SERVICE) as? PowerManager
+            val limite = stopOnThermalStatus
+            var thermalFired = false
+            val thermalWatch = object : Runnable {
+                override fun run() {
+                    val a = ref.get() ?: return
+                    if (a.isDestroyed || thermalFired) return
+                    val statusText = runCatching {
+                        a.findViewById<TextView>(R.id.status)?.text?.toString().orEmpty()
+                    }.getOrDefault("")
+                    val ouvindo = statusText.startsWith("Ouvindo")
+                    val status = runCatching { pm?.currentThermalStatus ?: -1 }.getOrDefault(-1)
+                    if (ouvindo && status >= limite) {
+                        thermalFired = true
+                        log(
+                            "thermal_stop_triggered", "status" to status, "threshold" to limite,
+                            "inst" to inst, "t_us" to (SystemClock.elapsedRealtimeNanos() / 1000L)
+                        )
+                        click(ref, R.id.button_live_mic_stop, "click_live_stop_thermal")
+                    } else {
+                        main.postDelayed(this, 500L)
+                    }
+                }
+            }
+            main.postDelayed(thermalWatch, 500L)
+        }
+
+        // ASW5 — amostra TÉRMICA do app a 1 Hz (headroom/status). É a leitura
+        // do MESMO PowerManager que o governador usa; a pele/CPU continuam por
+        // SSH a cada 10 s. Serve para medir a antecedência do headroom contra
+        // `thermalStatus 3` na mesma base de tempo (elapsedRealtime).
+        val pmSample = activity.getSystemService(android.content.Context.POWER_SERVICE) as? PowerManager
+        val thermalSample = object : Runnable {
+            override fun run() {
+                val a = ref.get() ?: return
+                if (a.isDestroyed) return
+                val status = runCatching { pmSample?.currentThermalStatus ?: -1 }.getOrDefault(-1)
+                val headroom = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        pmSample?.getThermalHeadroom(0)
+                    } else null
+                }.getOrNull()
+                log(
+                    "thermal_sample", "status" to status, "headroom" to headroom,
+                    "inst" to inst, "t_us" to (SystemClock.elapsedRealtimeNanos() / 1000L)
+                )
+                main.postDelayed(this, 1000L)
+            }
+        }
+        main.postDelayed(thermalSample, 1000L)
 
         if (finishOnStatusPrefix != null || finishOnStatusContains != null || hardFinishMs >= 0L ||
             secondJobStartAfterFirstVerdictMs >= 0L

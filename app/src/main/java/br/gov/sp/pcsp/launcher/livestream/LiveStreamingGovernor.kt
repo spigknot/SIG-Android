@@ -148,7 +148,10 @@ data class LiveCadenceDecision(
 ) {
     /** Entrada para o recibo da sessão. */
     fun receiptLine(passIndex: Int): LiveCadenceReceiptLine =
-        LiveCadenceReceiptLine(passIndex, effective.wire, stepMs, adjustedBy, reason, thermal.skinC, thermal.thermalStatus)
+        LiveCadenceReceiptLine(
+            passIndex, effective.wire, stepMs, adjustedBy, reason,
+            thermal.skinC, thermal.thermalStatus, thermal.headroom,
+        )
 }
 
 /** Uma linha do recibo de cadência (por passada). */
@@ -160,6 +163,8 @@ data class LiveCadenceReceiptLine(
     val reason: String,
     val skinC: Double?,
     val thermalStatus: Int,
+    /** Headroom cru do `getThermalHeadroom(0)` no instante da decisão (ASW5). */
+    val headroom: Double? = null,
 )
 
 /**

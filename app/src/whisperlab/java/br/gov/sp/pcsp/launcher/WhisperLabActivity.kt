@@ -672,6 +672,53 @@ class WhisperLabActivity : Activity() {
         return f
     }
 
+    /**
+     * ASW5 — aplica a chave do caminho novo e o perfil de cadência pelo
+     * MESMO SharedPreferences que o produto lê (processo/cache compartilhados),
+     * registra antes/depois e devolve o lambda de restauração. Sem extras de
+     * prefs, é no-op (cenários antigos ficam idênticos). Só existe no lab.
+     */
+    private fun asw5PrefsGuard(): () -> Unit {
+        val keyExtra = intent?.getStringExtra("setKey")
+        val perfilExtra = intent?.getStringExtra("setProfile")
+        if (keyExtra == null && perfilExtra == null) return {}
+        val wp = getSharedPreferences("whisper", android.content.Context.MODE_PRIVATE)
+        val mp = getSharedPreferences("model_api_settings", android.content.Context.MODE_PRIVATE)
+        val keyPref = br.gov.sp.pcsp.launcher.livestream.LiveStreamingLab.PREF_KEY
+        val profPref = br.gov.sp.pcsp.launcher.livestream.LiveCadenceSettings.PREF_PROFILE
+        val keyAntes: Boolean? = if (wp.contains(keyPref)) wp.getBoolean(keyPref, false) else null
+        val perfilAntes: String? = mp.getString(profPref, null)
+        WhisperLabDrive.log(
+            "asw5_prefs_before", "key" to keyAntes, "profile" to perfilAntes,
+            "key_present" to wp.contains(keyPref), "profile_present" to mp.contains(profPref)
+        )
+        if (keyExtra != null) {
+            val ligada = keyExtra.equals("on", true) || keyExtra.equals("true", true) || keyExtra == "1"
+            wp.edit().putBoolean(keyPref, ligada).commit()
+        }
+        if (perfilExtra != null) {
+            val p = br.gov.sp.pcsp.launcher.livestream.LiveCadenceProfile.fromWire(perfilExtra)
+                ?: br.gov.sp.pcsp.launcher.livestream.LiveCadenceProfile.DEFAULT
+            mp.edit().putString(profPref, p.wire).commit()
+        }
+        WhisperLabDrive.log(
+            "asw5_prefs_set", "key" to keyExtra, "profile" to perfilExtra,
+            "key_lida" to wp.getBoolean(keyPref, false), "profile_lido" to mp.getString(profPref, null)
+        )
+        return {
+            val we = wp.edit()
+            if (keyAntes == null) we.remove(keyPref) else we.putBoolean(keyPref, keyAntes)
+            we.commit()
+            val me = mp.edit()
+            if (perfilAntes == null) me.remove(profPref) else me.putString(profPref, perfilAntes)
+            me.commit()
+            WhisperLabDrive.log(
+                "asw5_prefs_restored", "key" to keyAntes, "profile" to perfilAntes,
+                "key_lida" to wp.getBoolean(keyPref, false), "profile_lido" to mp.getString(profPref, null)
+            )
+        }
+    }
+
     private fun scenarioS13(modeArg: String) {
         if (!c3EnsureModel() || !c3EnsureVad()) {
             done("FAIL", "reason" to "c3_prep_missing")
@@ -799,6 +846,9 @@ class WhisperLabActivity : Activity() {
                 WhisperLabDrive.beamToSet = 1; WhisperLabDrive.bestOfToSet = 1; WhisperLabDrive.vadToSet = false
                 WhisperLabDrive.clickLiveStartMs = 1500
                 WhisperLabDrive.stopAfterOuvindoMs = intent?.getLongExtra("stopMs", 60_000L) ?: 60_000L
+                // ASW5 — parar no status térmico severo (default 3; -1 desliga).
+                WhisperLabDrive.stopOnThermalStatus =
+                    intent?.getIntExtra("stopThermal", 3) ?: 3
                 WhisperLabDrive.finishOnStatusPrefix = "Ao vivo "
                 // R7/E3: teto absoluto ajustável (prova sustentada de 30+ min).
                 WhisperLabDrive.hardFinishMs = intent?.getLongExtra("hardMs", 600_000L) ?: 600_000L
@@ -814,12 +864,19 @@ class WhisperLabActivity : Activity() {
                     "first_sil_ms" to WhisperLabDrive.liveFirstSilenceCutMs,
                     "inc_partial" to WhisperLabDrive.liveIncrementalPartial,
                     "pause_at_ms" to WhisperLabDrive.livePauseAtMs,
-                    "pause_for_ms" to WhisperLabDrive.livePauseForMs
+                    "pause_for_ms" to WhisperLabDrive.livePauseForMs,
+                    "stop_thermal" to WhisperLabDrive.stopOnThermalStatus
                 )
                 val inst = startInst()
                 // R7/E3: tempo de espera do FIM do job ajustável (prova de 30+ min).
                 val waitMs = intent?.getLongExtra("waitMs", 660_000L) ?: 660_000L
-                if (c3LaunchReal()) pass = c3WaitFinal(inst, waitMs, "live-d2")
+                val restoreAsw5Prefs = asw5PrefsGuard()
+                try {
+                    if (c3LaunchReal()) pass = c3WaitFinal(inst, waitMs, "live-d2")
+                } finally {
+                    // ASW5 — devolve chave/perfil originais depois do terminal.
+                    restoreAsw5Prefs()
+                }
                 detail = "inst=$inst pcm=$pcmName"
             }
             "native-error" -> {
