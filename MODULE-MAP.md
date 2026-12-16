@@ -246,6 +246,8 @@ também é bloqueado.
 | `LiveEngineAdapters.kt` | ASW4: adaptadores do núcleo (perfil efetivo, teto de tokens, guarda de loop, nível de sinal), cópia verbatim do `core-fix2`. |
 | `LiveStreamingGovernor.kt` | ASW4: perfis de cadência (Rápido/Equilibrado/Longo), disponibilidade por rota com motivo, leitura térmica tipada e proteção térmica acima do perfil, recibo de cadência por passada. |
 | `LiveStreamingLab.kt` | ASW4: chave de laboratório do caminho novo do contrato ao vivo (desligada por padrão; caminho antigo intacto). |
+| `LiveStreamSession.kt` | ASW4B: dono único da sessão ao vivo (chave ligada) — captura no buffer rolante, agenda/governador (perfil × rota × térmica), ponte/contrato, evidência absoluta, Parar (250 ms + FINAL_STOP com 300 ms de pad), dreno de EOF, cancelamento e terminal tipado do contrato; relógio e leitura térmica injetados. |
+| `LiveStreamOwnership.kt` | ASW4B: dono único do caminho ao vivo (pipeline antigo × sessão do contrato) e trava de exclusividade do decodificador — com a chave ligada o pipeline antigo não inicia (sem sombra/dois decoders). |
 | `LiveJson.kt` | ASW4: `asw2JsonEscape` do harness da linha PC, usada pelo diagnóstico do núcleo (`LoopDiag`). |
 | `LiveAudioEvidence.kt` | ASW4: evidências de VAD de pausa e silêncio absoluto no app (mesmas fórmulas do harness: quadros 20 ms, dBFS, corrida 240 ms) — entram no `PassInput` como fato do chamador. |
 | `LiveStreamBridge.kt` | ASW4: ponte pura do pipeline ao vivo (texto + `LiveSegmentTime` + PCM do chunk) para o `LiveStreamCommitter`, com recibo de cadência e terminal tipado; usada só com a chave de laboratório ligada. |

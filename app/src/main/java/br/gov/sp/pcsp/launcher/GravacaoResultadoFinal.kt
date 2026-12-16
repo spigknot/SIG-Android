@@ -41,10 +41,25 @@ class GravacaoResultadoFinal(
         return resultado.terminal == terminal
     }
 
-    /** Terminal do ACK correspondente (NoSpeech e Partial continuam SUCCESS para o Service). */
-    fun terminalDeAck(): String = when (publicado) {
-        JobTerminalState.SUCCESS, JobTerminalState.NO_SPEECH, JobTerminalState.PARTIAL -> "SUCCESS"
-        JobTerminalState.CANCELLED -> "CANCELLED"
-        JobTerminalState.ERROR, null -> "ERROR"
+    /**
+     * Terminal do ACK correspondente. `NoSpeech` continua `SUCCESS` para o
+     * Service; `Partial` (ASW4B) tem desfecho PRÓPRIO: um consumidor antigo que
+     * trate o novo rótulo como "com texto, não integral" não o confunde com
+     * sucesso integral (o Service reconhece `PARTIAL` como ack do worker).
+     */
+    fun terminalDeAck(): String = terminalDeAckDe(publicado)
+
+    companion object {
+        /**
+         * Mapeamento ÚNICO terminal → ACK. Usado pelo finalizador e pela
+         * fronteira da gravação (`WhisperActivity`): um só lugar decide, e o
+         * `Partial` (ASW4B) nunca vira `SUCCESS` no ACK.
+         */
+        fun terminalDeAckDe(terminal: JobTerminalState?): String = when (terminal) {
+            JobTerminalState.SUCCESS, JobTerminalState.NO_SPEECH -> "SUCCESS"
+            JobTerminalState.PARTIAL -> "PARTIAL"
+            JobTerminalState.CANCELLED -> "CANCELLED"
+            JobTerminalState.ERROR, null -> "ERROR"
+        }
     }
 }

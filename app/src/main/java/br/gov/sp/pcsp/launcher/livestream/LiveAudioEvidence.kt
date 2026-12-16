@@ -1,6 +1,28 @@
 package br.gov.sp.pcsp.launcher.livestream
 
 /**
+ * ASW4B — evidência de VAD/silêncio para um PCM que começa na amostra
+ * [offsetSample] do fluxo: as fórmulas são as mesmas de [liveVadEvidence] /
+ * [liveSilenceEvidenceAbs], mas as coordenadas voltam ABSOLUTAS (as que o
+ * contrato compara com os spans das palavras). Sem isto a evidência de uma
+ * janela que começa depois da amostra 0 teria coordenadas locais e não barraria
+ * as palavras certas — divergência de integração encontrada na ASW4B.
+ */
+fun liveVadEvidenceWindow(pcmWindow: ShortArray, offsetSample: Long): List<Evidence> {
+    if (pcmWindow.isEmpty()) return emptyList()
+    return liveVadEvidence(pcmWindow, 0L, pcmWindow.size.toLong()).map {
+        Evidence(it.kind, it.startSample + offsetSample, it.endSample + offsetSample)
+    }
+}
+
+fun liveSilenceEvidenceAbsWindow(pcmWindow: ShortArray, offsetSample: Long): List<Evidence> {
+    if (pcmWindow.isEmpty()) return emptyList()
+    return liveSilenceEvidenceAbs(pcmWindow, 0L, pcmWindow.size.toLong()).map {
+        Evidence(it.kind, it.startSample + offsetSample, it.endSample + offsetSample)
+    }
+}
+
+/**
  * ASW4 — evidências de VAD de pausa e de silêncio absoluto **no app**.
  *
  * São as mesmas fórmulas/thorahis do harness da linha PC (`asw1rVadEvidence` e

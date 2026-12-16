@@ -48,6 +48,14 @@ import androidx.annotation.VisibleForTesting
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import com.arthenica.ffmpegkit.FFmpegKit
+import br.gov.sp.pcsp.launcher.livestream.LivePassPlan
+import br.gov.sp.pcsp.launcher.livestream.LiveRouteCost
+import br.gov.sp.pcsp.launcher.livestream.LiveStreamClock
+import br.gov.sp.pcsp.launcher.livestream.LiveStreamSession
+import br.gov.sp.pcsp.launcher.livestream.LiveThermalAndroid
+import br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode
+import br.gov.sp.pcsp.launcher.livestream.LiveWindowDecoder
+import br.gov.sp.pcsp.launcher.livestream.SegmentTime
 import com.arthenica.ffmpegkit.FFmpegSession
 import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
@@ -130,12 +138,16 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     }
 
     /**
-     * ASW4 — sessão-sombra do contrato novo. Só existe com a chave ligada e
-     * **nunca publica texto**: roda o núcleo portado e emite o recibo para a
-     * prova de campo; a publicação continua com o caminho antigo até a decisão
-     * de Gustavo/SIG2 depois da prova no aparelho (ESPEC §2.2).
+     * ASW4B — sessão DONA do caminho novo, existente **só** com a chave de
+     * laboratório ligada. Com ela ligada, o pipeline antigo não inicia (não há
+     * sombra nem dois decodificadores ao mesmo tempo). Com a chave desligada,
+     * este campo fica nulo e o caminho antigo segue byte a byte.
      */
-    private var liveStreamShadow: br.gov.sp.pcsp.launcher.livestream.LiveStreamBridge? = null
+    @Volatile private var liveStreamSession: br.gov.sp.pcsp.launcher.livestream.LiveStreamSession? = null
+    /** Trava de exclusividade: inexistente segunda sessão decodificando no mesmo job. */
+    private val liveStreamSessionGate = br.gov.sp.pcsp.launcher.livestream.LiveStreamSessionGate()
+    /** Texto final da sessão nova (COMMITTED + forçados), usado no fecho da UI/saída. */
+    @Volatile private var liveStreamFinalText: String? = null
     private var npuDownloadActive = false
     /**
      * URI escolhida no seletor interno (snapshot da seleção).
@@ -1957,6 +1969,12 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                             statusResumo = WhisperResumoStatus.CONCLUIDO
                         }
                         "NO_SPEECH" -> {
+                            concluidos = 0
+                            statusResumo = WhisperResumoStatus.PARCIAL
+                        }
+                        // ASW4B — parcial não é erro: é execução concluída com
+                        // retenção declarada; não conta fonte concluída.
+                        "PARTIAL" -> {
                             concluidos = 0
                             statusResumo = WhisperResumoStatus.PARCIAL
                         }
@@ -4978,6 +4996,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         if (liveMicActive || liveMicStopping) {
             liveWasCancelled = true
             liveStopFoiCancelamento = true
+            // ASW4B — o caminho novo cancela pelo contrato (CANCELLED, sem
+            // confirmar a cauda); o antigo continua pelo LiveStopRequest.
+            liveStreamSession?.cancel()
             liveStopRequest?.request(liveMicGeneration)
             runCatching { stopLiveMicTranscription() }
                 .onFailure { Log.w(TAG, "falha ao cancelar sessão live: $it") }
@@ -6038,11 +6059,14 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     is WhisperTranscriptResult.Cancelled -> JobTerminalState.CANCELLED
                     else -> JobTerminalState.ERROR
                 }
-                // ACK e publicação saem da MESMA fonte (um só mapeamento).
+                // ACK e publicação saem da MESMA fonte (um só mapeamento,
+                // `GravacaoResultadoFinal.terminalDeAckDe`). O `when` permanece
+                // explícito para o contrato estrutural R56 (calc no worker antes
+                // de qualquer post de UI) e delega o valor ao mapa único.
                 desfechoGravacao = when (terminalGravacao) {
-                    JobTerminalState.SUCCESS, JobTerminalState.NO_SPEECH, JobTerminalState.PARTIAL -> "SUCCESS"
-                    JobTerminalState.CANCELLED -> "CANCELLED"
-                    JobTerminalState.ERROR -> "ERROR"
+                    JobTerminalState.SUCCESS, JobTerminalState.NO_SPEECH,
+                    JobTerminalState.PARTIAL, JobTerminalState.CANCELLED,
+                    JobTerminalState.ERROR -> GravacaoResultadoFinal.terminalDeAckDe(terminalGravacao)
                 }
                 // Fallback: se o callback não entregou nenhum segmento, o texto
                 // do PRÓPRIO resultado entra UMA vez. Nunca texto de widget.
@@ -6401,6 +6425,25 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         // de espera seguem em evaluateLiveMicStop(), sem nunca anunciar
         // "finalizada" enquanto o worker estiver vivo.
         liveMicPipeline?.requestStop()
+        // ASW4B — com a chave ligada, o Parar é da sessão nova: trava o
+        // `finalAudioEndSample` e decide a passada em voo (250 ms). A rota
+        // whisper.cpp recebe a preempção cooperativa depois do prazo (a ORT a
+        // recebe pela lambda de cancelamento do próprio decode).
+        if (liveStreamLabEnabled) {
+            val sessao = liveStreamSession
+            if (sessao != null) {
+                val agora = SystemClock.elapsedRealtime()
+                sessao.requestStop(agora)
+                if (liveModeloOrtId == null) {
+                    timerHandler.postDelayed({
+                        val s = liveStreamSession
+                        if (s != null && s.shouldPreempt(SystemClock.elapsedRealtime()) && !s.isFinalApplied()) {
+                            runCatching { whisperSession.cancel(liveMicGeneration) }
+                        }
+                    }, 260L)
+                }
+            }
+        }
 
         val thread = liveMicThread
         if (thread == null || !thread.isAlive) {
@@ -6588,8 +6631,13 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         // ela virasse resultado, a tela (que volta ao commitado no próximo
         // render) passaria a divergir do arquivo.
         val textoCommitado = runCatching {
-            liveTextCommitter?.displayText()?.trim().orEmpty()
+            // ASW4B — com a chave ligada, o texto final é o do CONTRATO
+            // (COMMITTED + forçados); a cauda provisória não sobrevive ao
+            // finalize. Com a chave desligada, segue o caminho antigo.
+            liveStreamFinalText ?: liveTextCommitter?.displayText()?.trim().orEmpty()
         }.getOrDefault("")
+        liveStreamFinalText = null
+        liveStreamSession = null
         val textoDaSaida = textoCommitado.ifBlank { liveTranscriptText.text.toString() }
         publicarSaidaDaRota(
             origem = WhisperSaidaSessao.Origem.VERMELHO,
@@ -7021,6 +7069,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         liveDecodeWindowsCount = 0
         liveRepairAttemptIds.reset()
 
+        var liveLabPathRan = false
         try {
             val source: LivePcmSource
             if (injectedSource != null) {
@@ -7054,6 +7103,27 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     recordingTimer.text = "00:00.000"
                     timerHandler.post(recordingTicker)
                 }
+            }
+
+            // ASW4B — a chave escolhe UM dono (LiveStreamOwnership): ligada, a
+            // sessão nova é dona única da captura e do decode; desligada, o
+            // pipeline antigo segue. O branch garante que nunca há dois decoders.
+            if (br.gov.sp.pcsp.launcher.livestream.LiveStreamOwnership.contractSessionAllowed(
+                    br.gov.sp.pcsp.launcher.livestream.LiveStreamOwnership.owner(liveStreamLabEnabled)
+                )
+            ) {
+                liveLabPathRan = true
+                runLiveStreamLabPath(
+                    source = source,
+                    liveSettings = liveSettings,
+                    sessionGeneration = sessionGeneration,
+                    tokenReserva = tokenReserva,
+                    ort = ort,
+                    ortDecoder = ortDecoder,
+                    terminalEmitter = terminalEmitter,
+                    jobStartedAtMs = jobStartedAt,
+                )
+                return
             }
 
             // R3/C1: coordenador ÚNICO (mesma rota do laboratório): leitor ->
@@ -7262,36 +7332,6 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                                 // R02/Frente C — cobertura de áudio até aqui (ms).
                                 val coveredMs = chunk.uniqueEndSample / 16L
                                 if (coveredMs > liveCoveredAudioMs) liveCoveredAudioMs = coveredMs
-                                // ASW4 — SOMBRA do contrato novo (só com a chave de laboratório
-                                // ligada). Não publica texto e não altera o caminho antigo:
-                                // alimenta o `LiveStreamCommitter` portado com texto, segmentos
-                                // reais e PCM do chunk, e emite o recibo no log do lab.
-                                if (liveStreamLabEnabled) {
-                                    runCatching {
-                                        val bridge = liveStreamShadow
-                                            ?: br.gov.sp.pcsp.launcher.livestream.LiveStreamBridge(
-                                                generation = sessionGeneration.toInt(),
-                                            ).also { liveStreamShadow = it }
-                                        val r = bridge.onWindow(
-                                            text = result.text,
-                                            segments = result.segments,
-                                            wsSample = chunk.uniqueStartSample,
-                                            weSample = chunk.uniqueEndSample,
-                                            reason = br.gov.sp.pcsp.launcher.livestream.Reason.STREAMING,
-                                            pcmBytes = chunk.pcm,
-                                            pcmStartSample = chunk.uniqueStartSample - chunk.contextSamplesInChunk.toLong(),
-                                        )
-                                        liveEvent(
-                                            "live_stream_shadow",
-                                            sessionGeneration,
-                                            chunk.index,
-                                            fields = "\"k_commit\":${r.kCommit}," +
-                                                "\"committed_words\":${bridge.committer.state.committed.size}," +
-                                                "\"pending\":${bridge.committer.state.pendingDiv.size + bridge.committer.state.prevTail.size}," +
-                                                "\"level\":\"${r.level}\""
-                                        )
-                                    }.onFailure { Log.w(TAG, "ASW4 sombra falhou: ${it.message}") }
-                                }
                                 // R6/D2: commit por alinhamento (contexto×único);
                                 // provisório é revisável, comprometido não.
                                 val info = committer.onWindow(
@@ -7688,6 +7728,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             val countersNow = pipelineNow?.counters()
             var terminalSummary: LiveTerminalSummary? = null
             var terminalExtra = ""
+            if (!liveLabPathRan) {
             if (countersNow != null) {
                 // R7/E3: retrato do PLANO (VAD) — o corte é evidência e vai ao
                 // terminal (janelas, cortes forçados, silêncio contabilizado).
@@ -7840,6 +7881,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     appendLiveTerminal(sessionGeneration, "[FA estado] $execLine")
                 }
             }
+            } // fim do caminho antigo (chave desligada); a chave ligada já publicou resumo/terminal
             // R4/C2: cleanup do spool AGORA (worker terminal) e handle liberado.
             try { pipelineNow?.close() } catch (_: Throwable) {}
             liveMicPipeline = null
@@ -7878,6 +7920,341 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     /** R8/A1: emite um evento do caminho ao vivo com a identidade IMMUTABLE do
      * job (run/act/job/gen do snapshot) — saídas tardias de um job NÃO são
      * carimbadas com a identidade do sucessor. seq/mono continuam do carimbo. */
+    /**
+     * ASW4B — `runLiveStreamLabPath`: dono UNICO da sessao ao vivo com a chave
+     * `LiveStreamingLab.PREF_KEY` ligada (ESPEC §2). Nao existe sombra: o
+     * pipeline antigo nem inicia quando esta funcao e chamada.
+     *
+     * Ela apenas liga os seams de producao: captura no LiveRollingAudioBuffer,
+     * agenda/governador (perfil x rota x termica), decoder de janela pela rota
+     * escolhida (ORT ou whisper.cpp), ponte/contrato, Parar/cancelar e terminal
+     * do contrato. A decisao e do nucleo (LiveStreamContract); a Activity nao
+     * recalcula texto, retencao nem terminal.
+     */
+    private fun runLiveStreamLabPath(
+        source: LivePcmSource,
+        liveSettings: LiveJobSettings,
+        sessionGeneration: Long,
+        tokenReserva: Long,
+        ort: WhisperOrtRoute.LiveSelection?,
+        ortDecoder: Result<(ByteArray, () -> Boolean) -> LiveChunkResult>?,
+        terminalEmitter: LiveJobTerminalEmitter,
+        jobStartedAtMs: Long,
+    ) {
+        if (!liveStreamSessionGate.claim()) {
+            // Inalcançável no fluxo normal (o worker anterior é aguardado até o
+            // terminal), mas a invariante é explícita: nunca dois decoders.
+            Log.w(TAG, "ASW4B: já existe sessão do contrato decodificando; recusando a nova.")
+            liveRecusaTextoFinal = "Sessão anterior ainda decodificando (sem segundo decodificador)."
+            return
+        }
+        val perfil = br.gov.sp.pcsp.launcher.livestream.LiveCadencePrefs.read()
+        val rota = caminhoNovoCustoRota(perfil)
+        val sessao = LiveStreamSession(
+            generation = sessionGeneration.toInt().coerceAtLeast(1),
+            profile = perfil,
+            route = rota,
+            agenda = br.gov.sp.pcsp.launcher.livestream.LiveStreamAgenda.PROFILE,
+            level = "SEGMENT",
+            phaseMs = 0L,
+            tailPadMs = 300L,
+            initialTdecHatS = if (rota.decodeMsPerWindow > 0L) rota.decodeMsPerWindow / 1000.0 else 0.55,
+        )
+        val relogio = LiveStreamClock { SystemClock.elapsedRealtime() }
+        sessao.attach(relogio) { LiveThermalAndroid.read(applicationContext) }
+        liveStreamSession = sessao
+        liveStreamFinalText = null
+        liveTextCommitter = null
+        liveOrtDecodeForPreview = null
+        livePreviewPolicy = null
+        livePreviewRunning = false
+        val ortDecode = ortDecoder?.getOrNull()
+        liveEvent(
+            "live_stream_session_start",
+            sessionGeneration,
+            fields = "\"agenda\":\"PROFILE\",\"perfil\":\"${perfil.wire}\"," +
+                "\"rota\":\"${if (ortDecode != null) "ORT" else "cpp"}\"," +
+                "\"rota_ms\":${rota.decodeMsPerWindow},\"origem_rota\":\"${rota.source}\"," +
+                "\"chave\":\"${br.gov.sp.pcsp.launcher.livestream.LiveStreamingLab.stateLabel(liveStreamLabEnabled)}\""
+        )
+        val liveJobId = TranscriptionJobResults.ledger.beginJob(
+            LiveEventIdentity.runId, activityInstanceId, sessionGeneration
+        )
+        val liveAttemptKey = TranscriptionJobResults.ledger.beginAttempt(
+            liveJobId, sessionGeneration, "live-pcm", LiveEventIdentity.runId, activityInstanceId
+        )
+        val captureActive = AtomicBoolean(true)
+        val sourceEof = AtomicBoolean(false)
+        val sourceFailed = AtomicBoolean(false)
+        val readerReason = AtomicReference("stopped")
+        val captureThread = Thread {
+            val buf = ByteArray(8192)
+            var carried = -1
+            try {
+                while (captureActive.get() && liveMicActive) {
+                    val n = try {
+                        source.read(buf)
+                    } catch (t: Throwable) {
+                        readerReason.set("source-error")
+                        sourceFailed.set(true)
+                        break
+                    }
+                    if (n < 0) {
+                        readerReason.set("eof")
+                        sourceEof.set(true)
+                        break
+                    }
+                    if (n == 0) {
+                        Thread.yield()
+                        continue
+                    }
+                    var data: ByteArray = buf
+                    var total: Int = n
+                    if (carried >= 0) {
+                        val merged = ByteArray(n + 1)
+                        merged[0] = carried.toByte()
+                        System.arraycopy(buf, 0, merged, 1, n)
+                        data = merged
+                        total = n + 1
+                    }
+                    carried = if (total % 2 != 0) data[total - 1].toInt() and 0xFF else -1
+                    val even = total - (total % 2)
+                    if (even > 0) runCatching { sessao.writePcm16(data.copyOf(even)) }
+                }
+            } finally {
+                runCatching { source.close() }
+            }
+        }.also { it.start() }
+
+        // ASW4B — LiveWindowDecoder de produção: lê a janela do buffer (com pad
+        // digital) e chama a rota ESCOLHIDA (ORT ou whisper.cpp) devolvendo o
+        // DecodeOut do contrato (palavras + segmentos com tempo).
+        val chunkIndexSeq = java.util.concurrent.atomic.AtomicInteger(0)
+        val decodificador = LiveWindowDecoder { wsSample, weSample, _level, padSamples ->
+            val pcmBytes = sessao.readWindowPcmBytes(wsSample, weSample, padSamples)
+            val result: LiveChunkResult = if (ortDecode != null) {
+                val cancelar = {
+                    sessao.isStopRequested() &&
+                        (liveStopFoiCancelamento || sessao.shouldPreempt(SystemClock.elapsedRealtime()))
+                }
+                runCatching { ortDecode(pcmBytes, cancelar) }
+                    .getOrElse { LiveChunkResult.Failed(it.message ?: "erro no ORT") }
+            } else {
+                val chunk = LivePcmPipeline.Chunk(
+                    index = chunkIndexSeq.getAndIncrement(),
+                    pcm = pcmBytes,
+                    uniqueStartSample = wsSample,
+                    uniqueEndSample = weSample,
+                )
+                transcribeLiveChunk(chunk, liveSettings, sessionGeneration, tokenReserva)
+            }
+            when (result) {
+                is LiveChunkResult.Success -> {
+                    val words = result.text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                    LiveWindowDecode(
+                        words = words,
+                        segments = result.segments.map {
+                            SegmentTime(it.text, it.t0Ms.toDouble(), it.t1Ms.toDouble())
+                        },
+                        wordTimes = emptyList(),
+                    )
+                }
+                is LiveChunkResult.NoSpeech -> LiveWindowDecode()
+                is LiveChunkResult.Cancelled -> LiveWindowDecode()
+                is LiveChunkResult.Failed -> {
+                    sessao.noteDecodeFailure((weSample - wsSample) + padSamples)
+                    LiveWindowDecode()
+                }
+            }
+        }
+
+        var eofDrained = false
+        try {
+            while (!sessao.isFinalized()) {
+                if (sourceFailed.get() && !sessao.isStopRequested()) {
+                    sessao.noteSourceFailure()
+                    sessao.requestStop(SystemClock.elapsedRealtime())
+                }
+                val plan = sessao.onTick()
+                if (plan != null) {
+                    val decode = decodificador.decode(plan.wsSample, plan.weSample, plan.level, plan.padSamples)
+                    val outcome = sessao.onPassCompleted(plan, decode)
+                    if (outcome?.applied == true) {
+                        liveDecodeWindowsCount += 1
+                        publishLiveStreamText(sessionGeneration, sessao)
+                        liveEvent(
+                            "live_stream_pass",
+                            sessionGeneration,
+                            plan.passIndex,
+                            fields = "\"ws\":${plan.wsSample / 16},\"we\":${plan.weSample / 16}," +
+                                "\"reason\":\"${plan.reason.name}\",\"k_commit\":${outcome.result?.kCommit ?: 0}," +
+                                "\"forced\":${outcome.result?.forced ?: false}," +
+                                "\"partial\":${outcome.result?.partial ?: false}," +
+                                "\"committed_chars\":${sessao.committedText().length}," +
+                                "\"provisional_chars\":${sessao.provisionalText().length}"
+                        )
+                    }
+                    continue
+                }
+                if (sessao.isStopRequested() && sessao.isFinalApplied()) break
+                if (sourceEof.get() && !sessao.isStopRequested() && !eofDrained) {
+                    eofDrained = true
+                    sessao.beginEofDrain()
+                    var guard = 0
+                    while (guard++ < 2000) {
+                        val dp = sessao.nextDrainPlan() ?: break
+                        val decode = decodificador.decode(dp.wsSample, dp.weSample, dp.level, dp.padSamples)
+                        sessao.completeDrain(dp, decode)
+                        publishLiveStreamText(sessionGeneration, sessao)
+                    }
+                    break
+                }
+                Thread.sleep(50)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "ASW4B: sessão ao vivo falhou", t)
+            sessao.noteSourceFailure()
+        } finally {
+            captureActive.set(false)
+            runCatching { captureThread.join(1500) }
+        }
+
+        val receipt = sessao.finalize()
+        val terminal = sessao.terminalOrNull() ?: JobTerminalState.ERROR
+        val textoFinal = if (terminal == JobTerminalState.CANCELLED) sessao.committedText() else sessao.finalText()
+        liveStreamFinalText = textoFinal
+        publishLiveStreamText(sessionGeneration, sessao)
+        if (liveAttemptKey != null && textoFinal.isNotBlank()) {
+            runCatching { TranscriptionJobResults.ledger.appendSegment(liveAttemptKey, textoFinal) }
+        }
+        val statusNativo = when (terminal) {
+            JobTerminalState.SUCCESS, JobTerminalState.PARTIAL, JobTerminalState.NO_SPEECH -> "ok"
+            JobTerminalState.CANCELLED -> "cancelled"
+            JobTerminalState.ERROR -> "error"
+        }
+        val publicado = runCatching {
+            TranscriptionJobResults.ledger.publishJob(liveJobId, sessionGeneration, terminal, statusNativo)
+        }.getOrNull()
+        val statusResumo = when (terminal) {
+            JobTerminalState.SUCCESS -> WhisperResumoStatus.CONCLUIDO
+            JobTerminalState.PARTIAL, JobTerminalState.NO_SPEECH -> WhisperResumoStatus.PARCIAL
+            JobTerminalState.CANCELLED -> WhisperResumoStatus.CANCELADO
+            JobTerminalState.ERROR -> WhisperResumoStatus.ERRO
+        }
+        val capturaMs = sessao.capturedSamples() * 1000L / 16_000L
+        mostrarResumo(
+            modelo = liveSettings.modelLabel,
+            backendLabel = liveSettings.backendLabel,
+            hardwareEfetivo = hardwareEfetivoLiveParaCartao(liveSettings.backendLabel, "stop_contrato"),
+            concluidos = if (terminal == JobTerminalState.SUCCESS) 1 else 0,
+            total = 1,
+            duracaoMs = capturaMs.takeIf { it > 0L },
+            tempoMs = null,
+            statusResumo = statusResumo,
+            streaming = true,
+            geracao = sessionGeneration,
+        )
+        liveResumoPublicado = true
+        liveRecusaTextoFinal = "Ao vivo — terminal ${terminal.wire} (contrato ASW4B)"
+        liveEvent(
+            "live_stream_terminal",
+            sessionGeneration,
+            fields = "\"terminal\":\"${terminal.wire}\",\"terminal_count\":${receipt.terminalCount}," +
+                "\"committed_words\":${receipt.committedWords},\"forced_words\":${receipt.forcedWords}," +
+                "\"unresolved\":${receipt.unresolvedDropped},\"loop_held\":${receipt.loopHeld}," +
+                "\"presence_held\":${receipt.presenceHeld},\"ceiling_separated\":${receipt.ceilingSeparated}," +
+                "\"closure_tail\":${receipt.closureTail},\"coverage_gaps\":${receipt.coverageGap}," +
+                "\"lost_samples\":${receipt.lostSamples},\"inflight_at_click\":${receipt.inflightAtClick}," +
+                "\"inflight_reused\":${receipt.inflightReused},\"inflight_reason\":\"${receipt.inflightReason}\"," +
+                "\"final_reason\":\"${receipt.finalPassReason}\",\"pad_ms\":${receipt.finalPassPadMs}," +
+                "\"click_to_terminal_s\":${receipt.clickToTerminalS}," +
+                "\"ledger_publicado\":${publicado != null},\"audit_vazio\":${publicado?.audit()?.isEmpty() ?: false}," +
+                "\"wer_elegivel\":${publicado?.werEligible ?: false},\"chars\":${textoFinal.length}," +
+                "\"reader\":\"${readerReason.get()}\""
+        )
+        val summary = LiveTerminalSummary(
+            cancelled = terminal == JobTerminalState.CANCELLED,
+            durationMs = SystemClock.elapsedRealtime() - jobStartedAtMs,
+            capturedSamples = sessao.capturedSamples(),
+            processedSamples = sessao.traces.sumOf { it.weSample - it.wsSample },
+            okSamples = sessao.traces.sumOf { it.weSample - it.wsSample },
+            silenceSamples = 0L,
+            failedSamples = if (sessao.decodeFailureCount() > 0) 1L else 0L,
+            cancelledSamples = 0L,
+            lostSamples = sessao.buffer.lostSamples(),
+            lateLostSamples = 0L,
+            oddBytesDropped = 0L,
+            sourceFailure = if (sessao.isSourceFailed()) "falha na fonte" else null,
+            storageFailure = null,
+            sourceStalled = false,
+            readerReason = readerReason.get() ?: "",
+            uniqueSamples = 0L,
+            contextualSamples = 0L,
+            successChunks = sessao.traces.size,
+            noSpeechChunks = 0,
+            failedChunks = sessao.decodeFailureCount(),
+            cancelledChunks = 0,
+            digitalZeroSkippedChunks = 0,
+            lastError = null,
+            effective = liveSettings.describe(),
+            listenerErrors = 0,
+            identity = terminalEmitter.identity.shortForm,
+            silenceSkippedSamples = 0L,
+            planSummary = "buffer rolante ASW4B (${sessao.traces.size} passadas)",
+        )
+        val outcome = when (terminal) {
+            JobTerminalState.SUCCESS -> LiveJobOutcome.SUCCESS
+            JobTerminalState.PARTIAL -> LiveJobOutcome.PARTIAL
+            JobTerminalState.NO_SPEECH -> LiveJobOutcome.NO_SPEECH
+            JobTerminalState.CANCELLED -> LiveJobOutcome.CANCELLED
+            JobTerminalState.ERROR -> LiveJobOutcome.ERROR
+        }
+        terminalEmitter.emit(
+            outcome = outcome,
+            reason = "terminal do contrato: ${terminal.wire}",
+            phase = LiveJobPhase.TEARDOWN,
+            durationMs = SystemClock.elapsedRealtime() - jobStartedAtMs,
+            decodeWindows = sessao.traces.size,
+            decodeWallMs = 0L,
+            summary = summary,
+            extraFields = "\"terminal_contrato\":\"${terminal.wire}\",\"coverage_gaps\":${receipt.coverageGap}," +
+                "\"rota\":\"${if (ortDecode != null) "ORT" else "cpp"}\"",
+        )
+        liveStreamSessionGate.release()
+    }
+
+    /** Custo da rota para o governador (mesmo benchmark de streaming da tela de modelos). */
+    private fun caminhoNovoCustoRota(
+        perfil: br.gov.sp.pcsp.launcher.livestream.LiveCadenceProfile,
+    ): LiveRouteCost {
+        val fallback = LiveRouteCost(0L, "sem benchmark")
+        return runCatching {
+            val store = LocalAsrHost.benchmarkStore(this)
+            val stored = store.loadStreaming() ?: return fallback
+            val pontos = stored.pointsByModel().values.flatten().filter { it.valid && it.finishMs > 0.0 }
+            val melhor = pontos.minByOrNull { it.finishMs } ?: return fallback
+            LiveRouteCost(
+                decodeMsPerWindow = melhor.finishMs.toLong(),
+                source = "benchmark ${melhor.modelId} (${perfil.wire})",
+            )
+        }.getOrDefault(fallback)
+    }
+
+    /** ASW4B — publica COMMITTED + cauda provisória do contrato na tela. */
+    private fun publishLiveStreamText(gen: Long, sessao: LiveStreamSession) {
+        val texto = sessao.displayText()
+        runOnUiThread {
+            if (!isDestroyed && whisperSession.isCurrent(gen)) {
+                val tv = liveTranscriptText
+                if (tv.text.toString() != texto) {
+                    tv.setText(texto)
+                    if (texto.isNotEmpty()) tv.setSelection(texto.length)
+                }
+                runCatching { liveCoveredAudioMs = sessao.capturedSamples() / 16L }
+            }
+        }
+    }
+
     private fun emitLiveEventWithIdentity(name: String, identity: LiveJobIdentity, fields: String) {
         val header = liveStamp.headerFor(identity)
         val extras = fields.removePrefix("{").removeSuffix("}")

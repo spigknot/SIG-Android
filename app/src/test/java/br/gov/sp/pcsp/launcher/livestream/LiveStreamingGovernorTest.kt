@@ -83,15 +83,32 @@ class LiveStreamingGovernorTest {
     }
 
     @Test
-    fun statusSeveroJaDesaceleraSemPrecisarDePele() {
+    fun statusSeveroDesaceleraEquilibradoParaG2() {
         val severo = LiveThermalReading(skinC = null, thermalStatus = LIVE_THERMAL_STATUS_SEVERE, source = "status")
         val decisao = LiveStreamingGovernor.decide(
             requested = LiveCadenceProfile.BALANCED,
             route = rotaRapida,
             thermal = severo,
+            adaptiveStepMs = 1_050L,
         )
+        // ASW4B — Equilibrado é o "governador G0→G2": o passo adaptativo (G0)
+        // cede ao G2 (1,75 s) sob proteção, sem ir ao G3.
         assertEquals("thermal_limite", decisao.adjustedBy)
-        assertEquals(LiveCadenceProfile.LONG, decisao.effective)
+        assertEquals(LiveCadenceProfile.BALANCED, decisao.effective)
+        assertEquals(LiveCadenceProfile.BALANCED.stepMs, decisao.stepMs)
+        assertFalse(decisao.adaptive)
+    }
+
+    @Test
+    fun equilibradoSemTermicaUsaPassoAdaptativoG0() {
+        val decisao = LiveStreamingGovernor.decide(
+            requested = LiveCadenceProfile.BALANCED,
+            route = rotaRapida,
+            adaptiveStepMs = 1_250L,
+        )
+        assertTrue(decisao.adaptive)
+        assertEquals(1_250L, decisao.stepMs)
+        assertNull(decisao.adjustedBy)
     }
 
     @Test

@@ -51,6 +51,14 @@ enum class LiveCadenceProfile(
     ),
     ;
 
+    /**
+     * Cadência base adaptativa (G0) quando o perfil está livre de proteção:
+     * só o **Equilibrado** — é o "governador G0→G2" da ESPEC §4.1: começa no
+     * autopaced do governador e a proteção térmica o leva a G2 (1,75 s).
+     * `Rápido` é G1 fixo e `Longo` é G3 fixo.
+     */
+    val adaptiveBase: Boolean get() = this == BALANCED
+
     /** Perfil seguinte mais lento (null no mais longo). */
     fun slower(): LiveCadenceProfile? = when (this) {
         FAST -> BALANCED
@@ -135,6 +143,8 @@ data class LiveCadenceDecision(
     val reason: String,
     val thermal: LiveThermalReading,
     val route: LiveRouteCost,
+    /** `true` = o passo efetivo é o autopaced G0 (medido), não `stepMs` do perfil. */
+    val adaptive: Boolean = false,
 ) {
     /** Entrada para o recibo da sessão. */
     fun receiptLine(passIndex: Int): LiveCadenceReceiptLine =
@@ -184,15 +194,20 @@ object LiveStreamingGovernor {
         requested: LiveCadenceProfile,
         route: LiveRouteCost,
         thermal: LiveThermalReading = LiveThermalReading.unavailable(),
+        adaptiveStepMs: Long? = null,
     ): LiveCadenceDecision {
         var effective = requested
         var adjustedBy: String? = null
         var reason = "perfil"
+        var adaptive = effective.adaptiveBase && adaptiveStepMs != null
+        var stepMs = if (adaptive && adaptiveStepMs != null) adaptiveStepMs else effective.stepMs
 
         if (!supported(effective, route)) {
             val fasterFallback = LiveCadenceProfile.entries.firstOrNull { it != effective && supported(it, route) }
             if (fasterFallback != null) {
                 effective = fasterFallback
+                adaptive = false
+                stepMs = effective.stepMs
                 adjustedBy = "route"
                 reason = "rota não comporta ${requested.wire}; ajustado para ${effective.wire}"
             } else {
@@ -202,12 +217,26 @@ object LiveStreamingGovernor {
         }
 
         if (thermal.atLimit) {
-            val slowestOk = LiveCadenceProfile.entries.lastOrNull { supported(it, route) }
-            if (slowestOk != null && slowestOk.stepMs > effective.stepMs) {
-                effective = slowestOk
+            // ASW4B — a proteção do Equilibrado é G2 (1,75 s), o contrato do
+            // perfil "governador G0→G2"; nos demais perfis vai ao passo mais
+            // lento que a rota comporta (contrato da ASW4).
+            val protected = if (requested == LiveCadenceProfile.BALANCED) {
+                if (supported(LiveCadenceProfile.BALANCED, route)) LiveCadenceProfile.BALANCED else null
+            } else {
+                LiveCadenceProfile.entries.lastOrNull { supported(it, route) }
+            }
+            val protectedStep = protected?.stepMs
+            if (protectedStep != null && protectedStep > stepMs) {
+                effective = protected
+                stepMs = protectedStep
+                adaptive = false
                 adjustedBy = "thermal_limite"
                 reason = "pele ${thermal.skinC ?: "-"} °C / status ${thermal.thermalStatus}: proteção acima do perfil"
-            } else if (slowestOk == null) {
+            } else if (protectedStep != null) {
+                // Já está no passo protegido ou mais lento: não acelera; registra a proteção.
+                adjustedBy = "thermal_limite"
+                reason = "pele ${thermal.skinC ?: "-"} °C / status ${thermal.thermalStatus}: proteção acima do perfil"
+            } else {
                 adjustedBy = "thermal_limite"
                 reason = "proteção térmica sem rota que comporte os passos"
             }
@@ -219,11 +248,12 @@ object LiveStreamingGovernor {
         return LiveCadenceDecision(
             requested = requested,
             effective = effective,
-            stepMs = effective.stepMs,
+            stepMs = stepMs,
             adjustedBy = adjustedBy,
             reason = reason,
             thermal = thermal,
             route = route,
+            adaptive = adaptive,
         )
     }
 }

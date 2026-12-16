@@ -197,10 +197,12 @@ class TranscriptionJobResult(
                 if (origin != TextOrigin.NONE) out += "sem_fala_com_texto"
             }
             JobTerminalState.PARTIAL -> {
-                // ASW4: parcial é execução bem-sucedida com retenção declarada —
-                // o status nativo é "ok" e cada retenção viaja no recibo do Parar.
+                // ASW4B — parcial é desfecho PRÓPRIO de ponta a ponta: o status
+                // nativo continua "ok" (a execução concluiu), o código de retorno
+                // é RC_PARTIAL (nunca RC_SUCCESS) e o export marca parcial com
+                // motivo próprio; cada retenção viaja no recibo do Parar.
                 if (!nativeStatus.equals("ok", ignoreCase = true)) out += "parcial_status_nativo_$nativeStatus"
-                if (resultCode != RC_SUCCESS) out += "parcial_rc_$resultCode"
+                if (resultCode != RC_PARTIAL) out += "parcial_rc_$resultCode"
                 if (origin == TextOrigin.NONE) out += "parcial_sem_decode"
             }
         }
@@ -242,11 +244,12 @@ class TranscriptionJobResult(
         const val RC_ERROR = 1
         const val RC_CANCELLED = 2
         const val RC_NO_SPEECH = 3
+        const val RC_PARTIAL = 4
 
-        /** Código de retorno coerente com cada terminal. */
+        /** Código de retorno coerente com cada terminal (PARTIAL nunca é RC_SUCCESS). */
         fun resultCodeOf(terminal: JobTerminalState): Int = when (terminal) {
             JobTerminalState.SUCCESS -> RC_SUCCESS
-            JobTerminalState.PARTIAL -> RC_SUCCESS
+            JobTerminalState.PARTIAL -> RC_PARTIAL
             JobTerminalState.ERROR -> RC_ERROR
             JobTerminalState.CANCELLED -> RC_CANCELLED
             JobTerminalState.NO_SPEECH -> RC_NO_SPEECH
@@ -631,7 +634,11 @@ object TranscriptionJobExportComposer {
                 empty = false,
                 partial = true,
                 werEligible = false,
-                reason = if (result.terminal == JobTerminalState.ERROR) "parcial_com_erro" else "parcial_cancelado",
+                reason = when {
+                    result.terminal == JobTerminalState.PARTIAL -> "parcial_terminal"
+                    result.terminal == JobTerminalState.ERROR -> "parcial_com_erro"
+                    else -> "parcial_cancelado"
+                },
                 result = result,
             )
         }

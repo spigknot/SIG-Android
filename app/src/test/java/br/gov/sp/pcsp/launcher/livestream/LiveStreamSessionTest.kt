@@ -1,0 +1,260 @@
+package br.gov.sp.pcsp.launcher.livestream
+
+import br.gov.sp.pcsp.launcher.JobTerminalState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * ASW4B — testes focais da sessão dona do caminho novo:
+ * - chave de laboratório ligada/desligada escolhe UM dono e a trava impede dois
+ *   decodificadores;
+ * - Parar com passada em voo abaixo e acima de 250 ms (reusa ou descarta);
+ * - passada final acima do teto de 16 s, com pad de 300 ms;
+ * - proteção térmica trocando a cadência do Equilibrado (G0→G2) com recibo;
+ * - perfil indisponível na rota;
+ * - cancelamento.
+ */
+class LiveStreamSessionTest {
+
+    private class Relogio(var ms: Long = 0L) : LiveStreamClock {
+        override fun nowMs(): Long = ms
+    }
+
+    private fun pcmBytes(samples: Int, amplitude: Int = 1000): ByteArray {
+        val out = ByteArray(samples * 2)
+        for (i in 0 until samples) {
+            val v = if (i % 2 == 0) amplitude else -amplitude
+            out[2 * i] = (v and 0xFF).toByte()
+            out[2 * i + 1] = ((v shr 8) and 0xFF).toByte()
+        }
+        return out
+    }
+
+    private fun decode(vararg palavras: String) = LiveWindowDecode(
+        words = palavras.toList(),
+        segments = listOf(SegmentTime(palavras.joinToString(" "), 0.0, 1000.0)),
+        wordTimes = emptyList(),
+    )
+
+    private fun sessao(
+        agenda: LiveStreamAgenda,
+        relogio: Relogio,
+        profile: LiveCadenceProfile = LiveCadenceProfile.BALANCED,
+        route: LiveRouteCost = LiveRouteCost(900L, "R1"),
+        thermal: () -> LiveThermalReading = { LiveThermalReading.unavailable() },
+    ): LiveStreamSession {
+        val s = LiveStreamSession(
+            generation = 1,
+            profile = profile,
+            route = route,
+            agenda = agenda,
+            level = "SEGMENT",
+            phaseMs = 0L,
+            tailPadMs = 300L,
+            initialTdecHatS = 0.55,
+        )
+        s.attach(relogio, thermal)
+        return s
+    }
+
+    @Test
+    fun chaveEscolheUmUnicoDonoENuncaDoisDecodificadores() {
+        // desligada (ausente ou false) = pipeline antigo; ligada = sessão nova
+        assertFalse(LiveStreamingLab.enabled(null))
+        assertFalse(LiveStreamingLab.enabled(false))
+        assertTrue(LiveStreamingLab.enabled(true))
+        assertEquals(LiveStreamEngineOwner.LEGACY_PIPELINE, LiveStreamOwnership.owner(false))
+        assertEquals(LiveStreamEngineOwner.CONTRACT_SESSION, LiveStreamOwnership.owner(true))
+        for (ligada in listOf(false, true)) {
+            val dono = LiveStreamOwnership.owner(ligada)
+            val velho = LiveStreamOwnership.legacyPipelineAllowed(dono)
+            val novo = LiveStreamOwnership.contractSessionAllowed(dono)
+            assertTrue("exatamente um dono ativo", velho xor novo)
+        }
+        val trava = LiveStreamSessionGate()
+        assertTrue(trava.claim())
+        assertFalse("segunda sessão não começa com a primeira viva", trava.claim())
+        trava.release()
+        assertTrue(trava.claim())
+        trava.release()
+    }
+
+    @Test
+    fun pararComPassadaEmVooAbaixoDe250msReusaSemNovoDecode() {
+        val relogio = Relogio(1250L)
+        val s = sessao(LiveStreamAgenda.G1, relogio)
+        s.writePcm16(pcmBytes(20000)) // 1,25 s
+        val plano = s.onTick()!!
+        assertEquals(0L, plano.wsSample)
+        assertEquals(20000L, plano.weSample)
+        relogio.ms = 1350L
+        val parar = s.requestStop(1350L)
+        assertTrue(parar.plan.reuseInflight)
+        assertFalse(parar.plan.discardInflight)
+        assertEquals(150L, parar.plan.waitMs)
+        assertEquals(20000L, parar.finalAudioEndSample)
+        relogio.ms = 1450L
+        val out = s.onPassCompleted(plano, decode("oi"))
+        assertNotNull(out)
+        assertTrue(out!!.applied)
+        assertTrue(out.reusedInflight)
+        assertTrue(s.isFinalApplied())
+        // Zero re-decode: o Parar foi fechado pela própria passada reusada.
+        assertNull(s.onTick())
+        val recibo = s.finalize()
+        assertEquals(1, recibo.terminalCount)
+        assertEquals("", recibo.provisionalAtExport)
+        assertTrue(recibo.inflightAtClick)
+        assertTrue(recibo.inflightReused)
+        assertEquals(150L, recibo.clickWaitMs)
+        assertEquals(JobTerminalState.SUCCESS, recibo.terminal)
+    }
+
+    @Test
+    fun pararComPassadaEmVooAcimaDe250msDescartaEPedeFinal() {
+        val relogio = Relogio(1250L)
+        val s = sessao(LiveStreamAgenda.G1, relogio)
+        s.writePcm16(pcmBytes(20000))
+        val plano = s.onTick()!!
+        relogio.ms = 1501L // 251 ms depois do início da passada
+        val parar = s.requestStop(1501L)
+        assertFalse(parar.plan.reuseInflight)
+        assertTrue(parar.plan.discardInflight)
+        assertEquals("NAO_CONCLUIU_EM_250MS", parar.plan.reason)
+        assertEquals(LIVE_INFLIGHT_WAIT_MS, parar.plan.waitMs)
+        // o decode só termina depois do prazo: resultado obsoleto é descartado
+        relogio.ms = 1551L
+        val out = s.onPassCompleted(plano, decode("oi"))
+        assertNotNull(out)
+        assertFalse(out!!.applied)
+        assertFalse(out.reusedInflight)
+        assertFalse(s.isFinalApplied())
+        // A passada FINAL_STOP é agendada, com o pad de 300 ms, até o fim áudio
+        relogio.ms = 1551L
+        val final = s.onTick()
+        assertNotNull(final)
+        assertEquals(Reason.FINAL_STOP, final!!.reason)
+        assertEquals(20000L, final.weSample)
+        assertEquals(4800L, final.padSamples)
+        assertTrue(final.decodeHadPad)
+        // e fecha o estado
+        relogio.ms = 1651L
+        val outFinal = s.onPassCompleted(final, decode("oi"))
+        assertTrue(outFinal!!.applied)
+        assertTrue(s.isFinalApplied())
+        val recibo = s.finalize()
+        assertEquals(1, recibo.terminalCount)
+        assertTrue(recibo.inflightAtClick)
+        assertFalse(recibo.inflightReused)
+        assertEquals("NAO_CONCLUIU_EM_250MS", recibo.inflightReason)
+        assertEquals(Reason.FINAL_STOP.name, recibo.finalPassReason)
+        assertEquals(300L, recibo.finalPassPadMs)
+    }
+
+    @Test
+    fun passadaFinalAcimaDoTetoDe16sCobreTodoOAudioComPad() {
+        val relogio = Relogio(0L)
+        val s = sessao(LiveStreamAgenda.G1, relogio)
+        // 20 s de áudio, sem nenhuma passada de streaming agendada antes
+        s.writePcm16(pcmBytes(320000))
+        relogio.ms = 20000L
+        val parar = s.requestStop(20000L)
+        assertEquals(320000L, parar.finalAudioEndSample)
+        val plano = s.onTick()!!
+        assertEquals(Reason.FINAL_STOP, plano.reason)
+        assertEquals(0L, plano.wsSample)
+        assertEquals(320000L, plano.weSample) // 20 s > teto de 16 s
+        assertTrue(plano.weSample - plano.wsSample > Contract.HARD_WINDOW_CEILING_MS * 16L)
+        assertEquals(4800L, plano.padSamples)
+        assertTrue(plano.decodeHadPad)
+        relogio.ms = 21000L
+        val out = s.onPassCompleted(plano, decode("fim", "do", "audio"))
+        assertTrue(out!!.applied)
+        assertTrue(s.isFinalApplied())
+        assertEquals(320000L, s.maxWindowSamples())
+        val recibo = s.finalize()
+        assertEquals(1, recibo.terminalCount)
+        assertEquals(320000L, recibo.finalAudioEndSample)
+        assertEquals(300L, recibo.finalPassPadMs)
+        assertEquals("FINAL_STOP", recibo.finalPassReason)
+    }
+
+    @Test
+    fun protecaoTermicaTrocaACadenciaDoEquilibradoERegistraNoRecibo() {
+        val relogio = Relogio(0L)
+        var quente = false
+        val s = sessao(
+            LiveStreamAgenda.PROFILE,
+            relogio,
+            profile = LiveCadenceProfile.BALANCED,
+            route = LiveRouteCost(900L, "R1 12s ≈ 1,1 s"),
+            thermal = {
+                if (quente) LiveThermalReading(skinC = 47.0, thermalStatus = 4, source = "sensor")
+                else LiveThermalReading.unavailable()
+            },
+        )
+        // 1ª passada: Equilibrado sem térmica → base adaptativa G0 (1,0 s)
+        s.writePcm16(pcmBytes(32000)) // 2 s
+        relogio.ms = 2000L
+        val p1 = s.onTick()!!
+        assertEquals(0L, p1.wsSample)
+        assertEquals(32000L, p1.weSample)
+        relogio.ms = 2800L
+        assertTrue(s.onPassCompleted(p1, LiveWindowDecode(), 0.8)!!.applied)
+        assertEquals(1, s.cadence.entries.size)
+        assertNull(s.cadence.entries[0].adjustedBy)
+        assertEquals("BALANCED", s.cadence.entries[0].profile)
+        // 2ª passada: térmica no limite → proteção acima do perfil vai a G2 (1,75 s)
+        quente = true
+        s.writePcm16(pcmBytes(32000)) // total 4 s (64000 amostras)
+        relogio.ms = 4000L
+        val p2 = s.onTick()
+        assertNotNull("captured-analysed (2 s) cabe no passo protegido de 1,75 s", p2)
+        assertEquals(2, s.cadence.entries.size)
+        assertEquals("BALANCED", s.cadence.entries[1].profile)
+        assertEquals("thermal_limite", s.cadence.entries[1].adjustedBy)
+        assertEquals(1750L, s.cadence.entries[1].stepMs)
+        assertEquals(47.0, s.cadence.entries[1].skinC!!, 1e-9)
+        assertEquals(listOf("thermal_limite"), s.cadence.adjustReasons())
+    }
+
+    @Test
+    fun perfilIndisponivelNaRotaEClaraComMotivo() {
+        val rotaLenta = LiveRouteCost(2_700L, "Small NPU")
+        val opcoes = LiveStreamingGovernor.options(rotaLenta)
+        assertTrue(opcoes.none { it.available })
+        assertTrue(opcoes.all { it.reason.contains("não cabe") })
+        val decisao = LiveStreamingGovernor.decide(LiveCadenceProfile.FAST, rotaLenta)
+        assertEquals("route", decisao.adjustedBy)
+        assertTrue(decisao.reason.contains("nenhum perfil"))
+        // Rota que não comporta FAST (1,25 s) ajusta com aviso, nunca em silêncio.
+        val decisao2 = LiveStreamingGovernor.decide(LiveCadenceProfile.FAST, LiveRouteCost(1_500L, "tiny CPU"))
+        assertEquals("route", decisao2.adjustedBy)
+        assertEquals(LiveCadenceProfile.BALANCED, decisao2.effective)
+    }
+
+    @Test
+    fun cancelamentoViraCancelledSemConfirmarCaudaNemCriarNovoTerminal() {
+        val relogio = Relogio(1250L)
+        val s = sessao(LiveStreamAgenda.G1, relogio)
+        s.writePcm16(pcmBytes(20000))
+        val plano = s.onTick()!!
+        relogio.ms = 1300L
+        // simula o usuário cancelando com a passada ainda em voo
+        assertEquals(JobTerminalState.CANCELLED, s.cancel())
+        assertTrue(s.isFinalized())
+        assertEquals(JobTerminalState.CANCELLED, s.terminalOrNull())
+        // resultado atrasado da passada não altera estado/terminal
+        assertNull(s.onPassCompleted(plano, decode("oi")))
+        assertNull(s.onTick())
+        val recibo = s.finalize()
+        assertEquals(JobTerminalState.CANCELLED, recibo.terminal)
+        assertEquals(1, recibo.terminalCount)
+        assertEquals("", recibo.provisionalAtExport)
+        assertFalse(s.isFinalApplied())
+    }
+}

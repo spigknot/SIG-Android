@@ -57,8 +57,17 @@ class LiveStreamBridge(
             val localWs = (wsSample - pcmStartSample).coerceAtLeast(0L)
             val localWe = (weSample - pcmStartSample).coerceAtMost(pcm.size.toLong())
             if (localWe > localWs) {
-                evidence = liveVadEvidence(pcm, localWs, localWe)
-                evidenceAbs = liveSilenceEvidenceAbs(pcm, localWs, localWe)
+                // ASW4B — a evidência publicada no contrato tem coordenadas
+                // ABSOLUTAS do fluxo (as fórmulas devolvem posições relativas
+                // ao array; somar o início absoluto do PCM fecha o furo que
+                // deixava a barreira de silêncio deslocada quando o chunk
+                // começava depois da amostra 0).
+                evidence = liveVadEvidence(pcm, localWs, localWe).map {
+                    Evidence(it.kind, it.startSample + pcmStartSample, it.endSample + pcmStartSample)
+                }
+                evidenceAbs = liveSilenceEvidenceAbs(pcm, localWs, localWe).map {
+                    Evidence(it.kind, it.startSample + pcmStartSample, it.endSample + pcmStartSample)
+                }
             } else {
                 evidence = emptyList()
                 evidenceAbs = emptyList()
@@ -89,6 +98,45 @@ class LiveStreamBridge(
         }
         passIndex += 1
         return committer.onPass(inp)
+    }
+
+    /**
+     * ASW4B — caminho direto do decodificador de janela: recebe o
+     * [LiveWindowDecode] cru (palavras, segmentos e tempos de token) e a
+     * evidência já calculada em coordenadas absolutas, e monta o `PassInput`
+     * sem re-tokenizar texto. É a ponte que a sessão de produção e o
+     * diferencial usam; a geometria/razão continuam sendo do chamador.
+     */
+    fun onDecode(
+        decode: LiveWindowDecode,
+        wsSample: Long,
+        weSample: Long,
+        reason: Reason = Reason.STREAMING,
+        decodeEndSample: Long = weSample,
+        decodeHadPad: Boolean = false,
+        evidence: List<Evidence> = emptyList(),
+        evidenceAbs: List<Evidence> = emptyList(),
+        passIndex: Int = 0,
+    ): PassResult {
+        if (weSample <= wsSample) return PassResult(dropped = true)
+        val inp = PassInput(
+            generation = generation,
+            wsSample = wsSample,
+            weSample = weSample,
+            words = decode.words,
+            segments = decode.segments,
+            reason = reason,
+            evidence = evidence,
+            evidenceAbs = evidenceAbs,
+            declaredLevel = level,
+            decodeEndSample = decodeEndSample,
+            decodeHadPad = decodeHadPad,
+            wordTimes = decode.wordTimes,
+            passIndex = passIndex,
+        )
+        val r = committer.onPass(inp)
+        this.passIndex += 1
+        return r
     }
 
     /** Registra a decisão de cadência da passada corrente (recibo §4.3). */
