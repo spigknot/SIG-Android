@@ -41,9 +41,9 @@ class GravacaoResultadoFinal(
         return resultado.terminal == terminal
     }
 
-    /** Terminal do ACK correspondente (NoSpeech continua SUCCESS para o Service). */
+    /** Terminal do ACK correspondente (NoSpeech e Partial continuam SUCCESS para o Service). */
     fun terminalDeAck(): String = when (publicado) {
-        JobTerminalState.SUCCESS, JobTerminalState.NO_SPEECH -> "SUCCESS"
+        JobTerminalState.SUCCESS, JobTerminalState.NO_SPEECH, JobTerminalState.PARTIAL -> "SUCCESS"
         JobTerminalState.CANCELLED -> "CANCELLED"
         JobTerminalState.ERROR, null -> "ERROR"
     }

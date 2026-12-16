@@ -49,9 +49,17 @@ enum class TextOrigin {
     NONE,
 }
 
-/** Estado terminal do job, com o rótulo usado pelo serviço/relatório. */
+/**
+ * Estado terminal do job, com o rótulo usado pelo serviço/relatório.
+ *
+ * `PARTIAL` (ASW4) é o desfecho **honesto** de uma sessão com texto útil mas
+ * com retenção/pendência declarada (loop retido, presença, separação de teto,
+ * lacuna de cobertura ou cauda do fechamento). Nunca é elegível como sucesso
+ * integral; quem exige integral usa `SUCCESS`.
+ */
 enum class JobTerminalState(val wire: String) {
     SUCCESS("SUCCESS"),
+    PARTIAL("PARTIAL"),
     CANCELLED("CANCELLED"),
     ERROR("ERROR"),
     NO_SPEECH("NO_SPEECH"),
@@ -188,6 +196,13 @@ class TranscriptionJobResult(
                 if (resultCode != RC_NO_SPEECH) out += "sem_fala_rc_$resultCode"
                 if (origin != TextOrigin.NONE) out += "sem_fala_com_texto"
             }
+            JobTerminalState.PARTIAL -> {
+                // ASW4: parcial é execução bem-sucedida com retenção declarada —
+                // o status nativo é "ok" e cada retenção viaja no recibo do Parar.
+                if (!nativeStatus.equals("ok", ignoreCase = true)) out += "parcial_status_nativo_$nativeStatus"
+                if (resultCode != RC_SUCCESS) out += "parcial_rc_$resultCode"
+                if (origin == TextOrigin.NONE) out += "parcial_sem_decode"
+            }
         }
         if (werEligible && partial) out += "wer_em_parcial"
         val joined = blocks.joinToString("\n") { it.text.trim() }.trim()
@@ -231,6 +246,7 @@ class TranscriptionJobResult(
         /** Código de retorno coerente com cada terminal. */
         fun resultCodeOf(terminal: JobTerminalState): Int = when (terminal) {
             JobTerminalState.SUCCESS -> RC_SUCCESS
+            JobTerminalState.PARTIAL -> RC_SUCCESS
             JobTerminalState.ERROR -> RC_ERROR
             JobTerminalState.CANCELLED -> RC_CANCELLED
             JobTerminalState.NO_SPEECH -> RC_NO_SPEECH
@@ -604,6 +620,7 @@ object TranscriptionJobExportComposer {
                     JobTerminalState.ERROR -> "erro_sem_decode"
                     JobTerminalState.NO_SPEECH -> "sem_fala"
                     JobTerminalState.SUCCESS -> "sucesso_sem_texto"
+                    JobTerminalState.PARTIAL -> "parcial_sem_texto"
                 },
                 result = result,
             )

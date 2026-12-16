@@ -114,6 +114,28 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     private lateinit var buttonVad: TextView
     private lateinit var cppDecodingControls: LinearLayout
     private val selectorPrefs by lazy { getSharedPreferences("whisper", MODE_PRIVATE) }
+
+    /**
+     * ASW4 — chave de laboratório do caminho novo do contrato ao vivo.
+     * Desligada por padrão: com ela desligada nada do contrato novo é consultado
+     * e `LiveTextCommitter`/`LiveRepairPass`/pipeline seguem intactos.
+     */
+    private val liveStreamLabEnabled by lazy {
+        br.gov.sp.pcsp.launcher.livestream.LiveStreamingLab.enabled(
+            selectorPrefs.getBoolean(
+                br.gov.sp.pcsp.launcher.livestream.LiveStreamingLab.PREF_KEY,
+                br.gov.sp.pcsp.launcher.livestream.LiveStreamingLab.DEFAULT_ENABLED,
+            )
+        )
+    }
+
+    /**
+     * ASW4 — sessão-sombra do contrato novo. Só existe com a chave ligada e
+     * **nunca publica texto**: roda o núcleo portado e emite o recibo para a
+     * prova de campo; a publicação continua com o caminho antigo até a decisão
+     * de Gustavo/SIG2 depois da prova no aparelho (ESPEC §2.2).
+     */
+    private var liveStreamShadow: br.gov.sp.pcsp.launcher.livestream.LiveStreamBridge? = null
     private var npuDownloadActive = false
     /**
      * URI escolhida no seletor interno (snapshot da seleção).
@@ -6018,7 +6040,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 }
                 // ACK e publicação saem da MESMA fonte (um só mapeamento).
                 desfechoGravacao = when (terminalGravacao) {
-                    JobTerminalState.SUCCESS, JobTerminalState.NO_SPEECH -> "SUCCESS"
+                    JobTerminalState.SUCCESS, JobTerminalState.NO_SPEECH, JobTerminalState.PARTIAL -> "SUCCESS"
                     JobTerminalState.CANCELLED -> "CANCELLED"
                     JobTerminalState.ERROR -> "ERROR"
                 }
@@ -7240,6 +7262,36 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                                 // R02/Frente C — cobertura de áudio até aqui (ms).
                                 val coveredMs = chunk.uniqueEndSample / 16L
                                 if (coveredMs > liveCoveredAudioMs) liveCoveredAudioMs = coveredMs
+                                // ASW4 — SOMBRA do contrato novo (só com a chave de laboratório
+                                // ligada). Não publica texto e não altera o caminho antigo:
+                                // alimenta o `LiveStreamCommitter` portado com texto, segmentos
+                                // reais e PCM do chunk, e emite o recibo no log do lab.
+                                if (liveStreamLabEnabled) {
+                                    runCatching {
+                                        val bridge = liveStreamShadow
+                                            ?: br.gov.sp.pcsp.launcher.livestream.LiveStreamBridge(
+                                                generation = sessionGeneration.toInt(),
+                                            ).also { liveStreamShadow = it }
+                                        val r = bridge.onWindow(
+                                            text = result.text,
+                                            segments = result.segments,
+                                            wsSample = chunk.uniqueStartSample,
+                                            weSample = chunk.uniqueEndSample,
+                                            reason = br.gov.sp.pcsp.launcher.livestream.Reason.STREAMING,
+                                            pcmBytes = chunk.pcm,
+                                            pcmStartSample = chunk.uniqueStartSample - chunk.contextSamplesInChunk.toLong(),
+                                        )
+                                        liveEvent(
+                                            "live_stream_shadow",
+                                            sessionGeneration,
+                                            chunk.index,
+                                            fields = "\"k_commit\":${r.kCommit}," +
+                                                "\"committed_words\":${bridge.committer.state.committed.size}," +
+                                                "\"pending\":${bridge.committer.state.pendingDiv.size + bridge.committer.state.prevTail.size}," +
+                                                "\"level\":\"${r.level}\""
+                                        )
+                                    }.onFailure { Log.w(TAG, "ASW4 sombra falhou: ${it.message}") }
+                                }
                                 // R6/D2: commit por alinhamento (contexto×único);
                                 // provisório é revisável, comprometido não.
                                 val info = committer.onWindow(

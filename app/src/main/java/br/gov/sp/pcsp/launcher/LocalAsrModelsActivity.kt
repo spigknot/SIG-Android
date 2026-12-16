@@ -45,6 +45,9 @@ class LocalAsrModelsActivity : AppCompatActivity() {
 
     private lateinit var cardsContainer: LinearLayout
     private lateinit var statusText: TextView
+    /** ASW4 — seção de perfil de cadência (texto de ajuda e botão seletor). */
+    private lateinit var cadenceHelp: TextView
+    private lateinit var cadenceButton: Button
     private lateinit var manifest: LocalAsrManifest.Manifest
     private var category: String = CATEGORY_OFFLINE
     private val refreshGeneration = AtomicLong(0)
@@ -62,11 +65,64 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             if (category == CATEGORY_STREAMING) "Modelos locais — streaming" else "Modelos locais — offline"
         cardsContainer = findViewById(R.id.models_cards)
         statusText = findViewById(R.id.models_status)
+        cadenceHelp = findViewById(R.id.models_cadence_help)
+        cadenceButton = findViewById(R.id.models_cadence_button)
+        renderCadence()
+        cadenceButton.setOnClickListener {
+            val atual = br.gov.sp.pcsp.launcher.livestream.LiveCadencePrefs.read()
+            br.gov.sp.pcsp.launcher.livestream.LiveCadencePrefs.write(
+                br.gov.sp.pcsp.launcher.livestream.LiveCadencePrefs.next(atual)
+            )
+            renderCadence()
+        }
         findViewById<Button>(R.id.models_recommend).apply {
             styleModelButton()
             isEnabled = false
             setOnClickListener { showRecommendation() }
         }
+    }
+
+    /**
+     * ASW4 — custo medido da rota para a disponibilidade dos perfis: usa o
+     * último benchmark de streaming persistido (latência de uma janela). Sem
+     * benchmark, custo 0 = todos os perfis disponíveis, com a origem declarada.
+     */
+    private fun cadenceRouteCost(): br.gov.sp.pcsp.launcher.livestream.LiveRouteCost {
+        val fallback = br.gov.sp.pcsp.launcher.livestream.LiveRouteCost(0L, "sem benchmark")
+        return runCatching {
+            val store = LocalAsrHost.benchmarkStore(this)
+            val stored = store.loadStreaming() ?: return fallback
+            val pontos = stored.pointsByModel().values.flatten().filter { it.valid && it.finishMs > 0.0 }
+            val melhor = pontos.minByOrNull { it.finishMs } ?: return fallback
+            br.gov.sp.pcsp.launcher.livestream.LiveRouteCost(
+                decodeMsPerWindow = melhor.finishMs.toLong(),
+                source = "benchmark ${melhor.modelId}",
+            )
+        }.getOrDefault(fallback)
+    }
+
+    /**
+     * ASW4 — desenha a seção de cadência: perfil atual, ajuda com o custo de
+     * cada um e o motivo de indisponibilidade por rota (nunca esconde perfil).
+     */
+    private fun renderCadence() {
+        val atual = br.gov.sp.pcsp.launcher.livestream.LiveCadencePrefs.read()
+        cadenceButton.text = atual.title
+        val rota = cadenceRouteCost()
+        val opcoes = br.gov.sp.pcsp.launcher.livestream.LiveStreamingGovernor.options(rota)
+        val linhas = StringBuilder()
+        linhas.append("Custo: ").append(atual.help)
+        for (o in opcoes) {
+            if (!o.available) {
+                linhas.append("\n").append(o.profile.title).append(" indisponível: ").append(o.reason)
+            }
+        }
+        linhas.append("\nOs tempos foram medidos sobre a mesa, a ~35 °C de pele, e variam com o ambiente.")
+        linhas.append("\nOrigem do custo: ").append(rota.source).append(".")
+        if (atual == br.gov.sp.pcsp.launcher.livestream.LiveCadenceProfile.DEFAULT) {
+            linhas.append("\nPadrão de fábrica (provisório até a prova no aparelho).")
+        }
+        cadenceHelp.text = linhas.toString()
     }
 
     private class BenchmarkProgressViews(

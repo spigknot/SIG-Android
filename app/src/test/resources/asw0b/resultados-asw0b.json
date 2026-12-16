@@ -1,0 +1,1391 @@
+{
+  "casos": [
+    {
+      "id": "REPRO-asw0-por-caso",
+      "secao": "REPRO",
+      "comparacao": {
+        "sealed_total": 51,
+        "repro_total": 51,
+        "ids_so_no_selado": [],
+        "ids_so_na_reproducao": [],
+        "divergencias": [],
+        "iguais": [
+          "1.10-clique-com-EOF",
+          "1.11-resposta-tardia",
+          "1.12-geracao-antiga",
+          "1.13-Cancelar",
+          "1.7-silencio",
+          "1.8-retomada",
+          "1.9-audio-durante-cancel",
+          "1.resid-0-orig",
+          "1.resid-0-rev",
+          "1.resid-1-orig",
+          "1.resid-1-rev",
+          "1.resid-249-orig",
+          "1.resid-249-rev",
+          "1.resid-250-orig",
+          "1.resid-250-rev",
+          "1.resid-251-orig",
+          "1.resid-251-rev",
+          "2.1-nao-x-sem-nao",
+          "2.10-fechamento-pausa",
+          "2.2-numero+3comuns",
+          "2.3-nome-proprio",
+          "2.4-subdecodificado",
+          "2.5-hipotese-vazia",
+          "2.6-empate-corte",
+          "2.7-repeticao-3x",
+          "2.8-loop-espurio",
+          "2.9-positivo-acentopont",
+          "3.1-segmento-unico-10s",
+          "3.2-duas-cronologias",
+          "3.3-termo-atravessa-corte",
+          "3.4-repeticao-ponte",
+          "4.1-90s-RTF06",
+          "4.10-sobrecarga",
+          "4.2-90s-RTF14",
+          "4.3-5min-RTF06",
+          "4.4-5min-RTF14",
+          "4.5-rajadas",
+          "4.6-teto-vazio-orig",
+          "4.7-teto-naovazio-orig",
+          "4.8-cauda-01-rev",
+          "4.9-ram-pendencia",
+          "5.1-N1-janela-ausente",
+          "5.10-tipagem",
+          "5.2-N2-ordem-invertida",
+          "5.3-N3-promocao-mascarada",
+          "5.4-N4-insercao-atras",
+          "5.5-N5-falso-success",
+          "5.6-N6-relocacao",
+          "5.7-N7-loop",
+          "5.8-positivo-integral",
+          "5.9-positivo-parcial"
+        ]
+      },
+      "probe_revisado_asw0": {
+        "A_divergencia_2passos_REVISADO_ASW0": [
+          {
+            "passo": 1,
+            "k": 0,
+            "delta": [],
+            "committed": "",
+            "prevTail_apos": [
+              "autorizou",
+              "a",
+              "entrada",
+              "ontem",
+              "cedo"
+            ]
+          },
+          {
+            "passo": 2,
+            "k": 4,
+            "delta": [
+              "autorizou",
+              "a",
+              "entrada",
+              "ontem"
+            ],
+            "committed": "autorizou a entrada ontem",
+            "prevTail_apos": [
+              "cedo"
+            ]
+          },
+          {
+            "passo": 3,
+            "k": 0,
+            "delta": [],
+            "committed": "autorizou a entrada ontem",
+            "prevTail_apos": [
+              "cedo"
+            ]
+          }
+        ],
+        "B_teto_muitas_REVISADO_ASW0": {
+          "k": 1,
+          "forced": true,
+          "partial": true,
+          "committedText": "palavra",
+          "delta": [
+            "palavra"
+          ]
+        },
+        "B2_teto_2palavras_REVISADO_ASW0": {
+          "k": 1,
+          "forced": true,
+          "partial": true,
+          "committedText": "nova"
+        },
+        "C_assinatura_revisado": "(st, ws, we, words, segments, reason, vad_silence_evidence=False, seg_valid=True)",
+        "C_assinatura_original": "(st, ws, we, words, segments, reason)",
+        "D_vazio_apos16s_REVISADO_ASW0": {
+          "retorno": {
+            "delta": [],
+            "kCommit": 0,
+            "empty_hold": true,
+            "stall": 1
+          },
+          "forced_total": 0
+        },
+        "E_20s_inwindow_REVISADO_ASW0": {
+          "k": 1,
+          "trim": 297600,
+          "committedText": "nova"
+        }
+      },
+      "veredito": "PASS"
+    },
+    {
+      "id": "R1.01-residuo-0-amostras",
+      "secao": "R1",
+      "residual_amostras": 0,
+      "reuso_asw0b": {
+        "allowed": true,
+        "deny": [],
+        "residual_samples": 0,
+        "coverage": [
+          0,
+          80000
+        ],
+        "pad_samples": 4800
+      },
+      "committed": "ele disse",
+      "terminal": "SUCCESS",
+      "traco_original_asw0": {
+        "promove_em_voo": true,
+        "dropped": []
+      },
+      "dropped_asw0b": [],
+      "veredito": "PASS",
+      "nota": "lacuna de cobertura simulada; nao afirma duracao de palavra"
+    },
+    {
+      "id": "R1.02-residuo-1-amostra",
+      "secao": "R1",
+      "residual_amostras": 1,
+      "reuso_asw0b": {
+        "allowed": false,
+        "deny": [
+          "RESIDUAL_NAO_ZERO:1",
+          "SEM_EQUIVALENCIA_FECHAMENTO"
+        ],
+        "residual_samples": 1,
+        "coverage": [
+          0,
+          80000
+        ],
+        "pad_samples": 0
+      },
+      "committed": "ele disse",
+      "terminal": "SUCCESS",
+      "traco_original_asw0": {
+        "promove_em_voo": true,
+        "dropped": []
+      },
+      "dropped_asw0b": [],
+      "veredito": "PASS",
+      "nota": "lacuna de cobertura simulada; nao afirma duracao de palavra"
+    },
+    {
+      "id": "R1.03-residuo-1ms",
+      "secao": "R1",
+      "residual_amostras": 16,
+      "reuso_asw0b": {
+        "allowed": false,
+        "deny": [
+          "RESIDUAL_NAO_ZERO:16",
+          "SEM_EQUIVALENCIA_FECHAMENTO"
+        ],
+        "residual_samples": 16,
+        "coverage": [
+          0,
+          80000
+        ],
+        "pad_samples": 0
+      },
+      "committed": "ele disse",
+      "terminal": "SUCCESS",
+      "traco_original_asw0": {
+        "promove_em_voo": true,
+        "dropped": []
+      },
+      "dropped_asw0b": [],
+      "veredito": "PASS",
+      "nota": "lacuna de cobertura simulada; nao afirma duracao de palavra"
+    },
+    {
+      "id": "R1.04-residuo-249ms",
+      "secao": "R1",
+      "residual_amostras": 3984,
+      "reuso_asw0b": {
+        "allowed": false,
+        "deny": [
+          "RESIDUAL_NAO_ZERO:3984",
+          "SEM_EQUIVALENCIA_FECHAMENTO"
+        ],
+        "residual_samples": 3984,
+        "coverage": [
+          0,
+          80000
+        ],
+        "pad_samples": 0
+      },
+      "committed": "ele disse nao",
+      "terminal": "SUCCESS",
+      "traco_original_asw0": {
+        "promove_em_voo": true,
+        "dropped": [
+          "nao"
+        ]
+      },
+      "dropped_asw0b": [],
+      "veredito": "PASS",
+      "nota": "lacuna de cobertura simulada; nao afirma duracao de palavra"
+    },
+    {
+      "id": "R1.05-residuo-250ms",
+      "secao": "R1",
+      "residual_amostras": 4000,
+      "reuso_asw0b": {
+        "allowed": false,
+        "deny": [
+          "RESIDUAL_NAO_ZERO:4000",
+          "SEM_EQUIVALENCIA_FECHAMENTO"
+        ],
+        "residual_samples": 4000,
+        "coverage": [
+          0,
+          80000
+        ],
+        "pad_samples": 0
+      },
+      "committed": "ele disse nao",
+      "terminal": "SUCCESS",
+      "traco_original_asw0": {
+        "promove_em_voo": true,
+        "dropped": [
+          "nao"
+        ]
+      },
+      "dropped_asw0b": [],
+      "veredito": "PASS",
+      "nota": "lacuna de cobertura simulada; nao afirma duracao de palavra"
+    },
+    {
+      "id": "R1.06-residuo-251ms",
+      "secao": "R1",
+      "residual_amostras": 4016,
+      "reuso_asw0b": {
+        "allowed": false,
+        "deny": [
+          "RESIDUAL_NAO_ZERO:4016",
+          "SEM_EQUIVALENCIA_FECHAMENTO"
+        ],
+        "residual_samples": 4016,
+        "coverage": [
+          0,
+          80000
+        ],
+        "pad_samples": 0
+      },
+      "committed": "ele disse nao",
+      "terminal": "SUCCESS",
+      "traco_original_asw0": {
+        "promove_em_voo": false,
+        "dropped": []
+      },
+      "dropped_asw0b": [],
+      "veredito": "PASS",
+      "nota": "lacuna de cobertura simulada; nao afirma duracao de palavra"
+    },
+    {
+      "id": "R1.07-negacao-final-249ms",
+      "secao": "R1",
+      "reuso_negado": true,
+      "committed": "ele disse nao",
+      "terminal": "SUCCESS",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R1.08-digito-final-249ms",
+      "secao": "R1",
+      "reuso_negado": true,
+      "committed": "ele disse sete",
+      "terminal": "SUCCESS",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R1.09-residuo-silencio-com-evidencia",
+      "secao": "R1",
+      "reuso": false,
+      "deny": [
+        "RESIDUAL_NAO_ZERO:4000"
+      ],
+      "evidencia_silencio_faixa": true,
+      "committed": "ele disse",
+      "terminal": "SUCCESS",
+      "veredito": "PASS",
+      "nota": "reuso exige residual 0; evidencia de silencio nao substitui cobertura"
+    },
+    {
+      "id": "R1.10-residuo-silencio-sem-evidencia",
+      "secao": "R1",
+      "reuso": false,
+      "deny": [
+        "RESIDUAL_NAO_ZERO:4000",
+        "SEM_EQUIVALENCIA_FECHAMENTO"
+      ],
+      "evidencia_silencio_faixa": false,
+      "committed": "ele disse",
+      "terminal": "SUCCESS",
+      "veredito": "PASS",
+      "nota": "reuso exige residual 0; evidencia de silencio nao substitui cobertura"
+    },
+    {
+      "id": "R1.11-EOF-concorrente-clique",
+      "secao": "R1",
+      "terminal1": "SUCCESS",
+      "terminal2": "SUCCESS",
+      "terminal_count": 1,
+      "pass_tardio_dropped": true,
+      "veredito": "PASS"
+    },
+    {
+      "id": "R1.12-cancelamento-durante-dreno",
+      "secao": "R1",
+      "terminal": "CANCELLED",
+      "terminal_count": 1,
+      "pass_apos_cancel_dropped": true,
+      "committed": "",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R1.13-resposta-tardia-geracao-antiga",
+      "secao": "R1",
+      "dropped": true,
+      "veredito": "PASS"
+    },
+    {
+      "id": "R1.14-backlog-maior-que-janela-Parar",
+      "secao": "R1",
+      "blocos": [
+        [
+          0,
+          192000
+        ],
+        [
+          160000,
+          352000
+        ],
+        [
+          320000,
+          400000
+        ]
+      ],
+      "gap": false,
+      "terminal": "PARTIAL",
+      "committed_n": 10,
+      "veredito": "PASS",
+      "nota": "dreno sequencial em blocos; terminal honesto conforme flags do modelo"
+    },
+    {
+      "id": "R1.15-padding-nao-eh-audio-capturado",
+      "secao": "R1",
+      "analysed": [
+        [
+          0,
+          80000
+        ]
+      ],
+      "pad_amostras_fora_da_cobertura": 4800,
+      "veredito": "PASS"
+    },
+    {
+      "id": "R1.16-reuso-sem-pad-equivalente-negado",
+      "secao": "R1",
+      "sem_pad": {
+        "allowed": false,
+        "deny": [
+          "SEM_EQUIVALENCIA_FECHAMENTO"
+        ],
+        "residual_samples": 0,
+        "coverage": [
+          0,
+          80000
+        ],
+        "pad_samples": 0
+      },
+      "com_pad": {
+        "allowed": true,
+        "deny": [],
+        "residual_samples": 0,
+        "coverage": [
+          0,
+          80000
+        ],
+        "pad_samples": 4800
+      },
+      "veredito": "PASS"
+    },
+    {
+      "id": "R1.17-fim-exclusivo-apos-dreno",
+      "secao": "R1",
+      "final_travado_ms": 5800,
+      "analysed_fim_ms": 5800,
+      "committed": "ele disse nao",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.01-03-negacao-mesma-omissao-3-passos",
+      "secao": "R2",
+      "traco_asw0b": [
+        {
+          "passo": 1,
+          "k": 0,
+          "delta": [],
+          "pendingDiv": [
+            "nao"
+          ],
+          "committed": ""
+        },
+        {
+          "passo": 2,
+          "k": 0,
+          "delta": [],
+          "pendingDiv": [
+            "nao"
+          ],
+          "committed": ""
+        },
+        {
+          "passo": 3,
+          "k": 0,
+          "delta": [],
+          "pendingDiv": [
+            "nao"
+          ],
+          "committed": ""
+        }
+      ],
+      "traco_revisado_asw0": "passo1 k=0 pending perdido (prevTail=curr); passo2 k=4 confirma \"autorizou a entrada ontem\" (probe A)",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.04-negacao-reincluida-cura",
+      "secao": "R2",
+      "k": 5,
+      "delta": [
+        "nao",
+        "autorizou",
+        "a",
+        "entrada",
+        "ontem"
+      ],
+      "pendingDiv_apos": [],
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.05-numero-divergente",
+      "secao": "R2",
+      "k": 1,
+      "delta": [
+        "pagou"
+      ],
+      "pendingDiv": [
+        "doze"
+      ],
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.06-nome-proprio",
+      "secao": "R2",
+      "k": 2,
+      "delta": [
+        "falou",
+        "com"
+      ],
+      "pendingDiv": [
+        "silva",
+        "ontem",
+        "cedo"
+      ],
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.07-empate-ancora-inconclusivo",
+      "secao": "R2",
+      "anchor_status": "AMBIGUOUS",
+      "k": 0,
+      "pendingDiv": [
+        "x"
+      ],
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.08-hipotese-vazia",
+      "secao": "R2",
+      "stall": 1,
+      "pendingDiv": [],
+      "prevTail_retida": [
+        "som",
+        "alto",
+        "na",
+        "viatura"
+      ],
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.09-tempos-invalidos-rebaixados",
+      "secao": "R2",
+      "level_efetivo": "NONE",
+      "closure_without_times": true,
+      "terminal": "PARTIAL",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.10-VAD-fora-da-faixa-nao-descarta",
+      "secao": "R2",
+      "k": 0,
+      "pendingDiv": [
+        "nao"
+      ],
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.11-evidencia-exata-descarta-com-registro",
+      "secao": "R2",
+      "k": 4,
+      "delta": [
+        "autorizou",
+        "a",
+        "entrada",
+        "ontem"
+      ],
+      "pendingDiv": [],
+      "discarded_with_evidence": 1,
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.12-fechamento-com-tempos",
+      "secao": "R2",
+      "committed": "o laudo foi arquivado",
+      "terminal": "SUCCESS",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.13-fechamento-sem-tempos-PARTIAL",
+      "secao": "R2",
+      "committed": "o laudo",
+      "terminal": "PARTIAL",
+      "export": {
+        "committedText": "o laudo",
+        "unconfirmedForcedText": "",
+        "provisionalText": "",
+        "terminal": "PARTIAL",
+        "integral": false,
+        "unconfirmedForcedSegments": 0,
+        "unresolvedDropped": 0,
+        "discardedWithEvidence": 0
+      },
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.14-pausa-bridge-ambiguo",
+      "secao": "R2",
+      "k": 0,
+      "ambiguous_bridge": true,
+      "cutAmbiguous": true,
+      "committed": "a",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.15-cauda-nao-resolvida-fechamento",
+      "secao": "R2",
+      "pending_antes_fecho": [
+        "nao"
+      ],
+      "unresolved_dropped": 1,
+      "committed": "autorizou a entrada ontem cedo",
+      "terminal": "PARTIAL",
+      "export": {
+        "committedText": "autorizou a entrada ontem cedo",
+        "unconfirmedForcedText": "",
+        "provisionalText": "",
+        "terminal": "PARTIAL",
+        "integral": false,
+        "unconfirmedForcedSegments": 0,
+        "unresolvedDropped": 1,
+        "discardedWithEvidence": 0
+      },
+      "veredito": "PASS"
+    },
+    {
+      "id": "R2.16-acordo-nao-eh-acerto-lexical",
+      "secao": "R2",
+      "delta": [
+        "pagou"
+      ],
+      "nota": "integridade (prefixo/ordem) OK; acerto lexical e questao do oraculo/ASR, nunca afirmado pelo algoritmo",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R3.01-repeticao-3x-sem-pausa",
+      "secao": "R3",
+      "committed_n": 12,
+      "committed": "o laudo foi arquivado o laudo foi arquivado o laudo foi arquivado",
+      "terminal": "PARTIAL",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R3.02-repeticao-3x-com-pausa",
+      "secao": "R3",
+      "committed_n": 12,
+      "committed": "o laudo foi arquivado o laudo foi arquivado o laudo foi arquivado",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R3.03-segmento-unico-tempos-invalidos",
+      "secao": "R3",
+      "level": "NONE",
+      "trim": null,
+      "veredito": "PASS"
+    },
+    {
+      "id": "R3.04-duas-cronologias-mesma-entrada",
+      "secao": "R3",
+      "saida_A": {
+        "trim": null,
+        "k": 13,
+        "committed": "o morador da vila alta disse que o som alto veio da viatura"
+      },
+      "saida_B": {
+        "trim": null,
+        "k": 13,
+        "committed": "o morador da vila alta disse que o som alto veio da viatura"
+      },
+      "veredito": "PASS"
+    },
+    {
+      "id": "R3.05-termo-atravessa-corte-interp-nao-fatia",
+      "secao": "R3",
+      "trim": null,
+      "veredito": "PASS"
+    },
+    {
+      "id": "R3.06-empate-fronteira-menor-avanco",
+      "secao": "R3",
+      "trim_ms": 7600,
+      "esperado_ms": 7600,
+      "veredito": "PASS"
+    },
+    {
+      "id": "R3.07-ponte-apos-recorte-valida",
+      "secao": "R3",
+      "trim_ms": 7600,
+      "ponte_retida": [
+        "a9",
+        "b0",
+        "b1",
+        "b2"
+      ],
+      "ratio": 1.0,
+      "committed": "a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R3.08-ponte-suspeita-hold",
+      "secao": "R3",
+      "k": 0,
+      "held_short": true,
+      "bridge_suspect": 1,
+      "committed_inalterado": true,
+      "veredito": "PASS"
+    },
+    {
+      "id": "R3.09-sem-tempos-progresso-seguro",
+      "secao": "R3",
+      "trim": null,
+      "ceiling_blocked": true,
+      "committed_n": 13,
+      "veredito": "PASS",
+      "nota": "sem tempos: nada confirmado por trim; teto explicito -> spool/catch-up (R4), nunca sucesso artificial"
+    },
+    {
+      "id": "R3.10-energia-minima-so-telemetria",
+      "secao": "R3",
+      "trim_regra": null,
+      "trim_mutante": 135076,
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.01-teto-0-palavras",
+      "secao": "R4",
+      "ceiling_blocked": true,
+      "forced": "",
+      "committed": "",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.02-teto-1-palavra-sem-tempos-BLOQUEADO",
+      "secao": "R4",
+      "k": 0,
+      "deltaForced": [],
+      "ceiling_blocked": true,
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.03-teto-2-palavras-separado",
+      "secao": "R4",
+      "kCommit": 0,
+      "deltaForced": [
+        "nova",
+        "fala"
+      ],
+      "committed": "",
+      "forced": "nova fala",
+      "traco_revisado_asw0": {
+        "k": 1,
+        "committedText": "nova"
+      },
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.04-teto-muitas-palavras",
+      "secao": "R4",
+      "kCommit": 0,
+      "deltaForced": [
+        "w0",
+        "w1",
+        "w2",
+        "w3",
+        "w4",
+        "w5"
+      ],
+      "committed": "",
+      "forced": "w0 w1 w2 w3 w4 w5",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.06-teto-in_window-nao-vazio",
+      "secao": "R4",
+      "committed": "ja commitada",
+      "forced": "nova fala",
+      "deltaForced": [
+        "nova",
+        "fala"
+      ],
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.05-teto-in_window-vazio",
+      "secao": "R4",
+      "nota": "coberto por R4.03/R4.04 (in_window vazio dispara igual)",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.07-retornos-antecipados-apos-16s",
+      "secao": "R4",
+      "passos": [
+        {
+          "blocked": true,
+          "committed": "",
+          "forced": ""
+        },
+        {
+          "blocked": true,
+          "committed": "",
+          "forced": ""
+        },
+        {
+          "blocked": true,
+          "committed": "",
+          "forced": ""
+        }
+      ],
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.08-sem-promocao-posterior-em-janela",
+      "secao": "R4",
+      "k": 0,
+      "delta": [],
+      "posterior_blocked": 0,
+      "committed": "",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.09-varios-passos-apos-16s",
+      "secao": "R4",
+      "passos": [
+        {
+          "passo": 1,
+          "forced": "w0 w1 w2 w3 w4 w5",
+          "committed": ""
+        },
+        {
+          "passo": 2,
+          "forced_n": 6,
+          "committed": ""
+        },
+        {
+          "passo": 3,
+          "forced_n": 6,
+          "committed": ""
+        },
+        {
+          "passo": 4,
+          "forced_n": 6,
+          "committed": ""
+        },
+        {
+          "passo": 5,
+          "forced_n": 6,
+          "committed": ""
+        }
+      ],
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.10-separacao-ui-ledger-export",
+      "secao": "R4",
+      "export": {
+        "committedText": "",
+        "unconfirmedForcedText": "w0 w1 w2 w3 w4 w5",
+        "provisionalText": "w6 w7 w8 w9",
+        "terminal": "PARTIAL",
+        "integral": false,
+        "unconfirmedForcedSegments": 1,
+        "unresolvedDropped": 0,
+        "discardedWithEvidence": 0
+      },
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.11-latch-apos-commit-posterior",
+      "secao": "R4",
+      "trim_ms": 5600,
+      "committed": "w6 w7 w8 w9 depois disso agora",
+      "forced": "w0 w1 w2 w3 w4 w5",
+      "terminal": "PARTIAL",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.12-transicao-catchup-blocos",
+      "secao": "R4",
+      "blocked_antes": true,
+      "blocos": 3,
+      "spool_bytes": 800000,
+      "lost": 0,
+      "committed_n": 0,
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.13-saturacao-spool-contabilizada",
+      "secao": "R4",
+      "lost_samples": 1000,
+      "terminal": "ERROR",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.14-falha-IO-spool",
+      "secao": "R4",
+      "lost_samples": 1000,
+      "io_failed": true,
+      "terminal": "ERROR",
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.15-Parar-em-bloqueio-PARTIAL",
+      "secao": "R4",
+      "committed": "trecho todo final",
+      "terminal": "PARTIAL",
+      "lost": 0,
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.16-Cancelar-em-bloqueio",
+      "secao": "R4",
+      "terminal": "CANCELLED",
+      "export": {
+        "committedText": "",
+        "unconfirmedForcedText": "",
+        "provisionalText": "",
+        "terminal": "CANCELLED",
+        "integral": false,
+        "unconfirmedForcedSegments": 0,
+        "unresolvedDropped": 0,
+        "discardedWithEvidence": 0
+      },
+      "veredito": "PASS"
+    },
+    {
+      "id": "R4.17-latch-nunca-success-apos-forcado",
+      "secao": "R4",
+      "terminal": "PARTIAL",
+      "veredito": "PASS"
+    },
+    {
+      "id": "G1-janela-ausente",
+      "secao": "GATE-verificador",
+      "esperado": "JANELA_AUSENTE",
+      "reasons": [
+        "JANELA_AUSENTE",
+        "FALSO_SUCCESS"
+      ],
+      "classification": "REJEITADA",
+      "veredito": "PASS"
+    },
+    {
+      "id": "G2-ordem-invertida",
+      "secao": "GATE-verificador",
+      "esperado": "ORDEM_INVERTIDA",
+      "reasons": [
+        "ORDEM_INVERTIDA"
+      ],
+      "classification": "REJEITADA",
+      "veredito": "PASS"
+    },
+    {
+      "id": "G3-promocao-mascarada",
+      "secao": "GATE-verificador",
+      "esperado": "PROMOCAO_MASCARADA",
+      "reasons": [
+        "PROMOCAO_MASCARADA",
+        "FALSO_SUCCESS"
+      ],
+      "classification": "REJEITADA",
+      "veredito": "PASS"
+    },
+    {
+      "id": "G4-insercao-no-prefixo",
+      "secao": "GATE-verificador",
+      "esperado": "INSERCAO_PREFIXO",
+      "reasons": [
+        "INSERCAO_PREFIXO",
+        "RELOCACAO"
+      ],
+      "classification": "REJEITADA",
+      "veredito": "PASS"
+    },
+    {
+      "id": "G5-falso-success-EOF",
+      "secao": "GATE-verificador",
+      "esperado": "FALSO_SUCCESS",
+      "reasons": [
+        "FALSO_SUCCESS"
+      ],
+      "classification": "REJEITADA",
+      "veredito": "PASS"
+    },
+    {
+      "id": "G6-relocacao",
+      "secao": "GATE-verificador",
+      "esperado": "RELOCACAO",
+      "reasons": [
+        "RELOCACAO"
+      ],
+      "classification": "REJEITADA",
+      "veredito": "PASS"
+    },
+    {
+      "id": "G7-loop",
+      "secao": "GATE-verificador",
+      "esperado": "DUPLICACAO_LOOP",
+      "reasons": [
+        "DUPLICACAO_LOOP",
+        "ORDEM_INVERTIDA"
+      ],
+      "classification": "REJEITADA",
+      "veredito": "PASS"
+    },
+    {
+      "id": "GP1-verificador-aceita-integral",
+      "secao": "GATE-verificador",
+      "classification": "INTEGRAL",
+      "veredito": "PASS"
+    },
+    {
+      "id": "GP2-verificador-aceita-parcial-legitima",
+      "secao": "GATE-verificador",
+      "classification": "PARCIAL_LEGITIMA",
+      "veredito": "PASS"
+    },
+    {
+      "id": "E1-loop-ponta-a-ponta",
+      "secao": "GATE-modelo",
+      "k": 0,
+      "delta": [],
+      "loop_suspect": true,
+      "committed": "",
+      "veredito": "PASS",
+      "nota": "loop sinalizado e nao confirmado em STREAMING; fechamento com loop fica PARTIAL pelo latch"
+    },
+    {
+      "id": "E3-lacuna-decoder-fecho-PARTIAL",
+      "secao": "GATE-modelo",
+      "terminal": "PARTIAL",
+      "unresolved_dropped": 3,
+      "committed": "o foi arquivado",
+      "veredito": "PASS"
+    },
+    {
+      "id": "P1-controle-positivo-integral",
+      "secao": "GATE-modelo",
+      "committed": "o laudo foi arquivado",
+      "terminal": "SUCCESS",
+      "veredito": "PASS"
+    },
+    {
+      "id": "P3-silencio-NO_SPEECH",
+      "secao": "GATE-modelo",
+      "terminal": "NO_SPEECH",
+      "veredito": "PASS"
+    },
+    {
+      "id": "P4-cancelar-CANCELLED",
+      "secao": "GATE-modelo",
+      "terminal": "CANCELLED",
+      "veredito": "PASS"
+    },
+    {
+      "id": "M-ancora-sem-evidencia-e-vad-global",
+      "secao": "MUTANTE",
+      "saidas": {
+        "regra": {
+          "k": 0,
+          "delta": [],
+          "pendingDiv": [
+            "nao"
+          ]
+        },
+        "M-ancora-sem-evidencia": {
+          "k": 4,
+          "delta": [
+            "autorizou",
+            "a",
+            "entrada",
+            "ontem"
+          ],
+          "pendingDiv": []
+        },
+        "M-vad-booleano-global": {
+          "k": 4,
+          "delta": [
+            "autorizou",
+            "a",
+            "entrada",
+            "ontem"
+          ],
+          "pendingDiv": []
+        }
+      },
+      "veredito": "PASS",
+      "nota": "teste falha se a regra insegura voltar: mutante confirma a divergencia, regra segura nao"
+    },
+    {
+      "id": "M-prevtail-replace-perde-divergencia",
+      "secao": "MUTANTE",
+      "passo1": {
+        "k": 0,
+        "pendingDiv": []
+      },
+      "passo2": {
+        "k": 4,
+        "delta": [
+          "autorizou",
+          "a",
+          "entrada",
+          "ontem"
+        ]
+      },
+      "veredito": "PASS",
+      "nota": "mutante reproduz o furo do revisado ASW0 (probe A); a regra (R2.01-03) mantem k=0"
+    },
+    {
+      "id": "M-reuse-250ms",
+      "secao": "MUTANTE",
+      "original_aceita": true,
+      "asw0b_aceita": false,
+      "deny": [
+        "RESIDUAL_NAO_ZERO:3984",
+        "SEM_EQUIVALENCIA_FECHAMENTO"
+      ],
+      "veredito": "PASS"
+    },
+    {
+      "id": "M-ancora-ambigua-escolhe",
+      "secao": "MUTANTE",
+      "saidas": {
+        "regra": {
+          "k": 0
+        },
+        "M-ancora-ambigua-escolhe": {
+          "k": 3
+        }
+      },
+      "veredito": "PASS"
+    },
+    {
+      "id": "M-latch-reset",
+      "secao": "MUTANTE",
+      "terminal_regra": "PARTIAL",
+      "veredito": "PASS",
+      "nota": "se o latch zerasse apos o FINAL perfeito, o terminal viraria SUCCESS (furo)"
+    },
+    {
+      "id": "M-teto-confirma-committed",
+      "secao": "MUTANTE",
+      "nota": "ver R4.03 traco_revisado_asw0: k=1 e committedText nao-vazio com >=2 palavras no teto",
+      "veredito": "PASS"
+    },
+    {
+      "id": "S-90s-FAST-SEGMENT",
+      "secao": "SIM",
+      "metricas": {
+        "dur_s": 90,
+        "profile": "FAST",
+        "times": "SEGMENT",
+        "passes": 88,
+        "max_janela_s": 11.1,
+        "lag_pico_s": 1.25,
+        "lag_final_s": 0.0,
+        "fila_pico": 1,
+        "catchup_eventos": 0,
+        "confirmado_ate_s": 89.65,
+        "committed_palavras": 181,
+        "forcado_palavras": 0,
+        "ram_ring_pico_KB": 960.0,
+        "spool_pico_MB": 0.0,
+        "spool_bytes_final": 0,
+        "lost_amostras": 0,
+        "lacunas_cobertura": 0,
+        "terminal": "SUCCESS",
+        "nao_resolvidas_descartadas": 0,
+        "palavras_verdade_nao_comitadas": 0,
+        "descartadas_com_evidencia": 0,
+        "eventos_forcado": 0,
+        "verdade_palavras": 181
+      },
+      "veredito": "PASS",
+      "nota": "tempo virtual acoplado (Tdec depende da janela pos-trim); NAO e desempenho de telefone"
+    },
+    {
+      "id": "S-90s-FAST-NONE",
+      "secao": "SIM",
+      "metricas": {
+        "dur_s": 90,
+        "profile": "FAST",
+        "times": "NONE",
+        "passes": 31,
+        "max_janela_s": 16.0,
+        "lag_pico_s": 24.15,
+        "lag_final_s": 0.0,
+        "fila_pico": 1,
+        "catchup_eventos": 3,
+        "confirmado_ate_s": 89.65,
+        "committed_palavras": 53,
+        "forcado_palavras": 0,
+        "ram_ring_pico_KB": 960.0,
+        "spool_pico_MB": 27.222,
+        "spool_bytes_final": 10060800,
+        "lost_amostras": 0,
+        "lacunas_cobertura": 0,
+        "terminal": "PARTIAL",
+        "nao_resolvidas_descartadas": 422,
+        "palavras_verdade_nao_comitadas": 128,
+        "descartadas_com_evidencia": 0,
+        "eventos_forcado": 0,
+        "verdade_palavras": 181
+      },
+      "veredito": "PASS",
+      "nota": "tempo virtual acoplado (Tdec depende da janela pos-trim); NAO e desempenho de telefone"
+    },
+    {
+      "id": "S-90s-SLOW-SEGMENT",
+      "secao": "SIM",
+      "metricas": {
+        "dur_s": 90,
+        "profile": "SLOW",
+        "times": "SEGMENT",
+        "passes": 17,
+        "max_janela_s": 16.0,
+        "lag_pico_s": 24.65,
+        "lag_final_s": 0.0,
+        "fila_pico": 1,
+        "catchup_eventos": 1,
+        "confirmado_ate_s": 89.65,
+        "committed_palavras": 105,
+        "forcado_palavras": 0,
+        "ram_ring_pico_KB": 960.0,
+        "spool_pico_MB": 3.003,
+        "spool_bytes_final": 0,
+        "lost_amostras": 0,
+        "lacunas_cobertura": 0,
+        "terminal": "PARTIAL",
+        "nao_resolvidas_descartadas": 97,
+        "palavras_verdade_nao_comitadas": 76,
+        "descartadas_com_evidencia": 0,
+        "eventos_forcado": 0,
+        "verdade_palavras": 181
+      },
+      "veredito": "PASS",
+      "nota": "tempo virtual acoplado (Tdec depende da janela pos-trim); NAO e desempenho de telefone"
+    },
+    {
+      "id": "S-90s-SLOW-NONE",
+      "secao": "SIM",
+      "metricas": {
+        "dur_s": 90,
+        "profile": "SLOW",
+        "times": "NONE",
+        "passes": 14,
+        "max_janela_s": 16.0,
+        "lag_pico_s": 30.9,
+        "lag_final_s": 0.0,
+        "fila_pico": 1,
+        "catchup_eventos": 2,
+        "confirmado_ate_s": 89.65,
+        "committed_palavras": 43,
+        "forcado_palavras": 0,
+        "ram_ring_pico_KB": 960.0,
+        "spool_pico_MB": 23.926,
+        "spool_bytes_final": 19456000,
+        "lost_amostras": 0,
+        "lacunas_cobertura": 0,
+        "terminal": "PARTIAL",
+        "nao_resolvidas_descartadas": 308,
+        "palavras_verdade_nao_comitadas": 138,
+        "descartadas_com_evidencia": 0,
+        "eventos_forcado": 0,
+        "verdade_palavras": 181
+      },
+      "veredito": "PASS",
+      "nota": "tempo virtual acoplado (Tdec depende da janela pos-trim); NAO e desempenho de telefone"
+    },
+    {
+      "id": "S-300s-FAST-SEGMENT",
+      "secao": "SIM",
+      "metricas": {
+        "dur_s": 300,
+        "profile": "FAST",
+        "times": "SEGMENT",
+        "passes": 296,
+        "max_janela_s": 11.1,
+        "lag_pico_s": 1.25,
+        "lag_final_s": 0.0,
+        "fila_pico": 1,
+        "catchup_eventos": 0,
+        "confirmado_ate_s": 299.75,
+        "committed_palavras": 607,
+        "forcado_palavras": 0,
+        "ram_ring_pico_KB": 960.0,
+        "spool_pico_MB": 0.0,
+        "spool_bytes_final": 0,
+        "lost_amostras": 0,
+        "lacunas_cobertura": 0,
+        "terminal": "SUCCESS",
+        "nao_resolvidas_descartadas": 0,
+        "palavras_verdade_nao_comitadas": 0,
+        "descartadas_com_evidencia": 0,
+        "eventos_forcado": 0,
+        "verdade_palavras": 607
+      },
+      "veredito": "PASS",
+      "nota": "tempo virtual acoplado (Tdec depende da janela pos-trim); NAO e desempenho de telefone"
+    },
+    {
+      "id": "S-300s-FAST-NONE",
+      "secao": "SIM",
+      "metricas": {
+        "dur_s": 300,
+        "profile": "FAST",
+        "times": "NONE",
+        "passes": 142,
+        "max_janela_s": 16.0,
+        "lag_pico_s": 44.25,
+        "lag_final_s": 0.0,
+        "fila_pico": 1,
+        "catchup_eventos": 8,
+        "confirmado_ate_s": 299.75,
+        "committed_palavras": 54,
+        "forcado_palavras": 0,
+        "ram_ring_pico_KB": 960.0,
+        "spool_pico_MB": 131.714,
+        "spool_bytes_final": 0,
+        "lost_amostras": 0,
+        "lacunas_cobertura": 0,
+        "terminal": "PARTIAL",
+        "nao_resolvidas_descartadas": 3791,
+        "palavras_verdade_nao_comitadas": 553,
+        "descartadas_com_evidencia": 0,
+        "eventos_forcado": 0,
+        "verdade_palavras": 607
+      },
+      "veredito": "PASS",
+      "nota": "tempo virtual acoplado (Tdec depende da janela pos-trim); NAO e desempenho de telefone"
+    },
+    {
+      "id": "S-300s-SLOW-SEGMENT",
+      "secao": "SIM",
+      "metricas": {
+        "dur_s": 300,
+        "profile": "SLOW",
+        "times": "SEGMENT",
+        "passes": 55,
+        "max_janela_s": 16.0,
+        "lag_pico_s": 71.75,
+        "lag_final_s": 0.0,
+        "fila_pico": 1,
+        "catchup_eventos": 3,
+        "confirmado_ate_s": 299.75,
+        "committed_palavras": 108,
+        "forcado_palavras": 0,
+        "ram_ring_pico_KB": 960.0,
+        "spool_pico_MB": 110.474,
+        "spool_bytes_final": 0,
+        "lost_amostras": 0,
+        "lacunas_cobertura": 0,
+        "terminal": "PARTIAL",
+        "nao_resolvidas_descartadas": 1558,
+        "palavras_verdade_nao_comitadas": 499,
+        "descartadas_com_evidencia": 0,
+        "eventos_forcado": 0,
+        "verdade_palavras": 607
+      },
+      "veredito": "PASS",
+      "nota": "tempo virtual acoplado (Tdec depende da janela pos-trim); NAO e desempenho de telefone"
+    },
+    {
+      "id": "S-300s-SLOW-NONE",
+      "secao": "SIM",
+      "metricas": {
+        "dur_s": 300,
+        "profile": "SLOW",
+        "times": "NONE",
+        "passes": 54,
+        "max_janela_s": 16.0,
+        "lag_pico_s": 78.75,
+        "lag_final_s": 0.0,
+        "fila_pico": 1,
+        "catchup_eventos": 4,
+        "confirmado_ate_s": 299.75,
+        "committed_palavras": 44,
+        "forcado_palavras": 0,
+        "ram_ring_pico_KB": 960.0,
+        "spool_pico_MB": 131.592,
+        "spool_bytes_final": 137984000,
+        "lost_amostras": 0,
+        "lacunas_cobertura": 0,
+        "terminal": "PARTIAL",
+        "nao_resolvidas_descartadas": 1879,
+        "palavras_verdade_nao_comitadas": 563,
+        "descartadas_com_evidencia": 0,
+        "eventos_forcado": 0,
+        "verdade_palavras": 607
+      },
+      "veredito": "PASS",
+      "nota": "tempo virtual acoplado (Tdec depende da janela pos-trim); NAO e desempenho de telefone"
+    }
+  ]
+}

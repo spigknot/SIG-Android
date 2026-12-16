@@ -239,6 +239,19 @@ também é bloqueado.
 | `LiveStopRequest.kt` | R17/B2: pedido de parada do live — estado tipado (pedido, aceito, terminal) para não confundir “stop pedido” com “job terminou”. |
 | `LiveTelemetry.kt` | R16/C2: telemetria do pipeline live — contadores e marcos por estágio (janela, VAD, commit) sem tocar a regra de texto. |
 | `LiveTerminalPolicy.kt` | R17/B2: política do terminal live — classifica o desfecho (SUCCESS/ERROR/cancelado) e decide a publicação do parcial antes do erro. |
+| `LiveStreamContract.kt` | ASW4: núcleo normativo do contrato ao vivo portado VERBATIM da linha PC (ASW1ZB + C1/C2 da ASW3F + C3 da ASW3G; `core-fix2`): `Word`/`StreamState`/`onPass`/`finalize`/`reuseInflightDecision`, sem Android e sem I/O; caminho novo atrás da chave de laboratório. |
+| `LiveStreamCommitter.kt` | ASW4: fachada tipada do contrato (`LiveStreamCommitter`), decodificador de janela agnóstico ao motor (`LiveWindowDecoder`), terminal `JobTerminalState` (SUCCESS/PARTIAL/NO_SPEECH/CANCELLED/ERROR), recibo do Parar e regra dos 250 ms da passada em voo (`planStopClick`). |
+| `LiveRollingAudioBuffer.kt` | ASW4: contabilidade PCM do núcleo (`Pcm`/`RingBuffer`/`Spool`/`CoverageLedger`/`Governor.stepSeconds`), cópia verbatim do `core-fix2`. |
+| `LiveRollingAudioBufferFacade.kt` | ASW4: fachada `LiveRollingAudioBuffer` — anel de 30 s, spool de 256 MiB, cobertura/lacunas, perda contada e fim da passada final (+300 ms de silêncio digital). |
+| `LiveEngineAdapters.kt` | ASW4: adaptadores do núcleo (perfil efetivo, teto de tokens, guarda de loop, nível de sinal), cópia verbatim do `core-fix2`. |
+| `LiveStreamingGovernor.kt` | ASW4: perfis de cadência (Rápido/Equilibrado/Longo), disponibilidade por rota com motivo, leitura térmica tipada e proteção térmica acima do perfil, recibo de cadência por passada. |
+| `LiveStreamingLab.kt` | ASW4: chave de laboratório do caminho novo do contrato ao vivo (desligada por padrão; caminho antigo intacto). |
+| `LiveJson.kt` | ASW4: `asw2JsonEscape` do harness da linha PC, usada pelo diagnóstico do núcleo (`LoopDiag`). |
+| `LiveAudioEvidence.kt` | ASW4: evidências de VAD de pausa e silêncio absoluto no app (mesmas fórmulas do harness: quadros 20 ms, dBFS, corrida 240 ms) — entram no `PassInput` como fato do chamador. |
+| `LiveStreamBridge.kt` | ASW4: ponte pura do pipeline ao vivo (texto + `LiveSegmentTime` + PCM do chunk) para o `LiveStreamCommitter`, com recibo de cadência e terminal tipado; usada só com a chave de laboratório ligada. |
+| `LiveCadenceSettings.kt` | ASW4: perfil de cadência persistido (padrão de fábrica `Equilibrado`, provisório) e opções com disponibilidade por rota. |
+| `LiveCadencePrefs.kt` | ASW4: persistência Android do perfil de cadência em `model_api_settings` (mesma preferência dos modelos locais) e roda Rápido→Equilibrado→Longo. |
+| `LiveThermalAndroid.kt` | ASW4: leitura térmica sem permissão nova — `currentThermalStatus` (API 29+) e `getThermalHeadroom` (API 30+), com `source` tipada e aviso quando indisponível. |
 | `WhisperLiveRecusaPolicy.kt` | O1-R1 B1 (DEF-ORT-008): texto final do status do ao vivo em regra pura — erro de carga mostra o motivo integral (com motivo NPU da admissão), cancel continua cancelado, com snapshot manda a linha do snapshot; nunca "finalizada" sem `model_ready`. |
 | `ModelIdentityGate.kt` | R18/A2: gate de identidade do modelo — exige SHA-256/bytes/arquitetura do arquivo realmente aberto antes do compute; divergência recusa a célula. |
 | `SubmissionFenceProfile.kt` | R17/D2: perfil de submissão Vulkan — quantum real por grafo (`submits`, nós despachados) e limites observados, sem decidir política. |
