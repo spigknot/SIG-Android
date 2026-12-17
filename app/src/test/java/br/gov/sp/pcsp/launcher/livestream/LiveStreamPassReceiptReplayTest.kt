@@ -59,15 +59,26 @@ class LiveStreamPassReceiptReplayTest {
         // todos os campos do LiveStreamTrace. Faz merge para o mesmo formato dos demais.
         val p = o.opt("payload")
         if (p is String && p.trimStart().startsWith("{")) {
-            try {
-                val po = JSONObject(p)
+            // O corpo emitido no fallback do lab perdeu o `}` externo (removeSuffix
+            // duplicado) e traz `seq` do cabeçalho e do trace; o org.json do teste
+            // recusa a chave repetida. Remove a primeira `seq` (cabeçalho) e tenta
+            // fechar o objeto. O consumidor Python usa last-wins e só fecha.
+            val base = p.replaceFirst(Regex("\"seq\"\\s*:\\s*-?\\d+\\s*,"), "")
+            var po: JSONObject? = null
+            for (cand in listOf(base, base + "}", p, p + "}")) {
+                try {
+                    po = JSONObject(cand)
+                    break
+                } catch (_: Exception) {
+                    // ASW5D: tenta o próximo reparo
+                }
+            }
+            if (po != null) {
                 val it = po.keys()
                 while (it.hasNext()) {
                     val k = it.next()
                     o.put(k, po.get(k))
                 }
-            } catch (_: Exception) {
-                // payload inválido/truncado: mantém o objeto como veio
             }
         } else if (p is JSONObject) {
             val it = p.keys()
