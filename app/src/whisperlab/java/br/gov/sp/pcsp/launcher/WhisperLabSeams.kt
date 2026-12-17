@@ -437,8 +437,12 @@ object WhisperLabSeams {
                 kv.add(k to obj.get(k))
             }
             WhisperLabDrive.log(name, *kv.toTypedArray())
-        } catch (_: Throwable) {
-            WhisperLabDrive.log(name, "payload" to payloadJson.take(600))
+        } catch (t: Throwable) {
+            // ASW5D — o recibo por passada não cabe no caminho achatado (payload grande /
+            // chave repetida seq); antes o fallback cortava em 600 chars e perdia texto e
+            // segmentos. Agora grava o payload INTEIRO como string, com o erro que levou ao
+            // fallback. O consumidor (validador/replay) faz merge do payload quando existe.
+            WhisperLabDrive.log(name, "payload" to payloadJson, "erro" to t.toString().take(300))
         }
     }
     /** R19/A4 — backend/FA forcados pela celula (null = comportamento do produto). */
