@@ -103,7 +103,8 @@ class LiveStreamBridgeTest {
 
     @Test
     fun headroomDeAvisoNaoTrocaCadencia() {
-        val morno = LiveThermalReading(thermalStatus = 2, source = "headroom", headroom = 0.9)
+        // ASW5B §2.5 — aviso em 0,80; troca em 0,85. O aviso (0,82) NÃO troca.
+        val morno = LiveThermalReading(thermalStatus = 2, source = "headroom", headroom = 0.82)
         assertFalse(morno.atLimit)
         assertTrue(morno.warn)
         val d = LiveStreamingGovernor.decide(

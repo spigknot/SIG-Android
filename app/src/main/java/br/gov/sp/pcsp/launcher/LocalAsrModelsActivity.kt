@@ -83,22 +83,34 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     }
 
     /**
-     * ASW4 — custo medido da rota para a disponibilidade dos perfis: usa o
-     * último benchmark de streaming persistido (latência de uma janela). Sem
-     * benchmark, custo 0 = todos os perfis disponíveis, com a origem declarada.
+     * ASW4/ASW5B §2.6 — custo da rota para a disponibilidade dos perfis.
+     *
+     * Ordem: benchmark de streaming persistido (medido no aparelho) → **custo de
+     * referência versionado** ([LiveRouteReferenceCost]: R1 da ASW3C/ASW3D,
+     * `small` NPU ~2,7 s em 12 s da ASW3C) → `NAO_MEDIDO`. Antes, sem benchmark,
+     * o custo era `0 ms` e nenhum perfil ficava indisponível ("sem benchmark" na
+     * ASW5 §1.6).
      */
     private fun cadenceRouteCost(): br.gov.sp.pcsp.launcher.livestream.LiveRouteCost {
-        val fallback = br.gov.sp.pcsp.launcher.livestream.LiveRouteCost(0L, "sem benchmark")
-        return runCatching {
+        val bench = runCatching {
             val store = LocalAsrHost.benchmarkStore(this)
-            val stored = store.loadStreaming() ?: return fallback
-            val pontos = stored.pointsByModel().values.flatten().filter { it.valid && it.finishMs > 0.0 }
-            val melhor = pontos.minByOrNull { it.finishMs } ?: return fallback
-            br.gov.sp.pcsp.launcher.livestream.LiveRouteCost(
-                decodeMsPerWindow = melhor.finishMs.toLong(),
-                source = "benchmark ${melhor.modelId}",
-            )
-        }.getOrDefault(fallback)
+            val pontos = store.loadStreaming()?.pointsByModel()?.values?.flatten()
+                ?.filter { it.valid && it.finishMs > 0.0 } ?: emptyList()
+            pontos.minByOrNull { it.finishMs }
+        }.getOrNull()
+        val hardware = runCatching {
+            getSharedPreferences("whisper", MODE_PRIVATE).getString("ort_hardware", null)
+        }.getOrNull() ?: runCatching {
+            val stream = LocalAsrSettings.readStateRaw().streamId
+            if (stream.contains("npu", ignoreCase = true)) "NPU" else null
+        }.getOrNull()
+        val modelLabel = runCatching { WhisperLabSeams.requestedModelLabel() }.getOrNull()
+        return br.gov.sp.pcsp.launcher.livestream.LiveRouteReferenceCost.resolve(
+            modelLabel = modelLabel,
+            hardware = hardware,
+            benchmarkMs = bench?.finishMs?.toLong(),
+            benchmarkSource = bench?.let { "${it.modelId}" },
+        )
     }
 
     /**
@@ -119,6 +131,9 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         }
         linhas.append("\nOs tempos foram medidos sobre a mesa, a ~35 °C de pele, e variam com o ambiente.")
         linhas.append("\nOrigem do custo: ").append(rota.source).append(".")
+        if (rota.source.startsWith("NAO_MEDIDO")) {
+            linhas.append("\nSem benchmark e sem referência medida para esta rota/modelo: nenhum perfil é escondido por um número não medido.")
+        }
         if (atual == br.gov.sp.pcsp.launcher.livestream.LiveCadenceProfile.DEFAULT) {
             linhas.append("\nPadrão de fábrica (provisório até a prova no aparelho).")
         }

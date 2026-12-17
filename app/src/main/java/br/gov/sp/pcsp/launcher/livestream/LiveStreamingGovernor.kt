@@ -84,11 +84,35 @@ const val LIVE_SKIN_WARN_C: Double = 45.0
 /** Status térmico Android a partir do qual a proteção reduz a cadência. */
 const val LIVE_THERMAL_STATUS_SEVERE: Int = 3
 
-/** `PowerManager.getThermalHeadroom` >= 1,0 = limiar de throttling (semântica do Android). */
-const val LIVE_THERMAL_HEADROOM_LIMIT: Double = 1.0
+/**
+ * ASW5B §2.5 — limiar de **troca** de cadência por `getThermalHeadroom`.
+ *
+ * Medido no PJA110 na ASW5: o headroom cruzou 0,85 entre 92 e 128 s ANTES do
+ * `thermalStatus 3`, com pele de 42,3–44,4 °C, e **nunca chegou a 1,0** (máximo
+ * 0,98/0,9505/0,9619 nas três sessões). Com o limiar em 1,0 — a semântica do
+ * Android — a proteção de cadência nunca disparava neste aparelho: as três
+ * sessões terminaram em `ERROR`/`PARTIAL` no estrangulamento.
+ *
+ * Calibração declarada: um aparelho (PJA110), um dia (16/12/2026). Trocar o
+ * valor exige nova medição, não opinião.
+ */
+const val LIVE_THERMAL_HEADROOM_SWAP: Double = 0.85
 
-/** Folga de headroom a partir da qual o governador avisa (sem trocar a cadência). */
-const val LIVE_THERMAL_HEADROOM_WARN: Double = 0.85
+/**
+ * ASW5B §2.5 — limiar de **aviso** por headroom, ANTES da troca.
+ *
+ * Avisa em 0,80 e troca em 0,85: o operador vê o perigo térmico chegar antes de
+ * a cadência mudar. Os dois valores são declarados no recibo (`adjusted_by =
+ * "thermal_aviso"` / `"thermal_limite"`).
+ */
+const val LIVE_THERMAL_HEADROOM_WARN: Double = 0.80
+
+/**
+ * Limiar legado de throttling do Android (1,0 = sem folga). Mantido como
+ * referência documental; a decisão do governador usa
+ * [LIVE_THERMAL_HEADROOM_SWAP] (0,85) — ver ASW5B §2.5.
+ */
+const val LIVE_THERMAL_HEADROOM_LIMIT: Double = 1.0
 
 /** Custo medido de uma janela na rota escolhida (ESPEC §4.2). */
 data class LiveRouteCost(
@@ -109,16 +133,21 @@ data class LiveThermalReading(
     val source: String = "NONE",
     val headroom: Double? = null,
 ) {
-    /** Proteção obrigatória: limite de pele, headroom no limiar ou status severo. */
+    /**
+     * Proteção obrigatória: limite de pele, **headroom no limiar de troca
+     * (0,85 — ASW5B §2.5)** ou status severo. O status severo continua sendo a
+     * trava final: ele nunca é o único gatilho (no aparelho ele chega depois).
+     */
     val atLimit: Boolean
         get() = (skinC != null && skinC >= LIVE_SKIN_LIMIT_C) ||
-            (headroom != null && headroom >= LIVE_THERMAL_HEADROOM_LIMIT) ||
+            (headroom != null && headroom >= LIVE_THERMAL_HEADROOM_SWAP) ||
             thermalStatus >= LIVE_THERMAL_STATUS_SEVERE
 
-    /** Aviso sem trocar cadência. */
+    /** Aviso sem trocar cadência (headroom 0,80–0,85 ou status 2). */
     val warn: Boolean
         get() = (skinC != null && skinC >= LIVE_SKIN_WARN_C && skinC < LIVE_SKIN_LIMIT_C) ||
-            (headroom != null && headroom >= LIVE_THERMAL_HEADROOM_WARN && headroom < LIVE_THERMAL_HEADROOM_LIMIT) ||
+            (headroom != null && headroom >= LIVE_THERMAL_HEADROOM_WARN &&
+                headroom < LIVE_THERMAL_HEADROOM_SWAP) ||
             (thermalStatus >= 2 && thermalStatus < LIVE_THERMAL_STATUS_SEVERE)
 
     companion object {

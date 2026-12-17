@@ -100,9 +100,89 @@ data class LiveStreamTrace(
     val pendingDiv: List<String>,
     val catchUp: Boolean,
     val drain: Boolean,
+    /** ASW5B §2.7 — índice da passada (receita por passada). */
+    val passIndex: Int = 0,
+    /** ASW5B §2.7 — origem do decode (o contrato pode ter estendido até aqui). */
+    val decodeEndSample: Long = 0L,
+    /** ASW5B §2.7 — custo do decode desta passada (s). */
+    val decodeS: Double = 0.0,
+    /** ASW5B §2.7 — palavras cruas devolvidas pelo motor nesta janela. */
+    val words: List<String> = emptyList(),
+    /** ASW5B §2.7 — segmentos com tempo devolvidos pelo motor nesta janela (ms). */
+    val segments: List<SegmentTime> = emptyList(),
+    /** ASW5B §2.7 — cadência decidida para esta passada (perfil/efetivo/motivo/leitura). */
+    val cadence: LiveCadenceReceiptLine? = null,
+    /** ASW5B §2.7 — leitura térmica no instante da passada. */
+    val thermalStatus: Int = 0,
+    val headroom: Double? = null,
+    val skinC: Double? = null,
 ) {
     val wsMs: Long get() = wsSample / 16L
     val weMs: Long get() = weSample / 16L
+
+    /**
+     * ASW5B §2.7 — linha do recibo por passada, para o arquivo do sandbox.
+     *
+     * Guarda o **texto bruto** do motor e o texto publicado pelas três classes,
+     * mais janela, custo, cadência e leitura térmica. Sem ele, a sessão do
+     * aparelho não pode ser repetida no PC (primeira prévia, avanço e churn
+     * ficavam sem medida — ASW5 §1.7).
+     */
+    fun toJson(): org.json.JSONObject {
+        val o = org.json.JSONObject()
+        o.put("seq", seq)
+        o.put("pass", passIndex)
+        o.put("scheduled_ms", scheduledMs)
+        o.put("completed_ms", completedMs)
+        o.put("ws_ms", wsMs)
+        o.put("we_ms", weMs)
+        o.put("decode_end_ms", decodeEndSample / 16L)
+        o.put("reason", reason.name)
+        o.put("level", level)
+        o.put("decode_had_pad", decodeHadPad)
+        o.put("pad_samples", padSamples)
+        o.put("decode_s", decodeS)
+        o.put("catch_up", catchUp)
+        o.put("drain", drain)
+        o.put("words_raw", org.json.JSONArray(words))
+        val segs = org.json.JSONArray()
+        for (s in segments) {
+            val so = org.json.JSONObject()
+            so.put("text", s.text)
+            so.put("t0_ms", s.t0Ms)
+            so.put("t1_ms", s.t1Ms)
+            segs.put(so)
+        }
+        o.put("segments", segs)
+        o.put("committed_text", committedText)
+        o.put("forced_text", forcedText)
+        o.put("provisional_text", provisionalText)
+        o.put("committed_count", committedCount)
+        o.put("provisional_count", provisionalCount)
+        o.put("pending_div", org.json.JSONArray(pendingDiv))
+        o.put("k_commit", result.kCommit)
+        o.put("forced", result.forced)
+        o.put("partial", result.partial)
+        o.put("trim_ms", result.trim?.let { it / 16L } ?: org.json.JSONObject.NULL)
+        o.put("thermal_status", thermalStatus)
+        o.put("headroom", headroom ?: org.json.JSONObject.NULL)
+        o.put("skin_c", skinC ?: org.json.JSONObject.NULL)
+        val c = cadence
+        if (c != null) {
+            val co = org.json.JSONObject()
+            co.put("profile", c.profile)
+            co.put("step_ms", c.stepMs)
+            co.put("adjusted_by", c.adjustedBy ?: org.json.JSONObject.NULL)
+            co.put("reason", c.reason)
+            co.put("thermal_status", c.thermalStatus)
+            co.put("headroom", c.headroom ?: org.json.JSONObject.NULL)
+            co.put("skin_c", c.skinC ?: org.json.JSONObject.NULL)
+            o.put("cadence", co)
+        } else {
+            o.put("cadence", org.json.JSONObject.NULL)
+        }
+        return o
+    }
 }
 
 /** Resultado do clique em Parar (regra dos 250 ms registrada no recibo). */
@@ -174,6 +254,12 @@ class LiveStreamSession(
     private var finalized: Boolean = false
     private var cancelled: Boolean = false
 
+    /** ASW5B §2.1 — espera REAL da passada em voo desde o clique (ms). */
+    private var inflightRealWaitMs: Long? = null
+
+    /** ASW5B §2.1 — preempções cooperativas disparadas depois do orçamento. */
+    private var preemptions: Int = 0
+
     private var draining: Boolean = false
     private var drainWs: Long = 0L
     private var drainInstantMs: Long = 0L
@@ -183,6 +269,18 @@ class LiveStreamSession(
     private var decodeFailedSamples: Long = 0L
     private var decodeFailures: Int = 0
     private var sourceFailed: Boolean = false
+
+    /** ASW5B §2.4 — amostras de janelas que falharam e NÃO puderam ser recobertas. */
+    private var uncoveredSamples: Long = 0L
+
+    /** ASW5B §2.4 — relatório de cada falha (tipo, fase, rota, janela, térmica). */
+    private val failureList = mutableListOf<LiveDecodeFailure>()
+
+    /** Tentativas falhas na MESMA origem de janela (`schedWs`); zera ao avançar. */
+    private var failedAttemptsAtWs: Int = 0
+
+    /** ASW5B §2.4 — perda medida no fechamento (o recibo não pode subdeclarar). */
+    private var finalLostSamples: Long = 0L
 
     /** Histórico de decisões de cadência do governador (perfil × rota × térmica). */
     private var lastDecision: LiveCadenceDecision? = null
@@ -351,6 +449,12 @@ class LiveStreamSession(
      * Clique em `Parar`: trava `finalAudioEndSample = capturedSamples` e registra
      * a decisão da passada em voo (regra dos 250 ms). A passada final (se
      * necessária) é agendada por [onTick] no mesmo instante.
+     *
+     * ASW5B §2.1 — a espera é medida a partir do CLIQUE: no instante do clique o
+     * relógio da espera começa em zero (orçamento cheio de 250 ms), e a
+     * passada é promovida se **concluir até 250 ms depois do clique**. O valor
+     * `atMs - inflight.scheduledMs` (início da passada) NUNCA entra nesta
+     * decisão — era o defeito do `asw5-n1a-voo-fim-1` (espera real de 5–10 ms).
      */
     @Synchronized
     fun requestStop(atMs: Long = clock.nowMs()): LiveStopResult {
@@ -361,10 +465,19 @@ class LiveStreamSession(
         val inflight = inFlight
         val plan: LiveStopClickPlan
         if (inflight != null) {
-            val elapsed = atMs - inflight.scheduledMs
-            val reuse = reuseDecisionFor(inflight, finalAudioEndSample)
-            plan = planStopClick(true, elapsed, reuse)
-            inflightReceipt = plan.receipt
+            // Referencial do CLIQUE: decorrido desde o clique = 0 ms neste instante.
+            val elapsedSinceClick = maxOf(0L, atMs - stopClickMs)
+            val reuse = if (inflight.reason == Reason.FINAL_STOP) null else reuseDecisionFor(inflight, finalAudioEndSample)
+            plan = planStopClick(true, elapsedSinceClick, reuse)
+            // O desfecho (reuso/descarte) ainda não existe: o recibo registra o
+            // orçamento agora e `realWaitMs` quando a passada concluir/preemptar.
+            inflightReceipt = LiveInflightReceipt(
+                atClick = true,
+                waitMs = LIVE_INFLIGHT_WAIT_MS,
+                reused = false,
+                reason = if (inflight.reason == Reason.FINAL_STOP) "FINAL_STOP_JA_EM_VOO" else "AGUARDANDO_250MS",
+                realWaitMs = null,
+            )
         } else {
             plan = planStopClick(false, null)
             inflightReceipt = plan.receipt
@@ -393,15 +506,23 @@ class LiveStreamSession(
         )
     }
 
-    /** A passada em voo deve ser abortada cooperativamente (250 ms estourados)? */
+    /**
+     * A passada em voo deve ser abortada cooperativamente (250 ms estourados)?
+     *
+     * ASW5B §2.1 — o orçamento é contado **do clique**: a passada em voo ganha
+     * 250 ms depois do `Parar` para terminar; só então a preempção cooperativa
+     * entra. Antes o teste era `atMs - inflight.scheduledMs >= 250`, que já
+     * nascia verdadeiro para qualquer passada iniciada há mais de 250 ms (o
+     * caso comum) e abortava a passada ~5 ms depois do clique.
+     */
     @Synchronized
     fun shouldPreempt(atMs: Long = clock.nowMs()): Boolean {
-        if (!stopRequested) return false
+        if (!stopRequested || stopClickMs < 0L) return false
         val inflight = inFlight ?: return false
         // A passada FINAL_STOP nunca é preemptada: ela é o fecho obrigatório
         // (C1/C2). A preempção cooperativa vale só para passada STREAMING.
         if (inflight.reason == Reason.FINAL_STOP) return false
-        return atMs - inflight.scheduledMs >= LIVE_INFLIGHT_WAIT_MS
+        return atMs - stopClickMs >= LIVE_INFLIGHT_WAIT_MS
     }
 
     /** Cancelamento do usuário: terminal `CANCELLED`; nada novo é confirmado (ESPEC §3.3). */
@@ -421,34 +542,50 @@ class LiveStreamSession(
     /**
      * Aplica a decodificação da passada em voo. Se o `Parar` chegou durante o
      * decode:
-     * - dentro dos 250 ms e equivalência aceita: promove a passada a `FINAL_STOP`
-     *   (zero re-decode) e fecha;
-     * - dentro dos 250 ms sem equivalência: consome normalmente e a final roda;
-     * - acima dos 250 ms: descarta o resultado obsoleto (`applied=false`) e a
-     *   final roda.
+     * - até 250 ms **depois do clique** e equivalência aceita: promove a passada
+     *   a `FINAL_STOP` (zero re-decode) e fecha;
+     * - até 250 ms depois do clique sem equivalência: consome normalmente e a
+     *   final roda;
+     * - acima dos 250 ms desde o clique: descarta o resultado obsoleto
+     *   (`applied=false`) e a final roda. A espera REAL (`realWaitMs`) vai no
+     *   recibo, separada do orçamento (`waitMs`).
      */
     @Synchronized
     fun onPassCompleted(
         plan: LivePassPlan,
         decode: LiveWindowDecode,
         decodeSecondsOverride: Double? = null,
+        preempted: Boolean = false,
     ): LivePassOutcome? {
         if (finalized || cancelled) return null
         if (inFlight !== plan) return null
         val nowMs = clock.nowMs()
-        val inflightElapsed = nowMs - plan.scheduledMs
         var reused = false
         if (stopRequested && finalPlan == null) {
-            val withinWait = inflightElapsed <= LIVE_INFLIGHT_WAIT_MS
+            val waitRealMs = maxOf(0L, nowMs - stopClickMs)
+            inflightRealWaitMs = waitRealMs
+            val withinWait = waitRealMs <= LIVE_INFLIGHT_WAIT_MS
             val decision = stopResult?.plan
             if (!withinWait) {
                 // Passada obsoleta: descarta sem tocar no estado.
                 inFlight = null
-                inflightReceipt = LiveInflightReceipt(true, LIVE_INFLIGHT_WAIT_MS, false, "NAO_CONCLUIU_EM_250MS")
+                val reason = if (preempted) "PREEMPTADO_APOS_250MS" else "NAO_CONCLUIU_EM_250MS"
+                inflightReceipt = LiveInflightReceipt(true, LIVE_INFLIGHT_WAIT_MS, false, reason, waitRealMs)
                 return LivePassOutcome(plan, null, applied = false, reusedInflight = false)
             }
             val reuseAllowed = decision?.reuseInflight == true
-            if (reuseAllowed) reused = true
+            if (reuseAllowed) {
+                reused = true
+                inflightReceipt = LiveInflightReceipt(true, LIVE_INFLIGHT_WAIT_MS, true, "REUSO_OK", waitRealMs)
+            } else {
+                inflightReceipt = LiveInflightReceipt(
+                    atClick = true,
+                    waitMs = LIVE_INFLIGHT_WAIT_MS,
+                    reused = false,
+                    reason = decision?.reason ?: "SEM_EQUIVALENCIA_FECHAMENTO",
+                    realWaitMs = waitRealMs,
+                )
+            }
         }
         val effectiveReason = if (reused) Reason.FINAL_STOP else plan.reason
         val effectivePad = if (reused) true else plan.decodeHadPad
@@ -464,6 +601,9 @@ class LiveStreamSession(
             passIndex = plan.passIndex,
         )
         inFlight = null
+        // ASW5B §2.4 — a janela foi aplicada: a contagem de retentativas da
+        // origem zera (a próxima falha é de outra janela).
+        failedAttemptsAtWs = 0
         if (reused) {
             finalApplied = true
             finalPlan = plan
@@ -526,17 +666,20 @@ class LiveStreamSession(
             finalApplied = true
             finalPlan = plan
         }
-        recordTrace(plan, result, nowMs, reused)
+        recordTrace(plan, decode, result, nowMs, reused, decodeS)
         return LivePassOutcome(plan, result, applied = true, reusedInflight = reused)
     }
 
     private fun recordTrace(
         plan: LivePassPlan,
+        decode: LiveWindowDecode,
         result: PassResult,
         completedMs: Long,
         reused: Boolean,
+        decodeS: Double,
     ) {
         val st = committer.state
+        val reading = lastDecision?.thermal
         traceList.add(
             LiveStreamTrace(
                 seq = traceSeq++,
@@ -557,11 +700,83 @@ class LiveStreamSession(
                 pendingDiv = result.pendingDiv,
                 catchUp = plan.catchUp,
                 drain = plan.drain,
+                passIndex = plan.passIndex,
+                decodeEndSample = plan.decodeEndSample,
+                decodeS = decodeS,
+                words = decode.words,
+                segments = decode.segments,
+                cadence = lastDecision?.receiptLine(plan.passIndex),
+                thermalStatus = reading?.thermalStatus ?: 0,
+                headroom = reading?.headroom,
+                skinC = reading?.skinC,
             )
         )
     }
 
-    /** Falha de decode contada (nunca silenciosa): terminal honesto em `finalize`. */
+    /**
+     * ASW5B §2.4 — falha de decode de uma passada, com o desfecho HONESTO:
+     *
+     * 1. **Recuperável** (a origem da janela ainda cabe no teto e há tentativas):
+     *    a passada é descartada sem publicar nada e SEM avançar `schedWs`, de
+     *    modo que a próxima janela cobre o mesmo áudio (recuperação real). Não
+     *    é perda: não vira `lost`.
+     * 2. **Irrecuperável por teto** (`MAX_DECODE_ATTEMPTS` esgotado na mesma
+     *    origem): o trecho passa a contar em [uncoveredSamples] e a agenda avança
+     *    para não travar a sessão. Isso É perda de áudio → terminal `ERROR`.
+     * 3. **Passada `FINAL_STOP`**: o `Parar` precisa fechar com `FINAL_STOP` e
+     *    pad mesmo depois de falhas. A final é retentada até o teto; esgotado, a
+     *    passada final é **aplicada vazia** (geometria + pad preservados, trecho
+     *    contado como não coberto) para que o recibo tenha FINAL_STOP.
+     *
+     * @return `applied=false` (nada publicado) — o chamador não deve publicar.
+     */
+    @Synchronized
+    fun onPassFailed(plan: LivePassPlan, failure: LiveDecodeFailure): LivePassOutcome? {
+        if (finalized || cancelled) return null
+        if (inFlight !== plan) return null
+        inFlight = null
+        decodeFailures += 1
+        decodeFailedSamples += maxOf(0L, plan.weSample - plan.wsSample) + plan.padSamples
+        failureList.add(failure.withGeometry(plan).withThermal(thermal()).copy(atMs = clock.nowMs()))
+        if (plan.reason == Reason.FINAL_STOP) {
+            failedAttemptsAtWs += 1
+            // O fecho do Parar não pode desaparecer por falha de decode: depois do
+            // teto, aplica a FINAL_STOP vazia (o trecho fica sem cobertura).
+            if (failedAttemptsAtWs >= MAX_DECODE_ATTEMPTS) {
+                uncoveredSamples += maxOf(0L, plan.weSample - plan.wsSample)
+                finalPlan = plan
+                finalApplied = true
+                val result = bridge.onDecode(
+                    decode = LiveWindowDecode(),
+                    wsSample = plan.wsSample,
+                    weSample = plan.weSample,
+                    reason = Reason.FINAL_STOP,
+                    decodeEndSample = plan.decodeEndSample,
+                    decodeHadPad = true,
+                    evidence = plan.evidence,
+                    evidenceAbs = plan.evidenceAbs,
+                    passIndex = plan.passIndex,
+                )
+                recordTrace(plan, LiveWindowDecode(), result, clock.nowMs(), reused = false, decodeS = 0.0)
+                return LivePassOutcome(plan, result, applied = true, reusedInflight = false)
+            }
+            // Retenta a final: `finalPlan` segue nulo para o onTick reagendar.
+            finalPlan = null
+            return LivePassOutcome(plan, null, applied = false, reusedInflight = false)
+        }
+        failedAttemptsAtWs += 1
+        if (failedAttemptsAtWs >= MAX_DECODE_ATTEMPTS) {
+            // Teto de retentativa: o trecho fica descoberto e a agenda avança.
+            uncoveredSamples += maxOf(0L, plan.weSample - plan.wsSample)
+            analysedEnd = maxOf(analysedEnd, plan.weSample)
+            buffer.addAnalysed(plan.wsSample, plan.weSample)
+            schedWs = plan.weSample
+            failedAttemptsAtWs = 0
+        }
+        return LivePassOutcome(plan, null, applied = false, reusedInflight = false)
+    }
+
+    /** Falha de decode contada (nunca silenciosa). Telemetria — não é perda. */
     @Synchronized
     fun noteDecodeFailure(samples: Long) {
         decodeFailures += 1
@@ -570,6 +785,24 @@ class LiveStreamSession(
 
     /** Falhas de decode observadas (diagnóstico/recibo). */
     fun decodeFailureCount(): Int = decodeFailures
+
+    /** Amostras de janelas que falharam (telemetria; recuperáveis não viram perda). */
+    fun decodeFailedSamples(): Long = decodeFailedSamples
+
+    /** ASW5B §2.4 — amostras que ficaram SEM cobertura por falha de decode. */
+    fun uncoveredSamples(): Long = uncoveredSamples
+
+    /** ASW5B §2.4 — relatório de cada falha de decode (tipo, fase, rota, janela, térmica). */
+    fun decodeFailures(): List<LiveDecodeFailure> = failureList.toList()
+
+    /** ASW5B §2.1 — preempções cooperativas contadas (depois do orçamento do clique). */
+    fun preemptionCount(): Int = preemptions
+
+    /** Marca que a passada em voo foi abortada por preempção cooperativa (orçamento do clique). */
+    @Synchronized
+    fun notePreemption() {
+        preemptions += 1
+    }
 
     /** Falha da fonte de captura: o terminal honesto é `ERROR` (perda contada). */
     @Synchronized
@@ -641,6 +874,7 @@ class LiveStreamSession(
         val st = committer.state
         analysedEnd = maxOf(analysedEnd, plan.weSample)
         buffer.addAnalysed(plan.wsSample, plan.weSample)
+        failedAttemptsAtWs = 0
         traceList.add(
             LiveStreamTrace(
                 seq = traceSeq++,
@@ -661,6 +895,14 @@ class LiveStreamSession(
                 pendingDiv = result.pendingDiv,
                 catchUp = false,
                 drain = true,
+                passIndex = plan.passIndex,
+                decodeEndSample = plan.decodeEndSample,
+                words = decode.words,
+                segments = decode.segments,
+                cadence = lastDecision?.receiptLine(plan.passIndex),
+                thermalStatus = lastDecision?.thermal?.thermalStatus ?: 0,
+                headroom = lastDecision?.thermal?.headroom,
+                skinC = lastDecision?.thermal?.skinC,
             )
         )
         if (drainLast) {
@@ -690,6 +932,38 @@ class LiveStreamSession(
     /** O dreno terminou (não há mais bloco; pode finalizar). */
     fun drainExhausted(): Boolean = draining && drainPending == null && drainWs >= capturedSamples()
 
+    /**
+     * ASW5B §2.4 — falha de decode de um bloco do dreno.
+     *
+     * Retenta uma vez (o bloco seguinte cobre o mesmo trecho); esgotado, o trecho
+     * fica sem cobertura ([uncoveredSamples]) e o dreno avança — e, se era o
+     * ÚLTIMO bloco, ele é aplicado vazio com `FINAL_STOP`, para que o fecho de
+     * EOF nunca desapareça por falha do motor.
+     *
+     * @return o resultado do bloco fechado quando ele foi aplicado (fim do dreno);
+     *         `null` nos demais casos.
+     */
+    @Synchronized
+    fun failDrain(plan: LivePassPlan, failure: LiveDecodeFailure): PassResult? {
+        if (finalized || cancelled) return null
+        if (drainPending !== plan) return null
+        decodeFailures += 1
+        decodeFailedSamples += maxOf(0L, plan.weSample - plan.wsSample) + plan.padSamples
+        failureList.add(failure.withGeometry(plan).withThermal(thermal()).copy(atMs = clock.nowMs()))
+        failedAttemptsAtWs += 1
+        if (failedAttemptsAtWs < MAX_DECODE_ATTEMPTS) {
+            // Libera o plano para o chamador pedir outro: o bloco seguinte cobre o
+            // MESMO trecho (drainWs não avança) com a janela de 12 s recalculada.
+            drainPending = null
+            return null
+        }
+        uncoveredSamples += maxOf(0L, plan.weSample - plan.wsSample)
+        drainWs = plan.weSample
+        failedAttemptsAtWs = 0
+        // `drainPending` continua apontando para o plano: o fecho é aplicado vazio.
+        return completeDrain(plan, LiveWindowDecode())
+    }
+
     // ------------------------- terminal -------------------------
 
     /** Terminal corrente (null antes de finalizar/cancelar). */
@@ -700,13 +974,27 @@ class LiveStreamSession(
     fun forcedText(): String = committer.forcedText()
     fun provisionalText(): String = committer.provisionalText()
 
-    /** Texto visível do contrato: COMMITTED + cauda provisória (e forçado, se houver). */
-    fun displayText(): String = listOf(committedText(), forcedText(), provisionalText())
-        .filter { it.isNotBlank() }.joinToString(" ")
+    /**
+     * ASW5B §2.2 — publicação na ordem do áudio, com a classe de cada palavra
+     * (`COMMITTED`/`FORCED`/`PROVISIONAL`). É a fonte da exibição e do export:
+     * as forçadas de uma janela ANTERIOR não podem aparecer depois das
+     * confirmadas de janelas posteriores (defeito do N1-A).
+     */
+    fun orderedPublication(): LiveOrderedPublication = committer.orderedPublication()
 
-    /** Texto final (acima de finalize): COMMITTED + forçados não confirmados. */
-    fun finalText(): String = listOf(committedText(), forcedText())
-        .filter { it.isNotBlank() }.joinToString(" ")
+    /**
+     * Texto visível do contrato: confirmadas + forçadas intercaladas pela posição
+     * no áudio, com a cauda provisória no fim da sequência.
+     */
+    fun displayText(): String = orderedPublication().text()
+
+    /**
+     * Texto final (acima de `finalize`): confirmadas + forçadas na ordem do
+     * áudio. As classes seguem separadas em [forcedText]/[committedText] e na
+     * publicação de [orderedPublication].
+     */
+    fun finalText(): String =
+        LivePublicationOrder.order(committer.committedWords(), committer.forcedWords()).text()
 
     @Synchronized fun isStopRequested(): Boolean = stopRequested
     @Synchronized fun isFinalApplied(): Boolean = finalApplied
@@ -719,11 +1007,18 @@ class LiveStreamSession(
      */
     @Synchronized
     fun finalize(): LiveStopReceipt {
-        if (finalized) return committer.receipt()
+        if (finalized) {
+            return committer.receipt(lostSamplesOverride = finalLostSamples)
+        }
         finalized = true
-        val lost = buffer.lostSamples() + decodeFailedSamples +
-            (if (sourceFailed) 1L else 0L) +
-            (if (decodeFailures > 0 && decodeFailedSamples == 0L) 1L else 0L)
+        // ASW5B §2.4 — perda é só o que NÃO pode ser coberto: spool/IO, trechos
+        // sem cobertura e falha da fonte. As amostras de janelas que falharam mas
+        // foram recobertas por uma passada seguinte são telemetria
+        // (`decodeFailedSamples`), nunca `lost` — antes elas viravam `ERROR`
+        // mesmo com o áudio entregue.
+        val lost = buffer.lostSamples() + uncoveredSamples +
+            (if (sourceFailed) 1L else 0L)
+        finalLostSamples = lost
         val pendingSpool = buffer.spool.bytes
         committer.finalize(lostSamples = lost, pendingSpoolSamples = pendingSpool)
         val bound = if (stopRequested) finalAudioEndSample else capturedSamples()
@@ -747,6 +1042,7 @@ class LiveStreamSession(
             finalPass = fp,
             inflight = inflightReceipt,
             coverageGaps = gaps,
+            lostSamplesOverride = lost,
         )
     }
 

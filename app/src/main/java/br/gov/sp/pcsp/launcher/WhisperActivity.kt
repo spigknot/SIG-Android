@@ -48,10 +48,13 @@ import androidx.annotation.VisibleForTesting
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import com.arthenica.ffmpegkit.FFmpegKit
+import br.gov.sp.pcsp.launcher.livestream.LiveDecodeFailure
+import br.gov.sp.pcsp.launcher.livestream.LiveDecodePhase
 import br.gov.sp.pcsp.launcher.livestream.LivePassPlan
 import br.gov.sp.pcsp.launcher.livestream.LiveRouteCost
 import br.gov.sp.pcsp.launcher.livestream.LiveStreamClock
 import br.gov.sp.pcsp.launcher.livestream.LiveStreamSession
+import br.gov.sp.pcsp.launcher.livestream.LiveStreamTrace
 import br.gov.sp.pcsp.launcher.livestream.LiveThermalAndroid
 import br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode
 import br.gov.sp.pcsp.launcher.livestream.LiveWindowDecoder
@@ -7949,7 +7952,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             return
         }
         val perfil = br.gov.sp.pcsp.launcher.livestream.LiveCadencePrefs.read()
-        val rota = caminhoNovoCustoRota(perfil)
+        val rota = caminhoNovoCustoRota(perfil, liveSettings.modelLabel, liveSettings.backendLabel)
         val sessao = LiveStreamSession(
             generation = sessionGeneration.toInt().coerceAtLeast(1),
             profile = perfil,
@@ -8029,16 +8032,41 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         // ASW4B — LiveWindowDecoder de produção: lê a janela do buffer (com pad
         // digital) e chama a rota ESCOLHIDA (ORT ou whisper.cpp) devolvendo o
         // DecodeOut do contrato (palavras + segmentos com tempo).
+        //
+        // ASW5B §2.4 — a falha do decode NÃO pode virar "janela vazia aplicada":
+        // o decoder publica aqui o FATO da falha (tipo de exceção, fase, rota) e
+        // o laço o entrega a `onPassFailed`/`failDrain`, que decidem recuperação
+        // (retenta a janela) ou perda. Antes, `Failed` devolvia `LiveWindowDecode()`
+        // e a passada avançava a agenda como se o áudio tivesse sido processado —
+        // o trecho sumia E a sessão terminava em `ERROR` (ASW5 §1.4).
         val chunkIndexSeq = java.util.concurrent.atomic.AtomicInteger(0)
+        val falhaDecode = java.util.concurrent.atomic.AtomicReference<LiveDecodeFailure?>(null)
+        val preemptado = java.util.concurrent.atomic.AtomicBoolean(false)
+        val rotaDecode = if (ortDecode != null) "ORT" else "cpp"
         val decodificador = LiveWindowDecoder { wsSample, weSample, _level, padSamples ->
+            falhaDecode.set(null)
+            preemptado.set(false)
             val pcmBytes = sessao.readWindowPcmBytes(wsSample, weSample, padSamples)
             val result: LiveChunkResult = if (ortDecode != null) {
                 val cancelar = {
-                    sessao.isStopRequested() &&
+                    val p = sessao.isStopRequested() &&
                         (liveStopFoiCancelamento || sessao.shouldPreempt(SystemClock.elapsedRealtime()))
+                    // Preempção cooperativa (orçamento de 250 ms do clique estourado).
+                    if (p && !liveStopFoiCancelamento) preemptado.set(true)
+                    p
                 }
                 runCatching { ortDecode(pcmBytes, cancelar) }
-                    .getOrElse { LiveChunkResult.Failed(it.message ?: "erro no ORT") }
+                    .getOrElse { t ->
+                        falhaDecode.set(
+                            LiveDecodeFailure(
+                                exceptionType = t::class.java.simpleName,
+                                phase = LiveDecodePhase.infer(t),
+                                route = rotaDecode,
+                                message = t.message ?: "",
+                            )
+                        )
+                        LiveChunkResult.Failed(t.message ?: "erro no ORT")
+                    }
             } else {
                 val chunk = LivePcmPipeline.Chunk(
                     index = chunkIndexSeq.getAndIncrement(),
@@ -8060,13 +8088,58 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     )
                 }
                 is LiveChunkResult.NoSpeech -> LiveWindowDecode()
-                is LiveChunkResult.Cancelled -> LiveWindowDecode()
+                is LiveChunkResult.Cancelled -> {
+                    if (!preemptado.get()) {
+                        falhaDecode.set(
+                            LiveDecodeFailure(
+                                exceptionType = "LiveChunkResult.Cancelled",
+                                phase = LiveDecodePhase.DECODER,
+                                route = rotaDecode,
+                                message = result.reason,
+                                recoverable = true,
+                            )
+                        )
+                    }
+                    LiveWindowDecode()
+                }
                 is LiveChunkResult.Failed -> {
-                    sessao.noteDecodeFailure((weSample - wsSample) + padSamples)
+                    if (falhaDecode.get() == null) {
+                        falhaDecode.set(
+                            LiveDecodeFailure(
+                                exceptionType = "LiveChunkResult.Failed",
+                                phase = LiveDecodePhase.infer(result.reason),
+                                route = rotaDecode,
+                                message = result.reason,
+                            )
+                        )
+                    }
                     LiveWindowDecode()
                 }
             }
         }
+
+        /** ASW5B §2.4/§2.7 — a falha vai para o recibo e para o log do laboratório. */
+        fun registrarFalha(f: LiveDecodeFailure) {
+            liveEvent(
+                "live_stream_decode_failure",
+                sessionGeneration,
+                fields = f.toJson().toString().removePrefix("{").removeSuffix("}")
+            )
+        }
+
+        /** ASW5B §2.7 — recibo por passada (texto bruto, segmentos, janela, custo, cadência). */
+        fun registrarReciboPassada(trace: LiveStreamTrace) {
+            liveEvent(
+                "live_stream_pass_receipt",
+                sessionGeneration,
+                trace.passIndex,
+                fields = trace.toJson().toString().removePrefix("{").removeSuffix("}")
+            )
+        }
+
+        /** ASW5B §2.4 — log de falhas como JSON (vai no recibo do terminal). */
+        fun falhasJson(s: LiveStreamSession): String =
+            s.decodeFailures().joinToString(",", "[", "]") { it.toJson().toString() }
 
         var eofDrained = false
         try {
@@ -8088,8 +8161,18 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                             "\"reason\":\"${plan.reason.name}\",\"scheduled_ms\":${plan.scheduledMs}," +
                             "\"pad_samples\":${plan.padSamples}"
                     )
+                    val tracesAntes = sessao.traces.size
                     val decode = decodificador.decode(plan.wsSample, plan.weSample, plan.level, plan.padSamples)
-                    val outcome = sessao.onPassCompleted(plan, decode)
+                    val falha = falhaDecode.getAndSet(null)
+                    val outcome = if (falha != null) {
+                        registrarFalha(falha)
+                        sessao.onPassFailed(plan, falha)
+                    } else {
+                        sessao.onPassCompleted(plan, decode, preempted = preemptado.getAndSet(false))
+                    }
+                    // §2.7 — o traço é a fonte do recibo por passada (inclusive a
+                    // FINAL_STOP aplicada vazia depois de falha).
+                    for (i in tracesAntes until sessao.traces.size) registrarReciboPassada(sessao.traces[i])
                     if (outcome?.applied == true) {
                         liveDecodeWindowsCount += 1
                         publishLiveStreamText(sessionGeneration, sessao)
@@ -8102,7 +8185,8 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                                 "\"forced\":${outcome.result?.forced ?: false}," +
                                 "\"partial\":${outcome.result?.partial ?: false}," +
                                 "\"committed_chars\":${sessao.committedText().length}," +
-                                "\"provisional_chars\":${sessao.provisionalText().length}"
+                                "\"provisional_chars\":${sessao.provisionalText().length}," +
+                                "\"reused_inflight\":${outcome.reusedInflight}"
                         )
                     }
                     continue
@@ -8114,8 +8198,16 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     var guard = 0
                     while (guard++ < 2000) {
                         val dp = sessao.nextDrainPlan() ?: break
+                        val tracesAntes = sessao.traces.size
                         val decode = decodificador.decode(dp.wsSample, dp.weSample, dp.level, dp.padSamples)
-                        sessao.completeDrain(dp, decode)
+                        val falha = falhaDecode.getAndSet(null)
+                        if (falha != null) {
+                            registrarFalha(falha)
+                            sessao.failDrain(dp, falha)
+                        } else {
+                            sessao.completeDrain(dp, decode)
+                        }
+                        for (i in tracesAntes until sessao.traces.size) registrarReciboPassada(sessao.traces[i])
                         publishLiveStreamText(sessionGeneration, sessao)
                     }
                     break
@@ -8191,7 +8283,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 "\"closure_tail\":${receipt.closureTail},\"coverage_gaps\":${receipt.coverageGap}," +
                 "\"lost_samples\":${receipt.lostSamples},\"inflight_at_click\":${receipt.inflightAtClick}," +
                 "\"inflight_reused\":${receipt.inflightReused},\"inflight_reason\":\"${receipt.inflightReason}\"," +
-                "\"click_wait_ms\":${receipt.clickWaitMs},\"final_reason\":\"${receipt.finalPassReason}\"," +
+                "\"click_wait_ms\":${receipt.clickWaitMs}," +
+                "\"click_wait_real_ms\":${receipt.clickWaitRealMs ?: -1L}," +
+                "\"final_reason\":\"${receipt.finalPassReason}\"," +
                 "\"pad_ms\":${receipt.finalPassPadMs},\"final_pass_seq\":${receipt.finalPassSeq}," +
                 "\"final_prefix_cut\":${receipt.finalCommittedPrefixCut}," +
                 "\"stop_final_ok\":${receipt.stopFinalReasonOk}," +
@@ -8203,7 +8297,14 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 "\"click_to_terminal_s\":${receipt.clickToTerminalS}," +
                 "\"ledger_publicado\":${publicado != null},\"audit_vazio\":${publicado?.audit()?.isEmpty() ?: false}," +
                 "\"wer_elegivel\":${publicado?.werEligible ?: false},\"chars\":${textoFinal.length}," +
-                "\"cadence\":$cadenciaJson,\"reader\":\"${readerReason.get()}\""
+                "\"cadence\":$cadenciaJson,\"reader\":\"${readerReason.get()}\"," +
+                // ASW5B §2.4 — falhas de decode por tipo/fase/rota e o que restou
+                // sem cobertura (a única causa honesta de ERROR por falha).
+                "\"decode_failures\":${sessao.decodeFailureCount()}," +
+                "\"decode_failed_samples\":${sessao.decodeFailedSamples()}," +
+                "\"uncovered_samples\":${sessao.uncoveredSamples()}," +
+                "\"preemptions\":${sessao.preemptionCount()}," +
+                "\"decode_failure_log\":${falhasJson(sessao)}"
         )
         val summary = LiveTerminalSummary(
             cancelled = terminal == JobTerminalState.CANCELLED,
@@ -8214,7 +8315,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             silenceSamples = 0L,
             failedSamples = if (sessao.decodeFailureCount() > 0) 1L else 0L,
             cancelledSamples = 0L,
-            lostSamples = sessao.buffer.lostSamples(),
+            lostSamples = sessao.buffer.lostSamples() + sessao.uncoveredSamples(),
             lateLostSamples = 0L,
             oddBytesDropped = 0L,
             sourceFailure = if (sessao.isSourceFailed()) "falha na fonte" else null,
@@ -8256,21 +8357,34 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         liveStreamSessionGate.release()
     }
 
-    /** Custo da rota para o governador (mesmo benchmark de streaming da tela de modelos). */
+    /**
+     * Custo da rota para o governador.
+     *
+     * ASW5B §2.6 — o benchmark persistido continua mandando quando existe; sem
+     * ele, vale o **custo de referência versionado** por rota/modelo
+     * ([LiveRouteReferenceCost]) em vez do `0 ms` ("sem benchmark") que deixava
+     * todo perfil disponível. `NAO_MEDIDO` fica declarado na origem.
+     */
     private fun caminhoNovoCustoRota(
         perfil: br.gov.sp.pcsp.launcher.livestream.LiveCadenceProfile,
+        modelLabel: String? = null,
+        hardware: String? = null,
     ): LiveRouteCost {
-        val fallback = LiveRouteCost(0L, "sem benchmark")
-        return runCatching {
+        val benchmark = runCatching {
             val store = LocalAsrHost.benchmarkStore(this)
-            val stored = store.loadStreaming() ?: return fallback
-            val pontos = stored.pointsByModel().values.flatten().filter { it.valid && it.finishMs > 0.0 }
-            val melhor = pontos.minByOrNull { it.finishMs } ?: return fallback
-            LiveRouteCost(
-                decodeMsPerWindow = melhor.finishMs.toLong(),
-                source = "benchmark ${melhor.modelId} (${perfil.wire})",
-            )
-        }.getOrDefault(fallback)
+            val stored = store.loadStreaming()
+            val pontos = stored?.pointsByModel()?.values?.flatten()
+                ?.filter { it.valid && it.finishMs > 0.0 } ?: emptyList()
+            val melhor = pontos.minByOrNull { it.finishMs }
+            if (melhor == null) null to null
+            else melhor.finishMs.toLong() to "${melhor.modelId} (${perfil.wire})"
+        }.getOrNull()
+        return br.gov.sp.pcsp.launcher.livestream.LiveRouteReferenceCost.resolve(
+            modelLabel = modelLabel,
+            hardware = hardware,
+            benchmarkMs = benchmark?.first,
+            benchmarkSource = benchmark?.second,
+        )
     }
 
     /** ASW4B — publica COMMITTED + cauda provisória do contrato na tela. */

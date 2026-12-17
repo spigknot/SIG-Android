@@ -65,6 +65,22 @@ class LiveStreamCommitter(val generation: Int = 1) {
     /** Palavras confirmadas com span (paridade da rota ORT/whisper.cpp). */
     fun committedWords(): List<Word> = this.state.committed.toList()
 
+    /** Palavras forçadas (nunca é "sucesso integral"), com span. */
+    fun forcedWords(): List<Word> = this.state.forced.toList()
+
+    /** Cauda provisória corrente, com span. */
+    fun provisionalWords(): List<Word> = this.state.pendingDiv + this.state.prevTail
+
+    /**
+     * ASW5B §2.2 — texto de exibição/export na **ordem do áudio**, com
+     * `COMMITTED` e forçadas intercaladas por posição e a classe preservada em
+     * cada palavra ([LiveOrderedPublication]). Antes, confirmadas e forçadas
+     * eram concatenadas por classe e o N1-A invertia o texto (WER 46,15 % →
+     * 7,69 % só reordenando as mesmas palavras).
+     */
+    fun orderedPublication(): LiveOrderedPublication =
+        LivePublicationOrder.order(committedWords(), forcedWords(), provisionalWords())
+
     /**
      * Recibo do Parar, com o vocabulário da ESPEC §3.3/§3.5. Todos os números
      * saem do estado; a geometria final e o clique entram como fato do
@@ -75,7 +91,8 @@ class LiveStreamCommitter(val generation: Int = 1) {
         finalPass: LiveFinalPassInfo? = null,
         inflight: LiveInflightReceipt = LiveInflightReceipt.absent(),
         coverageGaps: Int = 0,
-    ): LiveStopReceipt = LiveStopReceipt.of(this.state, clickToTerminalS, finalPass, inflight, coverageGaps)
+        lostSamplesOverride: Long? = null,
+    ): LiveStopReceipt = LiveStopReceipt.of(this.state, clickToTerminalS, finalPass, inflight, coverageGaps, lostSamplesOverride)
 }
 
 /**
@@ -191,7 +208,10 @@ data class LiveStopReceipt(
     val clickToTerminalS: Double,
     val loopLegitRepeated: Int,
     val inflightAtClick: Boolean,
+    /** Orçamento da espera da passada em voo medida a partir do CLIQUE (ASW5B §2.1). */
     val clickWaitMs: Long,
+    /** ASW5B §2.1 — espera REAL da passada em voo a partir do clique (`null` = não houve). */
+    val clickWaitRealMs: Long?,
     val inflightReused: Boolean,
     val inflightReason: String,
     val committedText: String,
@@ -204,6 +224,7 @@ data class LiveStopReceipt(
             finalPass: LiveFinalPassInfo?,
             inflight: LiveInflightReceipt,
             coverageGaps: Int,
+            lostSamplesOverride: Long? = null,
         ): LiveStopReceipt = LiveStopReceipt(
             terminal = LiveTerminalMap.fromWire(st.terminal) ?: JobTerminalState.ERROR,
             terminalCount = st.terminalCount,
@@ -217,7 +238,7 @@ data class LiveStopReceipt(
             coverageGap = coverageGaps,
             closureTail = st.unresolvedClosureTail,
             discardedOverSilence = st.discardedOverSilence,
-            lostSamples = st.lostSamples,
+            lostSamples = lostSamplesOverride ?: st.lostSamples,
             finalAudioEndSample = finalPass?.audioEndSample ?: st.ws,
             finalWindowEndSampleExact = finalPass?.windowEndSampleExact ?: st.ws,
             finalPassPadMs = finalPass?.padMs ?: 0L,
@@ -229,6 +250,7 @@ data class LiveStopReceipt(
             loopLegitRepeated = st.loopLegitRepeated,
             inflightAtClick = inflight.atClick,
             clickWaitMs = inflight.waitMs,
+            clickWaitRealMs = inflight.realWaitMs,
             inflightReused = inflight.reused,
             inflightReason = inflight.reason,
             committedText = st.committedText(),
@@ -240,9 +262,16 @@ data class LiveStopReceipt(
 /** Fato da passada em voo no clique, registrado no recibo (ESPEC §3.4). */
 data class LiveInflightReceipt(
     val atClick: Boolean,
+    /** Orçamento de espera concedido no clique (250 ms), NÃO a espera medida. */
     val waitMs: Long,
     val reused: Boolean,
     val reason: String,
+    /**
+     * ASW5B §2.1 — espera REAL medida do clique até o desfecho da passada em voo.
+     * `null` = a passada nunca concluiu (preemptada/cancelada) ou não havia
+     * passada em voo. O orçamento continua em [waitMs]; este campo é o medido.
+     */
+    val realWaitMs: Long? = null,
 ) {
     companion object {
         fun absent(): LiveInflightReceipt = LiveInflightReceipt(false, 0L, false, "SEM_PASSADA_EM_VOO")
@@ -253,10 +282,16 @@ data class LiveInflightReceipt(
  * Plano do clique no `Parar` com passada em voo — regra dos **250 ms** do
  * parecer §2.5, passo 2, que ficou `NAO_MODELADO` na linha PC.
  *
- * Decisão pura: o chamador informa se havia passada em voo, em que instante
- * ela terminou (relativo ao clique; `null` = ainda não terminou) e a decisão
+ * Decisão pura: o chamador informa se havia passada em voo, o instante em que
+ * ela terminou **relativo ao clique** (`null` = ainda não terminou) e a decisão
  * de conteúdo do núcleo (`reuseInflightDecision`). O plano só decide
  * **esperar/promover/descartar** e por quê.
+ *
+ * ASW5B §2.1 — o referencial é o **clique** (`stopClickMs`), nunca o início da
+ * passada (`scheduledMs`): a espera de até 250 ms é o tempo concedido ao passe
+ * em voo DEPOIS que o usuário toca `Parar`. Medido a partir do início da
+ * passada, o orçamento chegava já consumido e a espera real virava 5–10 ms
+ * (contraexemplo `asw5-n1a-voo-fim-1`).
  */
 data class LiveStopClickPlan(
     val waitMs: Long,

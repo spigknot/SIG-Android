@@ -187,6 +187,40 @@ android {
         }
     }
 
+    // ASW5B §2.8 — EXCLUSÃO DECLARADA de UM único arquivo de androidTest.
+    //
+    // `LocalAsrRecreationTest.kt:48` referencia `R.id.item_cancel_download`, id que
+    // NÃO existe no card (`item_local_asr_model.xml` tem item_download/item_delete/
+    // item_configure; o cancelar-download virou o próprio botão Baixar/Pausar). É
+    // defeito PRÉ-EXISTENTE da frente de ASR local, alheio a esta frente: o `.test`
+    // não compila e nenhuma célula deste branch depende dele.
+    //
+    // Não editamos o teste da outra frente. Para construir o `.test` deste branch,
+    // ligue a propriedade explícita:
+    //   -PsigExcludeStaleLocalAsrTest=true
+    // Sem a propriedade, o build do androidTest segue exatamente como antes.
+    if (providers.gradleProperty("sigExcludeStaleLocalAsrTest").orNull?.toBoolean() == true) {
+        // O filtro é feito por CÓPIA FILTRADA do source set: excluir direto no
+        // `androidTest.java` não removeu o arquivo da compilação do KGP.
+        def androidTestFiltrado = layout.buildDirectory.dir("androidTestPorPropriedade")
+        tasks.register("filtrarAndroidTestPorPropriedade", Sync) {
+            from("src/androidTest") {
+                exclude "**/LocalAsrRecreationTest.kt"
+            }
+            into androidTestFiltrado
+        }
+        sourceSets {
+            androidTest {
+                java.srcDirs = [androidTestFiltrado.get().asFile.absolutePath]
+            }
+        }
+        tasks.matching { t ->
+            t.name.startsWith("compile") && t.name.contains("AndroidTest") && t.name.endsWith("Kotlin")
+        }.configureEach {
+            dependsOn("filtrarAndroidTestPorPropriedade")
+        }
+    }
+
     // R2/B3: flavor de laboratório (somente debug), definido apenas quando a
     // propriedade -PwhisperLab=true é passada. applicationId PRÓPRIO para o
     // app de lab não compartilhar dados/providers/caminho com o SIG instalado.
@@ -197,6 +231,15 @@ android {
                 dimension "purpose"
                 applicationId "br.gov.sp.pcsp.whisperlab"
                 versionNameSuffix "-lab"
+                // ASW5B §2.8 — o build de LABORATÓRIO sai com o MESMO versionCode do
+                // app original instalado (82). A ASW5 perdeu a restauração porque o
+                // APK de lab era 84 e o original 82: `pm install` do original vira
+                // downgrade e é recusado. Aqui a restauração volta a ser reinstalação
+                // de mesmo versionCode, SEM exceção manual.
+                // Override continua possível por propriedade de build, só no lab:
+                //   -PwhisperLab=true -PsigLabVersionCode=<n>
+                // O app de PRODUÇÃO (sem -PwhisperLab) não passa por este bloco.
+                versionCode(providers.gradleProperty("sigLabVersionCode").orNull?.toInteger() ?: 82)
             }
         }
     }

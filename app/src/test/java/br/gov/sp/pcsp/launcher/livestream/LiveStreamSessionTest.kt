@@ -83,6 +83,12 @@ class LiveStreamSessionTest {
         trava.release()
     }
 
+    /**
+     * ASW5B §2.1 — o referencial da espera é o CLIQUE: a passada iniciada em
+     * 1250 ms e o clique em 1350 ms deixam o orçamento cheio (250 ms), e a
+     * conclusão 100 ms depois do clique ainda é reusada. O recibo separa
+     * orçamento (`click_wait_ms`) de espera real (`click_wait_real_ms`).
+     */
     @Test
     fun pararComPassadaEmVooAbaixoDe250msReusaSemNovoDecode() {
         val relogio = Relogio(1250L)
@@ -95,9 +101,9 @@ class LiveStreamSessionTest {
         val parar = s.requestStop(1350L)
         assertTrue(parar.plan.reuseInflight)
         assertFalse(parar.plan.discardInflight)
-        assertEquals(150L, parar.plan.waitMs)
+        assertEquals("orçamento cheio medido do clique", LIVE_INFLIGHT_WAIT_MS, parar.plan.waitMs)
         assertEquals(20000L, parar.finalAudioEndSample)
-        relogio.ms = 1450L
+        relogio.ms = 1450L // 100 ms depois do clique
         val out = s.onPassCompleted(plano, decode("oi"))
         assertNotNull(out)
         assertTrue(out!!.applied)
@@ -110,31 +116,37 @@ class LiveStreamSessionTest {
         assertEquals("", recibo.provisionalAtExport)
         assertTrue(recibo.inflightAtClick)
         assertTrue(recibo.inflightReused)
-        assertEquals(150L, recibo.clickWaitMs)
+        assertEquals(LIVE_INFLIGHT_WAIT_MS, recibo.clickWaitMs)
+        assertEquals(100L, recibo.clickWaitRealMs ?: -1L)
         assertEquals(JobTerminalState.SUCCESS, recibo.terminal)
     }
 
+    /**
+     * ASW5B §2.1 — a passada que conclui DEPOIS de 250 ms do clique é descartada
+     * (a espera real vai no recibo) e a `FINAL_STOP` fecha o Parar.
+     */
     @Test
     fun pararComPassadaEmVooAcimaDe250msDescartaEPedeFinal() {
         val relogio = Relogio(1250L)
         val s = sessao(LiveStreamAgenda.G1, relogio)
         s.writePcm16(pcmBytes(20000))
         val plano = s.onTick()!!
-        relogio.ms = 1501L // 251 ms depois do início da passada
+        relogio.ms = 1501L
         val parar = s.requestStop(1501L)
-        assertFalse(parar.plan.reuseInflight)
-        assertTrue(parar.plan.discardInflight)
-        assertEquals("NAO_CONCLUIU_EM_250MS", parar.plan.reason)
-        assertEquals(LIVE_INFLIGHT_WAIT_MS, parar.plan.waitMs)
-        // o decode só termina depois do prazo: resultado obsoleto é descartado
-        relogio.ms = 1551L
+        // No clique a espera NÃO está gasta: o conteúdo permite reuso condicionado.
+        assertTrue(parar.plan.reuseInflight)
+        assertFalse(parar.plan.discardInflight)
+        assertFalse("no clique ainda não preempta", s.shouldPreempt(1501L))
+        // O decode só termina 299 ms depois do prazo: resultado obsoleto é descartado.
+        relogio.ms = 1800L
+        assertTrue("orçamento do clique estourado", s.shouldPreempt(1800L))
         val out = s.onPassCompleted(plano, decode("oi"))
         assertNotNull(out)
         assertFalse(out!!.applied)
         assertFalse(out.reusedInflight)
         assertFalse(s.isFinalApplied())
         // A passada FINAL_STOP é agendada, com o pad de 300 ms, até o fim áudio
-        relogio.ms = 1551L
+        relogio.ms = 1800L
         val final = s.onTick()
         assertNotNull(final)
         assertEquals(Reason.FINAL_STOP, final!!.reason)
@@ -142,7 +154,7 @@ class LiveStreamSessionTest {
         assertEquals(4800L, final.padSamples)
         assertTrue(final.decodeHadPad)
         // e fecha o estado
-        relogio.ms = 1651L
+        relogio.ms = 1900L
         val outFinal = s.onPassCompleted(final, decode("oi"))
         assertTrue(outFinal!!.applied)
         assertTrue(s.isFinalApplied())
@@ -151,6 +163,7 @@ class LiveStreamSessionTest {
         assertTrue(recibo.inflightAtClick)
         assertFalse(recibo.inflightReused)
         assertEquals("NAO_CONCLUIU_EM_250MS", recibo.inflightReason)
+        assertEquals(299L, recibo.clickWaitRealMs ?: -1L)
         assertEquals(Reason.FINAL_STOP.name, recibo.finalPassReason)
         assertEquals(300L, recibo.finalPassPadMs)
     }
