@@ -83,13 +83,14 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     }
 
     /**
-     * ASW4/ASW5B §2.6 — custo da rota para a disponibilidade dos perfis.
+     * ASW4/ASW5C §2.2 — custo da rota para a disponibilidade dos perfis.
      *
      * Ordem: benchmark de streaming persistido (medido no aparelho) → **custo de
-     * referência versionado** ([LiveRouteReferenceCost]: R1 da ASW3C/ASW3D,
-     * `small` NPU ~2,7 s em 12 s da ASW3C) → `NAO_MEDIDO`. Antes, sem benchmark,
-     * o custo era `0 ms` e nenhum perfil ficava indisponível ("sem benchmark" na
-     * ASW5 §1.6).
+     * referência versionado** ([LiveRouteReferenceCost]: R1 = `v3Turbo` na NPU
+     * W8A16, máximo 1 131 ms em 12 s da ASW3B; `small` NPU, máximo 2 693 ms em
+     * 12 s da ASW3C; R2 HYBRID só como parcial) → `NAO_MEDIDO`. Antes, sem
+     * benchmark, o custo era `0 ms` e nenhum perfil ficava indisponível
+     * ("sem benchmark" na ASW5 §1.6).
      */
     private fun cadenceRouteCost(): br.gov.sp.pcsp.launcher.livestream.LiveRouteCost {
         val bench = runCatching {
@@ -129,7 +130,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                 linhas.append("\n").append(o.profile.title).append(" indisponível: ").append(o.reason)
             }
         }
-        linhas.append("\nOs tempos foram medidos sobre a mesa, a ~35 °C de pele, e variam com o ambiente.")
+        linhas.append("\nOs tempos foram medidos no PJA110 e variam com o ambiente e a térmica.")
         linhas.append("\nOrigem do custo: ").append(rota.source).append(".")
         if (rota.source.startsWith("NAO_MEDIDO")) {
             linhas.append("\nSem benchmark e sem referência medida para esta rota/modelo: nenhum perfil é escondido por um número não medido.")

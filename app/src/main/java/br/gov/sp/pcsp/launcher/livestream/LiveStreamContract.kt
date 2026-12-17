@@ -1,9 +1,9 @@
 /*
- * PORTE ASW4 - copia VERBATIM (núcleo do contrato (Word/StreamState/onPass/finalize/reuseInflight)).
- * Origem normativa: docs/especialista/whisper/testes/evidencias/asw3g-guarda-loop-porte-20261216/fontes/core-fix2/Contract.kt
- * SHA-256 da origem: 53F980A5069054AACD5A87ECC7E69313D4F13A9130483CF9D7BE09BBC4B0FC6E
+ * PORTE ASW4/ASW5C - copia VERBATIM (núcleo do contrato (Word/StreamState/onPass/finalize/reuseInflight)).
+ * Origem normativa: docs/especialista/whisper/testes/evidencias/asw5c-duplicacao-fecho-custo-20261217/fontes/core-fix2/Contract.kt
+ * SHA-256 da origem: 60177DD6F806F399483D6B978CDF5607C0E22290F8D39D0B277C36962AFE9CAA
  * Unica diferenca em relacao a origem: este cabecalho e a linha package (app/livestream).
- * Nenhum limiar, regra ou ordem de decisao foi alterado no porte.
+ * ASW5C: SS2.1 (finalPrefixReemitDropped) e SS2.3 (ceilingDumpedWords) sao a mesma revisao da referencia; nenhum outro limiar, regra ou ordem de decisao alterado.
  */
 package br.gov.sp.pcsp.launcher.livestream
 
@@ -121,7 +121,7 @@ object LoopDiag {
 }
 
 enum class Reason { STREAMING, VAD_PAUSE, FINAL_STOP }
-enum class Mutant { NONE, ANCHOR_NO_EVIDENCE, VAD_GLOBAL, ANCHOR_AMBIGUOUS_PICK, PRETAIL_REPLACE, TRIM_INTERP, CEILING_CONFIRMS_COMMITTED, CONFIRMS_LAST_WORD, CONFIRMS_WITHOUT_AGREEMENT, COMMITTED_REWRITE, BRIDGE_SURFACE_ONLY, REALIGN_SURFACE_ONLY, CRITICAL_SILENT_OMIT, POSITIONAL_FREE_CURE, SEPARATION_ALWAYS, COMMIT_NO_DEDUPE, AGREEMENT_SIMILARITY, CLOSURE_SURFACE_ONLY, NO_BATCH_DEDUPE, LOOP_SAVES_REPEAT, LOOP_GUARD_HYPOTHESIS_ONLY, LOOP_GUARD_REWRITE, LOOP_GUARD_FORCES, SILENCE_GUARD_OVERLAP_ANY, SILENCE_BARRIER_OFF, DEDUPE_OVERLAP_ONLY, EXIT_CEILING_NO_TOKEN, EXIT_CEILING_PRESENCE2, EXIT_CEILING_IN_LOOP }
+enum class Mutant { NONE, ANCHOR_NO_EVIDENCE, VAD_GLOBAL, ANCHOR_AMBIGUOUS_PICK, PRETAIL_REPLACE, TRIM_INTERP, CEILING_CONFIRMS_COMMITTED, CONFIRMS_LAST_WORD, CONFIRMS_WITHOUT_AGREEMENT, COMMITTED_REWRITE, BRIDGE_SURFACE_ONLY, REALIGN_SURFACE_ONLY, CRITICAL_SILENT_OMIT, POSITIONAL_FREE_CURE, SEPARATION_ALWAYS, COMMIT_NO_DEDUPE, AGREEMENT_SIMILARITY, CLOSURE_SURFACE_ONLY, NO_BATCH_DEDUPE, LOOP_SAVES_REPEAT, LOOP_GUARD_HYPOTHESIS_ONLY, LOOP_GUARD_REWRITE, LOOP_GUARD_FORCES, SILENCE_GUARD_OVERLAP_ANY, SILENCE_BARRIER_OFF, DEDUPE_OVERLAP_ONLY, EXIT_CEILING_NO_TOKEN, EXIT_CEILING_PRESENCE2, EXIT_CEILING_IN_LOOP, FINAL_PREFIX_TEXT_ONLY }
 
 data class CriticalSuspect(val norm: String, val surface: String, val startSample: Long, val endSample: Long, val via: String)
 
@@ -203,6 +203,12 @@ object Contract {
     // pre-registrada em 1000 ms (incerteza de span de ate ~1 s na granularidade
     // SEGMENT/interpolada; no WORD cobre o caso medido de ~790 ms).
     const val DUP_SPAN_TOL_MS = 1000L
+    // ASW5C SS2.1: tolerancia pre-registrada da incerteza de span do prefixo
+    // reemitido no fecho. 2 x DUP_SPAN_TOL_MS: uma ponta cobre o span da palavra
+    // reemitida e a outra o fim do ultimo confirmado. O caso C4 21,5 s (ASW3F C2)
+    // tem "A" em 15.970 ms contra "alto." em 17.560 ms (1,59 s): com 1 s a fala
+    // nova seria descartada, entao a margem e 2 s.
+    const val FINAL_PREFIX_REEMIT_TOL_MS = 2L * DUP_SPAN_TOL_MS
     const val DUP_PHRASE_GAP_MS = 250L
     const val EXIT_CEILING_TOL_MS = 200L
     // ASW1W SS2.1: dedupe do proprio lote (mesma norma/valor + overlap>=50% das duas spans)
@@ -654,6 +660,13 @@ class StreamState(var generation: Int = 1) {
     var bandedTieSpanResolved = 0
     var holdCeilingSeparatedWords = 0
     var schedSeparatedWords = 0
+    // ASW5C SS2.3: palavras despejadas em forced[] pelo caminho generico do teto
+    // (applyCeilingSeparation) — entram no recibo em ceilingSeparated. Sem este
+    // contador, ceiling_separated=10 contra forced_words=26 nao reconciliam.
+    var ceilingDumpedWords = 0
+    // ASW5C SS2.1: palavras do bruto descartadas como reemissao do prefixo na
+    // FINAL_STOP quando o corte por sufixo nao encontra alinhamento.
+    var finalPrefixReemitDropped = 0
     var schedDeferredAdvances = 0
     var dupCommitDropped = 0
     var closureEdgeResolved = 0
@@ -866,6 +879,9 @@ private fun applyCeilingSeparation(st: StreamState, sep: CeilingAction, hCurr: L
     for (w in saved) { st.committed.add(w.copy()); st.committedInWindow.add(w.copy()) }
     if (saved.isNotEmpty()) st.lastCeilingSavedSurfaces = saved.map { it.surface }
     for (w in dumped) { st.forced.add(w.copy()); st.forcedInWindow.add(w.copy()) }
+    // ASW5C SS2.3: o despejo do teto generico tambem e separacao do teto e
+    // precisa entrar na contabilidade do recibo (ceiling_separated).
+    st.ceilingDumpedWords += dumped.size
     if (dumped.isNotEmpty()) {
         st.everForced = true
         st.forcedEvents += 1
@@ -1773,6 +1789,27 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
         ratio = 1.0
         cutAmb = false
     }
+    // ASW5C SS2.1: no fechamento, quando o corte por sufixo nao encontra
+    // alinhamento (cut == 0), a palavra do bruto que REEMITE uma palavra ja
+    // confirmada e cujo span termina ANTES do fim do ultimo confirmado
+    // (committedCoverageEnd) menos a tolerancia pre-registrada de incerteza de
+    // span e reemissao do prefixo: nao e anexada (conta em
+    // finalPrefixReemitDropped) e COMMITTED nao e reescrito. A palavra que cruza
+    // ou passa do fim confirmado, e a palavra nova dentro da cobertura (como o
+    // "nao" do U7 e o "A" do C4 21,5 s), NAO e reemissao e segue o caminho atual
+    // (guardas, dedupe, barreira). A exigencia de reemissao e pre-registrada:
+    // so o span quebraria U7 (ASW1U) e F1 (ASW3F C2).
+    val finalPrefixReemitIdx: Set<Int> = if (reason == Reason.FINAL_STOP && level != "NONE" &&
+        cut == 0 && mutant != Mutant.FINAL_PREFIX_TEXT_ONLY
+    ) {
+        val committedCoverageEnd = st.committed.lastOrNull()?.approxEndSample
+        if (committedCoverageEnd == null) emptySet() else {
+            val floor = committedCoverageEnd - Contract.FINAL_PREFIX_REEMIT_TOL_MS * 16L
+            raw.indices.filter { i ->
+                raw[i].approxEndSample < floor && st.committed.any { it.norm == raw[i].norm }
+            }.toSet()
+        }
+    } else emptySet()
     if (reason == Reason.STREAMING && ratio < 0.50 && p.isNotEmpty()) {
         st.stall += 1
         st.bridgeSuspect += 1
@@ -2248,6 +2285,14 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
     var kNew = 0
     var guardStopped = false
     for ((idx, w) in deltaAll.withIndex()) {
+        // ASW5C SS2.1: reemissao do prefixo ja confirmada e com span antes do
+        // fim confirmado nao e anexada; o tempo/confirmacao para as guardas
+        // continua no hCurr/raw (sem reescrever COMMITTED).
+        if ((hOff + idx) in finalPrefixReemitIdx) {
+            st.finalPrefixReemitDropped += 1
+            kNew = idx + 1
+            continue
+        }
         if (dedupeOn && (histD + addedNow).any { Contract.spanOverlapBothHalf(w, it) && Contract.isVariantOf(w.norm, it.norm) }) {
             st.dupCommitDropped += 1
             kNew = idx + 1

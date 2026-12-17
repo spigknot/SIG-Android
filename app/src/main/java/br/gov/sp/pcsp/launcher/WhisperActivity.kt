@@ -8288,6 +8288,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 "\"final_reason\":\"${receipt.finalPassReason}\"," +
                 "\"pad_ms\":${receipt.finalPassPadMs},\"final_pass_seq\":${receipt.finalPassSeq}," +
                 "\"final_prefix_cut\":${receipt.finalCommittedPrefixCut}," +
+                "\"final_prefix_reemit_dropped\":${receipt.finalPrefixReemitDropped}," +
                 "\"stop_final_ok\":${receipt.stopFinalReasonOk}," +
                 "\"final_audio_end_s\":${receipt.finalAudioEndSample / 16000.0}," +
                 "\"final_window_end_s\":${receipt.finalWindowEndSampleExact / 16000.0}," +
@@ -8360,10 +8361,11 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     /**
      * Custo da rota para o governador.
      *
-     * ASW5B §2.6 — o benchmark persistido continua mandando quando existe; sem
+     * ASW5C §2.2 — o benchmark persistido continua mandando quando existe; sem
      * ele, vale o **custo de referência versionado** por rota/modelo
      * ([LiveRouteReferenceCost]) em vez do `0 ms` ("sem benchmark") que deixava
-     * todo perfil disponível. `NAO_MEDIDO` fica declarado na origem.
+     * todo perfil disponível. A rota principal é `v3Turbo` + NPU W8A16 (1 131 ms
+     * em 12 s, máximo da ASW3B); `NAO_MEDIDO` fica declarado na origem.
      */
     private fun caminhoNovoCustoRota(
         perfil: br.gov.sp.pcsp.launcher.livestream.LiveCadenceProfile,

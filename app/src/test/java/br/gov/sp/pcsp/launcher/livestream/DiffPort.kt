@@ -89,6 +89,8 @@ fun runPortReplay(
         "loopGuardHeld" to st.loopGuardHeld,
         "presenceHeldWords" to st.presenceHeldWords,
         "holdCeilingSeparatedWords" to st.holdCeilingSeparatedWords,
+        "ceilingDumpedWords" to st.ceilingDumpedWords,
+        "finalPrefixReemitDropped" to st.finalPrefixReemitDropped,
         "schedSeparatedWords" to st.schedSeparatedWords,
         "forcedEvents" to st.forcedEvents,
         "discardedOverSilence" to st.discardedOverSilence,

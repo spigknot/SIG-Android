@@ -691,6 +691,8 @@ fun main(args: Array<String>) {
     f("positionalSpanRejected", st.positionalSpanRejected.toString())
     f("bandedTieSpanResolved", st.bandedTieSpanResolved.toString())
     f("holdCeilingSeparatedWords", st.holdCeilingSeparatedWords.toString())
+    f("ceilingDumpedWords", st.ceilingDumpedWords.toString())
+    f("finalPrefixReemitDropped", st.finalPrefixReemitDropped.toString())
     f("schedSeparatedWords", st.schedSeparatedWords.toString())
     f("schedDeferredAdvances", st.schedDeferredAdvances.toString())
     f("dupCommitDropped", st.dupCommitDropped.toString()); f("closureEdgeResolved", st.closureEdgeResolved.toString())

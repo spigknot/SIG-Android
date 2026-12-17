@@ -25,6 +25,7 @@ val DIFF_FINAL_KEYS = listOf(
     "terminal", "terminalCount", "committedText", "forcedText", "provisionalAtExport",
     "committedWords", "forcedWords", "unresolvedDropped", "lostSamples",
     "loopGuardHeld", "presenceHeldWords", "holdCeilingSeparatedWords",
+    "ceilingDumpedWords", "finalPrefixReemitDropped",
     "schedSeparatedWords", "forcedEvents", "discardedOverSilence", "integral",
     "everForced", "closureWithoutTimes", "ambiguousBridge", "ceilingBlockedFinal",
     "loopSuspect", "nonSpeechFiltered", "revisedBySubstitution", "segEdgeOvershoot",
