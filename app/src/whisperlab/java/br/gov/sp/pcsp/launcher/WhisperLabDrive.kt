@@ -243,6 +243,15 @@ object WhisperLabDrive {
     /** ASW5 — clique real no Parar quando `currentThermalStatus >=` este valor
      * enquanto o job está "Ouvindo" (-1 = desligado). Só existe no lab. */
     @Volatile var stopOnThermalStatus = -1
+    /** ASW5 — referência da Activity REAL para o controlador de click externo. */
+    @Volatile private var realActivity: WeakReference<Activity>? = null
+
+    /** ASW5 — clique real no botão de Parar, disparado pelo instrumento que
+     * observa `live_stream_pass_request` (passada em voo). Só no lab. */
+    fun clickLiveStopNow(label: String) {
+        val r = realActivity ?: return
+        main.post { click(r, R.id.button_live_mic_stop, label) }
+    }
 
     // ---- R8/A2+A3: sequência de UI REAL (controles do painel avançado) ----
     // ex.: "vulkan_on,silencio,cpu_on,vulkan_off,opencl_on,cancel_progress,recovery"
@@ -796,6 +805,7 @@ object WhisperLabDrive {
         if (!active) return
         val inst = nextInstance()
         resetCounters()
+        realActivity = WeakReference(activity)
         log("activity_ready", "inst" to inst, "pid" to android.os.Process.myPid())
         // R21/A2 — CABECALHO imutavel da celula: producer/config/boot/pid. O
         // coletor exige estes campos para aceitar qualquer amostra.

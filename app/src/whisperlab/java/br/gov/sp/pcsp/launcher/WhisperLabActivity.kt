@@ -681,16 +681,24 @@ class WhisperLabActivity : Activity() {
     private fun asw5PrefsGuard(): () -> Unit {
         val keyExtra = intent?.getStringExtra("setKey")
         val perfilExtra = intent?.getStringExtra("setProfile")
-        if (keyExtra == null && perfilExtra == null) return {}
+        val cppExtra = intent?.getStringExtra("setCpp")
+        val hwExtra = intent?.getStringExtra("setOrtHardware")
+        if (keyExtra == null && perfilExtra == null && cppExtra == null && hwExtra == null) return {}
         val wp = getSharedPreferences("whisper", android.content.Context.MODE_PRIVATE)
         val mp = getSharedPreferences("model_api_settings", android.content.Context.MODE_PRIVATE)
         val keyPref = br.gov.sp.pcsp.launcher.livestream.LiveStreamingLab.PREF_KEY
         val profPref = br.gov.sp.pcsp.launcher.livestream.LiveCadenceSettings.PREF_PROFILE
+        val cppPref = "whisper_engine_cpp"
+        val hwPref = "ort_hardware"
         val keyAntes: Boolean? = if (wp.contains(keyPref)) wp.getBoolean(keyPref, false) else null
         val perfilAntes: String? = mp.getString(profPref, null)
+        val cppAntes: Boolean? = if (wp.contains(cppPref)) wp.getBoolean(cppPref, false) else null
+        val hwAntes: String? = if (wp.contains(hwPref)) wp.getString(hwPref, null) else null
         WhisperLabDrive.log(
             "asw5_prefs_before", "key" to keyAntes, "profile" to perfilAntes,
-            "key_present" to wp.contains(keyPref), "profile_present" to mp.contains(profPref)
+            "cpp" to cppAntes, "ort_hardware" to hwAntes,
+            "key_present" to wp.contains(keyPref), "profile_present" to mp.contains(profPref),
+            "cpp_present" to wp.contains(cppPref), "ort_hardware_present" to wp.contains(hwPref)
         )
         if (keyExtra != null) {
             val ligada = keyExtra.equals("on", true) || keyExtra.equals("true", true) || keyExtra == "1"
@@ -701,26 +709,93 @@ class WhisperLabActivity : Activity() {
                 ?: br.gov.sp.pcsp.launcher.livestream.LiveCadenceProfile.DEFAULT
             mp.edit().putString(profPref, p.wire).commit()
         }
+        if (cppExtra != null) {
+            val cpp = cppExtra.equals("true", true) || cppExtra == "1" || cppExtra.equals("on", true)
+            wp.edit().putBoolean(cppPref, cpp).commit()
+        }
+        if (hwExtra != null) {
+            wp.edit().putString(hwPref, hwExtra).commit()
+        }
         WhisperLabDrive.log(
             "asw5_prefs_set", "key" to keyExtra, "profile" to perfilExtra,
-            "key_lida" to wp.getBoolean(keyPref, false), "profile_lido" to mp.getString(profPref, null)
+            "cpp" to cppExtra, "ort_hardware" to hwExtra,
+            "key_lida" to wp.getBoolean(keyPref, false), "profile_lido" to mp.getString(profPref, null),
+            "cpp_lida" to wp.getBoolean(cppPref, false), "ort_hardware_lido" to wp.getString(hwPref, null)
         )
         return {
             val we = wp.edit()
             if (keyAntes == null) we.remove(keyPref) else we.putBoolean(keyPref, keyAntes)
+            if (cppAntes == null) we.remove(cppPref) else we.putBoolean(cppPref, cppAntes)
+            if (hwAntes == null) we.remove(hwPref) else we.putString(hwPref, hwAntes)
             we.commit()
             val me = mp.edit()
             if (perfilAntes == null) me.remove(profPref) else me.putString(profPref, perfilAntes)
             me.commit()
             WhisperLabDrive.log(
                 "asw5_prefs_restored", "key" to keyAntes, "profile" to perfilAntes,
-                "key_lida" to wp.getBoolean(keyPref, false), "profile_lido" to mp.getString(profPref, null)
+                "cpp" to cppAntes, "ort_hardware" to hwAntes,
+                "key_lida" to wp.getBoolean(keyPref, false), "profile_lido" to mp.getString(profPref, null),
+                "cpp_lida" to wp.getBoolean(cppPref, false), "ort_hardware_lido" to wp.getString(hwPref, null)
             )
         }
     }
 
+    /**
+     * ASW5 — controlador da passada em voo: observa o c3 do run real; ao ver o
+     * `live_stream_pass_request` da passada alvo, clica no Parar real 50 ms
+     * depois do início (preempção) ou (duração da passada anterior − 100 ms)
+     * perto do fim. Só existe no lab; o clique passa por `performClick`.
+     */
+    private fun startInflightController(stopMode: String, stopAfterPass: Int, delayMs: Long) {
+        val file = c3LogFile()
+        Thread {
+            var processed = 0
+            val reqAt = HashMap<Int, Long>()
+            var lastPassMs: Long? = null
+            var passReq = 0
+            var clicked = false
+            val deadline = SystemClock.elapsedRealtime() + 180_000L
+            while (SystemClock.elapsedRealtime() < deadline) {
+                val lines = runCatching { file.readLines(Charsets.UTF_8) }.getOrElse { emptyList() }
+                var terminal = false
+                while (processed < lines.size) {
+                    val line = lines[processed++]
+                    val i = line.indexOf('{')
+                    if (i < 0) continue
+                    val obj = runCatching { JSONObject(line.substring(i)) }.getOrNull() ?: continue
+                    when (obj.optString("event")) {
+                        "live_stream_pass_request" -> {
+                            passReq++
+                            val idx = obj.optInt("window_index", passReq - 1)
+                            reqAt[idx] = obj.optLong("ts", SystemClock.elapsedRealtime())
+                            if (!clicked && passReq == stopAfterPass) {
+                                val wait = if (stopMode == "inflight_start") delayMs
+                                else maxOf(0L, (lastPassMs ?: delayMs) - 100L)
+                                Thread.sleep(wait)
+                                WhisperLabDrive.clickLiveStopNow("click_live_stop_inflight_$stopMode")
+                                clicked = true
+                            }
+                        }
+                        "live_stream_pass" -> {
+                            val idx = obj.optInt("window_index", -1)
+                            val t0 = reqAt[idx]
+                            if (t0 != null) {
+                                lastPassMs = (obj.optLong("ts", 0L) - t0).coerceAtLeast(1L)
+                            }
+                        }
+                        "live_stream_terminal" -> terminal = true
+                    }
+                }
+                if (terminal) break
+                Thread.sleep(20L)
+            }
+        }.apply { isDaemon = true; name = "asw5-inflight-controller" }.start()
+    }
+
     private fun scenarioS13(modeArg: String) {
-        if (!c3EnsureModel() || !c3EnsureVad()) {
+        // ASW5/live-ort: a rota é ORT/NPU do app; não usa o modelo ggml nem o VAD
+        // Silero do caminho cpp. O modelo selecionado é o label ORT (`v3Turbo`).
+        if (modeArg != "live-ort" && (!c3EnsureModel() || !c3EnsureVad())) {
             done("FAIL", "reason" to "c3_prep_missing")
             return
         }
@@ -749,6 +824,52 @@ class WhisperLabActivity : Activity() {
         }
 
         when (modeArg) {
+            "live-ort" -> {
+                // ASW5 — ao vivo pela rota ORT/NPU do produto, com PCM injetado
+                // pelo lab e clique real no botão. Não usa ggml/Silero.
+                val pcmName = intent?.getStringExtra("pcm") ?: "asw5-C4.pcm"
+                val stopMode = intent?.getStringExtra("stopMode") ?: "time"
+                configBase(pcmName)
+                WhisperLabDrive.livePcmSpeed = intent?.getDoubleExtra("speed", 1.0) ?: 1.0
+                WhisperLabDrive.modelLabelToSet = "v3Turbo"
+                WhisperLabDrive.modelFileToSet = null
+                WhisperLabDrive.expectedModelPath = null
+                WhisperLabDrive.beamToSet = 1; WhisperLabDrive.bestOfToSet = 1; WhisperLabDrive.vadToSet = false
+                WhisperLabDrive.clickLiveStartMs = intent?.getLongExtra("startMs", 1500L) ?: 1500L
+                val stopMs = intent?.getLongExtra("stopMs", 60_000L) ?: 60_000L
+                WhisperLabDrive.stopAfterOuvindoMs =
+                    if (stopMode == "time" || stopMode == "after_eof" || stopMode == "session_end") stopMs else -1L
+                WhisperLabDrive.stopOnThermalStatus = intent?.getIntExtra("stopThermal", 3) ?: 3
+                WhisperLabDrive.finishOnStatusPrefix = "Ao vivo "
+                WhisperLabDrive.hardFinishMs = intent?.getLongExtra("hardMs", 660_000L) ?: 660_000L
+                WhisperLabDrive.dumpEveryMs = 2000
+                labLog(
+                    "s13_live_ort", "pcm" to pcmName, "speed" to WhisperLabDrive.livePcmSpeed,
+                    "stop_mode" to stopMode, "stop_ms" to stopMs,
+                    "stop_thermal" to WhisperLabDrive.stopOnThermalStatus, "model_label" to "v3Turbo"
+                )
+                val inst = startInst()
+                val waitMs = intent?.getLongExtra("waitMs", 660_000L) ?: 660_000L
+                val restoreAsw5Prefs = asw5PrefsGuard()
+                try {
+                    if (c3LaunchReal()) {
+                        if (stopMode == "inflight_start" || stopMode == "inflight_end") {
+                            startInflightController(
+                                stopMode = stopMode,
+                                stopAfterPass = intent?.getIntExtra("stopAfterPass", 5) ?: 5,
+                                delayMs = intent?.getLongExtra(
+                                    "clickDelayMs",
+                                    if (stopMode == "inflight_start") 50L else 900L
+                                ) ?: 900L
+                            )
+                        }
+                        pass = c3WaitFinal(inst, waitMs, "live-ort")
+                    }
+                } finally {
+                    restoreAsw5Prefs()
+                }
+                detail = "inst=$inst pcm=$pcmName stopMode=$stopMode"
+            }
             "live-out" -> {
                 configBase("c09_12frases.pcm")
                 WhisperLabDrive.livePcmSpeed = 1.0

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- ASW5: a ponte de laboratório (s13/live-ort) precisa ser alcançável
+             por `am start`; a produção nunca recebe esta classe/manifesto. -->
+        <activity
+            android:name="br.gov.sp.pcsp.launcher.WhisperLabActivity"
+            android:exported="true" />
+    </application>
+</manifest>

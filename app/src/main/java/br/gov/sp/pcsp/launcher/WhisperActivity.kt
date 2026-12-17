@@ -8077,6 +8077,17 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 }
                 val plan = sessao.onTick()
                 if (plan != null) {
+                    // ASW5 — início da passada (antes do decode): o instrumento
+                    // de lab usa este evento para clicar no Parar com a passada
+                    // em voo. Aditivo; não altera agenda, decode nem texto.
+                    liveEvent(
+                        "live_stream_pass_request",
+                        sessionGeneration,
+                        plan.passIndex,
+                        fields = "\"ws\":${plan.wsSample / 16},\"we\":${plan.weSample / 16}," +
+                            "\"reason\":\"${plan.reason.name}\",\"scheduled_ms\":${plan.scheduledMs}," +
+                            "\"pad_samples\":${plan.padSamples}"
+                    )
                     val decode = decodificador.decode(plan.wsSample, plan.weSample, plan.level, plan.padSamples)
                     val outcome = sessao.onPassCompleted(plan, decode)
                     if (outcome?.applied == true) {
