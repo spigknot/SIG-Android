@@ -251,17 +251,26 @@ object FfmpegOutputRemuxer {
 
     private fun detectVideoRotation(file: File): Int {
         var retriever: MediaMetadataRetriever? = null
-        return try {
+        val retrieverRotation = try {
             retriever = MediaMetadataRetriever()
             retriever.setDataSource(file.absolutePath)
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull()
         } catch (_: Throwable) {
-            0
+            null
         } finally {
             try {
                 retriever?.release()
             } catch (_: Throwable) {
             }
+        }
+        if (retrieverRotation != null && FfmpegMediaPolicies.normalizeRightAngle(retrieverRotation) != 0) {
+            return FfmpegMediaPolicies.displayRotationFromAndroidClockwise(retrieverRotation)
+        }
+        return try {
+            val session = FFmpegKit.executeWithArguments(arrayOf("-hide_banner", "-i", file.absolutePath))
+            FfmpegMediaPolicies.parseDisplayRotation(session.allLogsAsString.orEmpty()) ?: 0
+        } catch (_: Throwable) {
+            0
         }
     }
 
