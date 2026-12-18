@@ -4,6 +4,38 @@ import java.io.File
 import java.io.RandomAccessFile
 
 /**
+ * ASW5G §2.1 — limpeza dos spools órfãos do caminho ao vivo.
+ *
+ * O spool em arquivo do ASW5F (`PcmSpoolFile`) é um temporário do `cacheDir`
+ * com nome `sig-live-pcm-<n>.bin`. O fecho e o cancelamento apagam o arquivo,
+ * mas a morte do processo (crash) deixa o arquivo órfão com PCM de ocorrência.
+ * A varredura apaga **somente** arquivos cujo nome casa o padrão exclusivo do
+ * spool — nunca outros arquivos de cache, subdiretórios ou nomes parecidos.
+ * Devolve os nomes removidos e as falhas para a telemetria do chamador.
+ */
+object LiveSpoolOrphans {
+    const val PREFIX = "sig-live-pcm-"
+    const val SUFFIX = ".bin"
+    private val NAME = Regex("^sig-live-pcm-[0-9]+\\.bin$")
+
+    data class Sweep(val removed: List<String>, val failed: List<String>)
+
+    fun isSpoolName(name: String): Boolean = NAME.matches(name)
+
+    fun sweep(directory: File?): Sweep {
+        if (directory == null || !directory.isDirectory) return Sweep(emptyList(), emptyList())
+        val removed = ArrayList<String>()
+        val failed = ArrayList<String>()
+        val files = directory.listFiles() ?: return Sweep(emptyList(), emptyList())
+        for (f in files) {
+            if (!f.isFile || !isSpoolName(f.name)) continue
+            if (f.delete()) removed.add(f.name) else failed.add(f.name)
+        }
+        return Sweep(removed.sorted(), failed.sorted())
+    }
+}
+
+/**
  * ASW5F §1 — spool de PCM16 em **arquivo** para o que já saiu do anel de 30 s.
  *
  * O anel continua com 30 s (960.000 B, ASW1ZB). A agenda pede janelas de até
@@ -55,7 +87,7 @@ internal class PcmSpoolFile(
         }
         try {
             if (raf == null) {
-                val f = File.createTempFile("sig-live-pcm-", ".bin", directory)
+                val f = File.createTempFile(LiveSpoolOrphans.PREFIX, LiveSpoolOrphans.SUFFIX, directory)
                 f.deleteOnExit()
                 file = f
                 raf = RandomAccessFile(f, "rw")

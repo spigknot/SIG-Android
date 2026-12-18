@@ -7961,6 +7961,14 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             liveRecusaTextoFinal = "Sessão anterior ainda decodificando (sem segundo decodificador)."
             return
         }
+        // ASW5G §2.1 — spool órfão de sessão anterior (crash/morte do processo)
+        // é removido no início da sessão, só pelo padrão exclusivo do spool.
+        val spoolOrfaos = br.gov.sp.pcsp.launcher.livestream.LiveSpoolOrphans.sweep(cacheDir)
+        Log.i(
+            TAG,
+            "live_spool_orphans origem=sessao removidos=${spoolOrfaos.removed.size} " +
+                "falhas=${spoolOrfaos.failed.size} nomes=${spoolOrfaos.removed}"
+        )
         val perfil = br.gov.sp.pcsp.launcher.livestream.LiveCadencePrefs.read()
         val rota = caminhoNovoCustoRota(perfil, liveSettings.modelLabel, liveSettings.backendLabel)
         val sessao = LiveStreamSession(
@@ -7991,6 +7999,12 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 "\"rota\":\"${if (ortDecode != null) "ORT" else "cpp"}\"," +
                 "\"rota_ms\":${rota.decodeMsPerWindow},\"origem_rota\":\"${rota.source}\"," +
                 "\"chave\":\"${br.gov.sp.pcsp.launcher.livestream.LiveStreamingLab.stateLabel(liveStreamLabEnabled)}\""
+        )
+        liveEvent(
+            "live_spool_orphans_removed",
+            sessionGeneration,
+            fields = "\"origem\":\"sessao\",\"removidos\":${spoolOrfaos.removed.size}," +
+                "\"falhas\":${spoolOrfaos.failed.size}"
         )
         val liveJobId = TranscriptionJobResults.ledger.beginJob(
             LiveEventIdentity.runId, activityInstanceId, sessionGeneration

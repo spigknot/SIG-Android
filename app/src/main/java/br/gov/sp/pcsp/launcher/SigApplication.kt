@@ -2,6 +2,8 @@ package br.gov.sp.pcsp.launcher
 
 import android.app.Application
 import android.content.Context
+import android.util.Log
+import br.gov.sp.pcsp.launcher.livestream.LiveSpoolOrphans
 
 /** Application: bootstrap do aplicativo (contexto e inicializacao). */
 
@@ -20,6 +22,21 @@ class SigApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         RedMicAudio.cleanOrphans(cacheDir)
+        // ASW5G §2.1 — crash/morte do processo deixa o spool do caminho ao vivo
+        // no cache privado; remove só o padrão exclusivo do spool e registra.
+        val spoolOrfaos = LiveSpoolOrphans.sweep(cacheDir)
+        if (spoolOrfaos.removed.isNotEmpty() || spoolOrfaos.failed.isNotEmpty()) {
+            Log.i(
+                TAG,
+                "live_spool_orphans origem=app removidos=${spoolOrfaos.removed.size} " +
+                    "falhas=${spoolOrfaos.failed.size} nomes=${spoolOrfaos.removed}"
+            )
+            WhisperLabSeams.event(
+                "live_spool_orphans_removed",
+                "{\"origem\":\"app\",\"removidos\":${spoolOrfaos.removed.size}," +
+                    "\"falhas\":${spoolOrfaos.failed.size}}"
+            )
+        }
         Thread {
             AppCacheManager.cleanOlderThanOneDay(this)
             PromptTemplateStore.ensureDefaults()
@@ -28,6 +45,7 @@ class SigApplication : Application() {
     }
 
     companion object {
+        private const val TAG = "SigApplication"
         lateinit var appInstance: Application
             private set
     }
