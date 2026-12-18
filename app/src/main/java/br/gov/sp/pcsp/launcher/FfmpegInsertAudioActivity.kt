@@ -31,7 +31,6 @@ import androidx.core.content.FileProvider
 import androidx.core.widget.doAfterTextChanged
 import androidx.documentfile.provider.DocumentFile
 import com.arthenica.ffmpegkit.FFmpegKit
-import com.arthenica.ffmpegkit.FFprobeKit
 import org.json.JSONObject
 import java.util.UUID
 import kotlin.math.roundToLong
@@ -293,13 +292,20 @@ class FfmpegInsertAudioActivity : AppCompatActivity() {
                     if(version!=selectionGeneration)throw ProcessingCancelled()
                 }
                 cached=file
-                val latch=CountDownLatch(1)
-                val session=FFprobeKit.executeWithArgumentsAsync(arrayOf("-v","error","-show_streams","-show_format","-of","json",file.absolutePath)) { latch.countDown() }
-                selectionSessionId=session.sessionId
-                if(version!=selectionGeneration)FFmpegKit.cancel(session.sessionId)
-                latch.await()
+                val session=IsolatedFfprobeRunner.execute(
+                    arguments=arrayOf("-v","error","-show_streams","-show_format","-of","json",file.absolutePath),
+                    onSessionStarted={ selectionSessionId=it },
+                    isCancelled={ version!=selectionGeneration },
+                    onSessionFinished={ if(selectionSessionId==it)selectionSessionId=null }
+                )
                 if(version!=selectionGeneration)throw ProcessingCancelled()
-                check(ReturnCode.isSuccess(session.returnCode)) { "Não foi possível ler o áudio selecionado." }
+                check(ReturnCode.isSuccess(session.returnCode)) {
+                    val detail=IsolatedFfprobeRunner.failureSummary(session)
+                    if(detail.isNotEmpty()) {
+                        Log.e(TAG,"FFprobe failed for ${file.name} (rc=${session.returnCode}): $detail")
+                        "Não foi possível ler o áudio selecionado: $detail"
+                    } else "Não foi possível ler o áudio selecionado."
+                }
                 val info=JSONObject(session.output)
                 val array=info.getJSONArray("streams")
                 val count=(0 until array.length()).count { array.getJSONObject(it).optString("codec_type")=="audio" }
@@ -711,20 +717,29 @@ class FfmpegInsertAudioActivity : AppCompatActivity() {
             if (preview) { if (previewCancelled) throw ProcessingCancelled() } else checkInsertCancellation()
         }
         checkCancelled()
-        val latch=CountDownLatch(1)
         val probeFile=File.createTempFile("insert_probe_",".txt",cacheDir)
         val redirected=args.toMutableList().apply { addAll(0,listOf("-o",probeFile.absolutePath)) }
-        val session=FFprobeKit.executeWithArgumentsAsync(redirected.toTypedArray()) { latch.countDown() }
-        if (preview) previewSessionId=session.sessionId else currentSessionId=session.sessionId
         try {
-            if ((preview && previewCancelled) || (!preview && processingCancelled)) FFmpegKit.cancel(session.sessionId)
-            latch.await();checkCancelled()
-            check(ReturnCode.isSuccess(session.returnCode)) { "Não foi possível analisar a faixa de áudio selecionada." }
+            val session=IsolatedFfprobeRunner.execute(
+                arguments=redirected.toTypedArray(),
+                onSessionStarted={ if (preview) previewSessionId=it else currentSessionId=it },
+                isCancelled={ (preview && previewCancelled) || (!preview && processingCancelled) },
+                onSessionFinished={
+                    if(preview && previewSessionId==it)previewSessionId=null
+                    if(!preview && currentSessionId==it)currentSessionId=null
+                }
+            )
+            checkCancelled()
+            check(ReturnCode.isSuccess(session.returnCode)) {
+                val detail=IsolatedFfprobeRunner.failureSummary(session)
+                if(detail.isNotEmpty()) {
+                    Log.e(TAG,"FFprobe failed (rc=${session.returnCode}): $detail")
+                    "Não foi possível analisar a faixa de áudio selecionada: $detail"
+                } else "Não foi possível analisar a faixa de áudio selecionada."
+            }
             return probeFile.readText()
         } finally {
             probeFile.delete()
-            if(preview && previewSessionId==session.sessionId)previewSessionId=null
-            if(!preview && currentSessionId==session.sessionId)currentSessionId=null
         }
     }
 

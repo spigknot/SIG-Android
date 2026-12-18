@@ -175,6 +175,7 @@ também é bloqueado.
 | `PromptStoreCore.kt` | Prompts da Ocorrência: slots, migração, prompt ativo e validação do download do R2. |
 | `SttOutputStorage.kt` | Escolha/criação da pasta de saída. |
 | `FfmpegOutputRemuxer.kt` | Remux da saída para o contêiner original (HEVC). |
+| `IsolatedFfprobeRunner.kt` | Execução isolada de FFprobeKit em thread descartável por chamada (evita vazamento TLS de `-o` no FFmpegKit 6.0). |
 | `FfmpegProgressText.kt` | Texto de encoder/duração nas etapas FFmpeg. |
 | `FfmpegCommandPresenter.kt` | Prévia do comando FFmpeg exibida ao usuário. |
 | `FfmpegMediaPolicies.kt` | Políticas de stream-copy/trim/junção por codec. |

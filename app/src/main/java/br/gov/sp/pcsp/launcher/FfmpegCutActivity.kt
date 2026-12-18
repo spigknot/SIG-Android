@@ -1163,7 +1163,13 @@ class FfmpegCutActivity : AppCompatActivity() {
                 "-show_entries","packet=pts_time,dts_time,duration_time,flags:stream=codec_type,start_time,duration,r_frame_rate:format=start_time,duration",
                 "-of","compact=p=1:nk=0","-o",file.absolutePath,input.absolutePath))
             recovery.checkCancellation()
-            check(ReturnCode.isSuccess(session.returnCode)) { "Não foi possível analisar os timestamps do vídeo." }
+            check(ReturnCode.isSuccess(session.returnCode)) {
+                val detail=IsolatedFfprobeRunner.failureSummary(session)
+                if(detail.isNotEmpty()) {
+                    Log.e(TAG,"FFprobe failed for ${input.name} (rc=${session.returnCode}): $detail")
+                    "Não foi possível analisar os timestamps do vídeo: $detail"
+                } else "Não foi possível analisar os timestamps do vídeo."
+            }
             return file.reader().use { SmartJoinTiming.readCompactProbe(it) }
         } finally { file.delete() }
     }
@@ -1175,11 +1181,14 @@ class FfmpegCutActivity : AppCompatActivity() {
 
     private fun executeCutProbe(arguments: Array<String>): com.arthenica.ffmpegkit.FFprobeSession {
         recovery.checkCancellation()
-        val latch=CountDownLatch(1)
-        val session=com.arthenica.ffmpegkit.FFprobeKit.executeWithArgumentsAsync(arguments) { latch.countDown() }
-        currentSessionId=session.sessionId
-        if(recovery.isCancelled)FFmpegKit.cancel(session.sessionId)
-        try { latch.await();recovery.checkCancellation();return session } finally { currentSessionId=null }
+        val session=IsolatedFfprobeRunner.execute(
+            arguments=arguments,
+            onSessionStarted={ currentSessionId=it },
+            isCancelled={ recovery.isCancelled },
+            onSessionFinished={ if(currentSessionId==it)currentSessionId=null }
+        )
+        recovery.checkCancellation()
+        return session
     }
 
     private fun validateCutPresentation(output: File,plan: SmartCutTiming.Plan,start: Double,tracker: FfmpegTaskTracker,work: File): String? {

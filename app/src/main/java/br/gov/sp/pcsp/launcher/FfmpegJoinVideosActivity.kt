@@ -39,7 +39,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.widget.doAfterTextChanged
 import androidx.documentfile.provider.DocumentFile
 import com.arthenica.ffmpegkit.FFmpegKit
-import com.arthenica.ffmpegkit.FFprobeKit
 import com.arthenica.ffmpegkit.FFmpegSession
 import org.json.JSONObject
 import kotlin.math.roundToInt
@@ -1585,14 +1584,22 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
         args.addAll(listOf("-show_streams", "-show_format", "-show_entries",
             "packet=pts_time,dts_time,duration_time,flags:stream=codec_type,start_time,duration,r_frame_rate,sample_rate:format=start_time,duration",
             "-of", if (videoOnly) "compact=p=1:nk=0" else "json", "-o", destination.absolutePath, input.absolutePath))
-        val latch = CountDownLatch(1)
-        val session = FFprobeKit.executeWithArgumentsAsync(args.toTypedArray(), { latch.countDown() })
-        currentSessionId = session.sessionId
-        if (smartJoinCancelled) FFmpegKit.cancel(session.sessionId)
-        latch.await()
-        currentSessionId = null
+        val session = IsolatedFfprobeRunner.execute(
+            arguments = args.toTypedArray(),
+            onSessionStarted = { currentSessionId = it },
+            isCancelled = { smartJoinCancelled },
+            onSessionFinished = { if (currentSessionId == it) currentSessionId = null }
+        )
         checkSmartJoinCancellation()
-        check(ReturnCode.isSuccess(session.returnCode)) { "Não foi possível analisar os quadros de ${input.name}." }
+        check(ReturnCode.isSuccess(session.returnCode)) {
+            val detail = IsolatedFfprobeRunner.failureSummary(session)
+            if (detail.isNotEmpty()) {
+                Log.e(TAG, "FFprobe failed for ${input.name} (rc=${session.returnCode}): $detail")
+                "Não foi possível analisar os quadros de ${input.name}: $detail"
+            } else {
+                "Não foi possível analisar os quadros de ${input.name}."
+            }
+        }
         check(destination.isFile && destination.length() > 0L) { "Sondagem não produziu dados." }
     }
 
