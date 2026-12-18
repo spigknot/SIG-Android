@@ -95,12 +95,43 @@ object FfmpegOutputRemuxer {
         else -> null
     }
 
+    /** Verdadeiro quando o remux para [targetExtension] descartaria `Display Matrix` no FFmpeg 6.0. */
+    fun shouldSkipRemuxForRotation(rotationDegrees: Int, targetExtension: String): Boolean =
+        FfmpegMediaPolicies.normalizeRightAngle(rotationDegrees) != 0 &&
+            !FfmpegMediaPolicies.supportsDisplayMatrixMetadata(targetExtension)
+
     /** Aviso quando o remux para o container de destino descartaria a rotação
      * `Display Matrix` no FFmpeg 6.0 (ex.: MP4 rotacionado → MKV/AVI). */
-    fun rotationLossWarning(rotationDegrees: Int, targetExtension: String): String? {
-        if (FfmpegMediaPolicies.normalizeRightAngle(rotationDegrees) == 0) return null
-        if (FfmpegMediaPolicies.supportsDisplayMatrixMetadata(targetExtension)) return null
-        return "O container $targetExtension não preserva a rotação nos metadados no FFmpeg 6.0; o arquivo foi mantido em MP4 para preservar a orientação."
+    fun rotationLossWarning(
+        rotationDegrees: Int,
+        targetExtension: String,
+        intermediateExtension: String = "mp4"
+    ): String? {
+        if (!shouldSkipRemuxForRotation(rotationDegrees, targetExtension)) return null
+        val kept = intermediateExtension.trim().trimStart('.').ifBlank { "mp4" }.uppercase(Locale.ROOT)
+        return "O container $targetExtension não preserva a rotação nos metadados no FFmpeg 6.0; o arquivo foi mantido em $kept para preservar a orientação."
+    }
+
+    /** Prévia canônica do remux final, alinhada a [remuxArguments] e ao guarda de rotação. */
+    fun previewRemuxArguments(
+        inputExtension: String,
+        targetExtension: String,
+        isHevc: Boolean,
+        preserveInBandHevc: Boolean = false,
+        rotationDegrees: Int = 0
+    ): List<String>? {
+        val inputExt = inputExtension.trim().trimStart('.').lowercase(Locale.ROOT)
+        val targetExt = targetExtension.trim().trimStart('.').lowercase(Locale.ROOT)
+        if (inputExt.isEmpty() || targetExt !in REMUXABLE_EXTENSIONS || targetExt == inputExt) return null
+        if (shouldSkipRemuxForRotation(rotationDegrees, targetExt)) return null
+        val isMovContainer = FfmpegMediaPolicies.supportsDisplayMatrixMetadata(targetExt)
+        return remuxArguments(
+            inputPath = File("input.$inputExt").absolutePath,
+            outputPath = File("output.$targetExt").absolutePath,
+            isHevc = isHevc,
+            isMovContainer = isMovContainer,
+            preserveInBandHevc = preserveInBandHevc
+        ).toList()
     }
 
     fun remuxToOriginalContainer(
@@ -125,9 +156,13 @@ object FfmpegOutputRemuxer {
         }
 
         // No FFmpeg 6.0, remuxar um intermediario com Display Matrix para MKV/AVI
-        // descarta a orientacao silenciosamente. Mantemos o intermediario em MP4.
+        // descarta a orientacao silenciosamente. Mantemos o intermediario seguro.
         if (!FfmpegMediaPolicies.supportsDisplayMatrixMetadata(extension)) {
-            val rotationWarning = rotationLossWarning(detectVideoRotation(inputFile), extension)
+            val rotationWarning = rotationLossWarning(
+                rotationDegrees = detectVideoRotation(inputFile),
+                targetExtension = extension,
+                intermediateExtension = inputFile.extension.ifBlank { "mp4" }
+            )
             if (rotationWarning != null) {
                 Log.w(TAG, "remux ignorado para preservar rotacao: $rotationWarning")
                 return RemuxResult(inputFile, false, rotationWarning)

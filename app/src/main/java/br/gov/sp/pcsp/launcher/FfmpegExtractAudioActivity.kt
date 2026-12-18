@@ -156,6 +156,7 @@ class FfmpegExtractAudioActivity : AppCompatActivity() {
     private var savedCustomSettings = AudioSettings(AudioExtension.WAV, 48000, 2, "128k")
     private var refreshingOutputSettings = false
     private var isProcessing = false
+    @Volatile private var extractionCancelled = false
     @Volatile private var currentSessionId: Long? = null
  
     private lateinit var buttonSelectOutputFolder: ImageButton
@@ -351,6 +352,8 @@ class FfmpegExtractAudioActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        extractionCancelled = true
+        currentSessionId?.let { FFmpegKit.cancel(it) }
         selectionGeneration++
         selectionLoadThread?.interrupt()
         releasePreviewPlayer()
@@ -821,6 +824,7 @@ class FfmpegExtractAudioActivity : AppCompatActivity() {
         val processingStartMs = SystemClock.elapsedRealtime()
         val jobSettings = currentAudioSettings()
         recovery.begin()
+        extractionCancelled = false
         val jobOutputMime = jobSettings.extension.mime
         clearOutputResult()
         clearTerminal()
@@ -1678,9 +1682,10 @@ class FfmpegExtractAudioActivity : AppCompatActivity() {
     }
 
     private fun cancelExtraction() {
+        extractionCancelled = true
         recovery.cancel()
         status.text = "Cancelando..."
-        currentSessionId?.let { FFmpegKit.cancel(it) } ?: FFmpegKit.cancel()
+        currentSessionId?.let { FFmpegKit.cancel(it) }
     }
 
     private fun executeFfmpegWithProgress(
@@ -1711,6 +1716,7 @@ class FfmpegExtractAudioActivity : AppCompatActivity() {
             }
         )
         currentSessionId = session.sessionId
+        if (extractionCancelled) FFmpegKit.cancel(session.sessionId)
         latch.await()
         currentSessionId = null
         val completed = sessionRef.get() ?: session

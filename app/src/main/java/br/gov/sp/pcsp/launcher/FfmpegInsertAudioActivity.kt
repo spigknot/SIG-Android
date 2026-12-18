@@ -1045,7 +1045,7 @@ class FfmpegInsertAudioActivity : AppCompatActivity() {
         recovery.input(uri,displayName) { target ->
             contentResolver.openInputStream(uri)?.use { input -> target.outputStream().use { output ->
                 val buffer=ByteArray(1 shl 20)
-                while(true) { checkInsertCancellation();val count=input.read(buffer);if(count<0)break;output.write(buffer,0,count) }
+                while(true) { checkCancelled();val count=input.read(buffer);if(count<0)break;output.write(buffer,0,count) }
             } } ?: error("Não consegui abrir $displayName")
         }?.let { return it }
         val extension=displayName.substringAfterLast('.',"audio").takeIf { it.matches(Regex("[A-Za-z0-9]{1,8}")) } ?: "audio"

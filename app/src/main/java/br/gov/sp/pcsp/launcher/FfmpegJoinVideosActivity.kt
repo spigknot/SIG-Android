@@ -668,17 +668,23 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
                 )
             }
             !checkReencode.isChecked && !checkSmartJoin.isChecked -> buildList {
-                val directExt = FfmpegMediaPolicies.joinDirectCopyExtension(clips.firstOrNull()?.name.orEmpty())
+                val firstRotation = profiles.firstOrNull()?.rotationDegrees ?: 0
+                val directExt = FfmpegMediaPolicies.joinDirectCopyExtension(clips.firstOrNull()?.name.orEmpty(), firstRotation)
                 add(
                     FfmpegCommandPresenter.PreviewCommand(
                         FfmpegMediaPolicies.directConcatCommandArguments(
                             File("input.txt").absolutePath,
                             File("output.$directExt").absolutePath,
-                            rotationDegrees = profiles.firstOrNull()?.rotationDegrees
+                            rotationDegrees = firstRotation
                         ).asIterable()
                     )
                 )
-                previewVideoRemux(directExt, profiles.firstOrNull()?.videoCodec.equals("hevc", true))?.let {
+                previewVideoRemux(
+                    inputExtension = directExt,
+                    hevc = profiles.firstOrNull()?.videoCodec.equals("hevc", true),
+                    preserveInBandHevc = false,
+                    rotationDegrees = firstRotation
+                )?.let {
                     add(FfmpegCommandPresenter.PreviewCommand(it))
                 }
             }
@@ -701,14 +707,15 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
                 if (encoder == null) emptyList() else {
                     val intermediateExtension = if (encoder.ffmpegName.endsWith("_mediacodec", true)) "mp4" else "mkv"
                     val output = File("output.$intermediateExtension")
+                    val reencodeProfile = reencodeOutputProfile(profiles, aggregate)
                     val main = if (isFadeInOutTransition()) {
-                        buildFadeInOutReencodeArguments(inputs, output, aggregate)
+                        buildFadeInOutReencodeArguments(inputs, output, reencodeProfile)
                     } else {
-                        buildReencodeArguments(inputs, output, withTransition = true, profileOverride = aggregate)
+                        buildReencodeArguments(inputs, output, withTransition = true, profileOverride = reencodeProfile)
                     }
                     buildList {
                         add(FfmpegCommandPresenter.PreviewCommand(main.asIterable()))
-                        previewVideoRemux(intermediateExtension, encoder.codecFamily == "hevc")?.let {
+                        previewVideoRemux(intermediateExtension, encoder.codecFamily == "hevc", preserveInBandHevc = false)?.let {
                             add(FfmpegCommandPresenter.PreviewCommand(it))
                         }
                     }
@@ -756,8 +763,26 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
         val audioProfilesMatch = sourceProfiles.map { listOf(it.audioCodec, it.audioSampleRate, it.audioChannels) }.distinct().size == 1
         if (plan.junctions.isEmpty() && plan.clips.all { it.copyVideo } && selectedAudioTracks.isEmpty() &&
             clips.map { it.hasAudio }.distinct().size == 1 && audioProfilesMatch) {
-            return SmartJoinPreviewOutcome(listOf(FfmpegCommandPresenter.PreviewCommand(
-                buildSmartJoinDirectArguments(File("input.txt"), File("output.mp4"), if (clips.any { it.hasAudio }) processingAudioTrackCount else 0).asIterable())))
+            val directTarget = sourceProfiles[plan.targetIndex]
+            val directCommands = buildList {
+                add(
+                    FfmpegCommandPresenter.PreviewCommand(
+                        buildSmartJoinDirectArguments(
+                            File("input.txt"),
+                            File("output.mp4"),
+                            if (clips.any { it.hasAudio }) processingAudioTrackCount else 0,
+                            directTarget.rotationDegrees
+                        ).asIterable()
+                    )
+                )
+                previewVideoRemux(
+                    inputExtension = "mp4",
+                    hevc = directTarget.videoCodec.equals("hevc", true),
+                    preserveInBandHevc = true,
+                    rotationDegrees = directTarget.rotationDegrees
+                )?.let { add(FfmpegCommandPresenter.PreviewCommand(it)) }
+            }
+            return SmartJoinPreviewOutcome(directCommands)
         }
         val needsEncoder = plan.junctions.isNotEmpty() || plan.clips.any { !it.copyVideo && it.bodyDurationSeconds > SMART_JOIN_MIN_SEGMENT_SECONDS }
         val encoderName = SmartJoinPlanner.compatibleEncoderNames(
@@ -821,25 +846,31 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
                 inputs, plannerSources.map { it.durationSeconds }, plan.transitionSeconds, plan.fadeInOut,
                 inputs.map { 0.0 }, File("input.txt")).asIterable()
         )
-        previewVideoRemux("mp4", targetProfile.videoCodec.equals("hevc", true))?.let {
+        previewVideoRemux(
+            inputExtension = "mp4",
+            hevc = targetProfile.videoCodec.equals("hevc", true),
+            preserveInBandHevc = true,
+            rotationDegrees = targetProfile.rotationDegrees
+        )?.let {
             commands += FfmpegCommandPresenter.PreviewCommand(it)
         }
         return SmartJoinPreviewOutcome(commands)
     }
 
-    private fun previewVideoRemux(inputExtension: String, hevc: Boolean): List<String>? {
-        val outputExtension = clips.firstOrNull()?.name?.substringAfterLast('.', "")?.lowercase(Locale.ROOT).orEmpty()
-        if (outputExtension !in setOf("mp4", "mov", "m4v", "3gp", "3g2", "avi", "mkv") ||
-            outputExtension == inputExtension
-        ) return null
-        return buildList {
-            addAll(listOf("-y", "-hide_banner", "-loglevel", "error", "-i", File("input.$inputExtension").absolutePath, "-c", "copy"))
-            if (hevc && outputExtension in setOf("mp4", "mov", "m4v", "3gp", "3g2")) {
-                addAll(listOf("-tag:v", if (checkSmartJoin.isChecked) "hev1" else "hvc1"))
-            }
-            if (outputExtension in setOf("mp4", "mov", "m4v", "3gp", "3g2")) addAll(listOf("-movflags", "+faststart"))
-            add(File("output.$outputExtension").absolutePath)
-        }
+    private fun previewVideoRemux(
+        inputExtension: String,
+        hevc: Boolean,
+        preserveInBandHevc: Boolean = checkSmartJoin.isChecked,
+        rotationDegrees: Int = 0
+    ): List<String>? {
+        val outputExtension = FfmpegOutputRemuxer.originalVideoExtension(clips.firstOrNull()?.name.orEmpty())
+        return FfmpegOutputRemuxer.previewRemuxArguments(
+            inputExtension = inputExtension,
+            targetExtension = outputExtension,
+            isHevc = hevc,
+            preserveInBandHevc = preserveInBandHevc,
+            rotationDegrees = rotationDegrees
+        )
     }
 
     private fun adoptVideoEncoder(encoder: FfmpegVideoEncoder) {
@@ -1063,6 +1094,13 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
                 // O MediaCodec entrega AVCC/HVCC. Finalizar primeiro em MP4
                 // evita a falha do muxer Matroska observada no Android; o
                 // remux para o container original ocorre apos o encode.
+                val copiedProfiles = if (!audioOnly) {
+                    copiedInputs.mapIndexed { index, input ->
+                        val clip = clips.getOrNull(index)
+                        applySelectedAudioProfile(input, clip, detectOutputProfile(input, clip))
+                    }
+                } else emptyList()
+                val sourceProfile = if (audioOnly) detectAggregateOutputProfile(copiedInputs) else aggregateOutputProfiles(copiedProfiles)
                 val intermediateName = if (audioOnly) {
                     // O encoder selecionado para vídeo pode permanecer em memória
                     // enquanto o usuário alterna para a junção de áudio. Não
@@ -1074,17 +1112,21 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
                     outputNameWithExtension(outputName, "mp4")
                 } else if (!reencodeChecked) {
                     // Cópia direta sem reencode: grava direto no container original
-                    // suportado para preservar Display Matrix (rotação), capítulos e metadados.
+                    // suportado (ou MP4 quando há rotação em MKV/WebM/AVI) para
+                    // preservar Display Matrix (rotação), capítulos e metadados.
                     outputNameWithExtension(
                         outputName,
-                        FfmpegMediaPolicies.joinDirectCopyExtension(clips.firstOrNull()?.name.orEmpty())
+                        FfmpegMediaPolicies.joinDirectCopyExtension(
+                            clips.firstOrNull()?.name.orEmpty(),
+                            sourceProfile.rotationDegrees
+                        )
                     )
                 } else {
                     intermediateVideoOutputName(outputName, originalEncoder, reencodeChecked)
                 }
                 val tempOutput = recovery.file("output", "."+intermediateName.substringAfterLast('.')) { File(cacheDir, "join_${System.currentTimeMillis()}_$intermediateName") }
-                val sourceProfile = detectAggregateOutputProfile(copiedInputs)
-                val directConcatOrientationMismatch = !audioOnly && clips.size >= 2 && clips.map { rotationComparisonKey(it.rotationDegrees) }.distinct().size > 1
+                val directConcatOrientationMismatch = !audioOnly && copiedProfiles.size >= 2 &&
+                    copiedProfiles.map { rotationComparisonKey(it.rotationDegrees) }.distinct().size > 1
                 if (!audioOnly) {
                     configureVideoProcessingPlan(
                         if (smartJoinChecked) smartJoinInitialProcessingLabels() else regularVideoProcessingLabels()
@@ -1102,13 +1144,15 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
                 } else if (smartJoinChecked) {
                     executeSmartJoin(copiedInputs, tempOutput, originalEncoder)
                 } else if (reencodeChecked) {
+                    val reencodeProfile = reencodeOutputProfile(copiedProfiles, sourceProfile)
                     if (isFadeInOut) {
-                        executeFadeInOutReencodeJoin(copiedInputs, tempOutput)
+                        executeFadeInOutReencodeJoin(copiedInputs, tempOutput, profileOverride = reencodeProfile)
                     } else {
                         executeFullReencodeJoin(
                             copiedInputs,
                             tempOutput,
-                            "Aplicando transições"
+                            "Aplicando transições",
+                            profileOverride = reencodeProfile
                         )
                     }
                 } else {
@@ -1764,9 +1808,14 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
         SmartJoinTiming.validate(video, expectedSeconds, (expectedSeconds * rate).roundToInt(), rate)
     }
 
-    private fun executeFullReencodeJoin(inputs: List<File>, outputFile: File, taskLabel: String): JoinExecutionResult {
+    private fun executeFullReencodeJoin(
+        inputs: List<File>,
+        outputFile: File,
+        taskLabel: String,
+        profileOverride: OutputProfile? = null
+    ): JoinExecutionResult {
         val session = executeFfmpegWithProgress(
-            buildReencodeArguments(inputs, outputFile, withTransition = true),
+            buildReencodeArguments(inputs, outputFile, withTransition = true, profileOverride = profileOverride),
             totalDurationMs(),
             taskLabel,
             selectedVideoEncoder?.shortName
@@ -1886,10 +1935,11 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
     private fun executeFadeInOutReencodeJoin(
         inputs: List<File>,
         outputFile: File,
-        taskLabel: String = "Aplicando Fade in/out"
+        taskLabel: String = "Aplicando Fade in/out",
+        profileOverride: OutputProfile? = null
     ): JoinExecutionResult {
         val session = executeFfmpegWithProgress(
-            buildFadeInOutReencodeArguments(inputs, outputFile),
+            buildFadeInOutReencodeArguments(inputs, outputFile, profileOverride = profileOverride),
             totalDurationMs(),
             taskLabel,
             selectedVideoEncoder?.shortName
@@ -1926,8 +1976,15 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
             args.addAll(listOf("-g", mediaCodecGopSize(outputProfile.fps.toDoubleOrNull()).toString()))
         }
         args.addAll(listOf("-r", outputProfile.fps))
+        if (videoEncoder.codecFamily == "hevc" && FfmpegMediaPolicies.supportsDisplayMatrixMetadata(outputFile.extension)) {
+            args.addAll(listOf("-tag:v", "hvc1"))
+        }
         args.addAll(audioEncodingArguments(outputProfile))
-        args.addAll(listOf("-ar", outputProfile.audioSampleRate.toString(), "-ac", outputProfile.audioChannels.toString(), "-avoid_negative_ts", "make_zero", outputFile.absolutePath))
+        args.addAll(listOf("-ar", outputProfile.audioSampleRate.toString(), "-ac", outputProfile.audioChannels.toString(), "-avoid_negative_ts", "make_zero"))
+        if (FfmpegMediaPolicies.supportsDisplayMatrixMetadata(outputFile.extension)) {
+            args.addAll(listOf("-movflags", "+faststart"))
+        }
+        args.add(outputFile.absolutePath)
         return args.toTypedArray()
     }
 
@@ -1949,8 +2006,15 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
             args.addAll(listOf("-g", mediaCodecGopSize(outputProfile.fps.toDoubleOrNull()).toString()))
         }
         args.addAll(listOf("-r", outputProfile.fps))
+        if (videoEncoder.codecFamily == "hevc" && FfmpegMediaPolicies.supportsDisplayMatrixMetadata(outputFile.extension)) {
+            args.addAll(listOf("-tag:v", "hvc1"))
+        }
         args.addAll(audioEncodingArguments(outputProfile))
-        args.addAll(listOf("-ar", outputProfile.audioSampleRate.toString(), "-ac", outputProfile.audioChannels.toString(), "-avoid_negative_ts", "make_zero", outputFile.absolutePath))
+        args.addAll(listOf("-ar", outputProfile.audioSampleRate.toString(), "-ac", outputProfile.audioChannels.toString(), "-avoid_negative_ts", "make_zero"))
+        if (FfmpegMediaPolicies.supportsDisplayMatrixMetadata(outputFile.extension)) {
+            args.addAll(listOf("-movflags", "+faststart"))
+        }
+        args.add(outputFile.absolutePath)
         return args.toTypedArray()
     }
 
@@ -3664,14 +3728,27 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
     private fun parseDisplayRotation(logs: String): Int? =
         FfmpegMediaPolicies.parseDisplayRotation(logs)
 
+    private fun reencodeOutputProfile(profiles: List<OutputProfile>, aggregate: OutputProfile): OutputProfile {
+        if (profiles.isEmpty()) return displayOrientedReencodeProfile(aggregate)
+        val (displayWidth, displayHeight) = FfmpegMediaPolicies.aggregateReencodeDimensions(
+            profiles.map { Triple(it.width, it.height, it.rotationDegrees) }
+        )
+        return aggregate.copy(
+            width = displayWidth,
+            height = displayHeight,
+            rotationDegrees = 0
+        )
+    }
+
     private fun displayOrientedReencodeProfile(profile: OutputProfile): OutputProfile {
-        val normalized = ((profile.rotationDegrees % 360) + 360) % 360
-        if (normalized != 90 && normalized != 270) {
-            return profile.copy(rotationDegrees = 0)
-        }
+        val (displayWidth, displayHeight) = FfmpegMediaPolicies.displayedDimensions(
+            profile.width,
+            profile.height,
+            profile.rotationDegrees
+        )
         return profile.copy(
-            width = profile.height,
-            height = profile.width,
+            width = makeEven(displayWidth).coerceAtLeast(2),
+            height = makeEven(displayHeight).coerceAtLeast(2),
             rotationDegrees = 0
         )
     }

@@ -684,6 +684,39 @@ class FfmpegMediaPoliciesTest {
         assertEquals("mov", FfmpegMediaPolicies.joinDirectCopyExtension("1.MOV"))
         assertEquals("mkv", FfmpegMediaPolicies.joinDirectCopyExtension("1.mkv"))
         assertEquals("mkv", FfmpegMediaPolicies.joinDirectCopyExtension("1.unknown"))
+
+        // Cópia direta com rotação em MKV/WebM/AVI força MP4 para não perder Display Matrix no FFmpeg 6.0.
+        assertEquals("mp4", FfmpegMediaPolicies.cutIntermediateVideoExtension("2.mkv", FfmpegCutModes.COPY, null, rotationDegrees = 90))
+        assertEquals("mp4", FfmpegMediaPolicies.cutIntermediateVideoExtension("2.avi", FfmpegCutModes.COPY, null, rotationDegrees = -90))
+        assertEquals("mov", FfmpegMediaPolicies.cutIntermediateVideoExtension("2.mov", FfmpegCutModes.COPY, null, rotationDegrees = 90))
+        assertEquals("mp4", FfmpegMediaPolicies.joinDirectCopyExtension("1.mkv", rotationDegrees = 90))
+        assertEquals("mp4", FfmpegMediaPolicies.joinDirectCopyExtension("1.webm", rotationDegrees = 180))
+        assertEquals("mov", FfmpegMediaPolicies.joinDirectCopyExtension("1.mov", rotationDegrees = -90))
+    }
+
+    @Test
+    fun aggregateReencodeDimensionsUsesDisplayedGeometryForMixedOrientations() {
+        // Vídeo vertical com Display Matrix (1920x1080 rot=-90 -> 1080x1920) + vertical já em pé (1080x1920 rot=0)
+        // deve manter 1080x1920, nunca inflar para 1920x1920.
+        assertEquals(
+            1080 to 1920,
+            FfmpegMediaPolicies.aggregateReencodeDimensions(
+                listOf(Triple(1920, 1080, -90), Triple(1080, 1920, 0))
+            )
+        )
+        assertEquals(
+            1280 to 1920,
+            FfmpegMediaPolicies.aggregateReencodeDimensions(
+                listOf(Triple(1280, 720, 0), Triple(1920, 1080, 90))
+            )
+        )
+        assertEquals(
+            1920 to 1080,
+            FfmpegMediaPolicies.aggregateReencodeDimensions(
+                listOf(Triple(1920, 1080, 180), Triple(1280, 720, 0))
+            )
+        )
+        assertEquals(1280 to 720, FfmpegMediaPolicies.aggregateReencodeDimensions(emptyList()))
     }
 
     @Test
@@ -692,7 +725,13 @@ class FfmpegMediaPoliciesTest {
         assertEquals(-90, FfmpegMediaPolicies.parseDisplayRotation("displaymatrix: rotation of -90.00 degrees"))
         assertEquals(-90, FfmpegMediaPolicies.parseDisplayRotation("      rotate          : 90"))
         assertEquals(90, FfmpegMediaPolicies.parseDisplayRotation("      rotate          : 270"))
+        assertEquals(90, FfmpegMediaPolicies.parseDisplayRotation("      rotate          : -90"))
         assertEquals(180, FfmpegMediaPolicies.parseDisplayRotation("      rotate          : 180"))
+        // displaymatrix tem precedência sobre a tag legada rotate.
+        assertEquals(
+            90,
+            FfmpegMediaPolicies.parseDisplayRotation("rotate : 90\ndisplaymatrix: rotation of 90.00 degrees")
+        )
         assertNull(FfmpegMediaPolicies.parseDisplayRotation("Stream #0:0: Video: h264"))
 
         // MediaMetadataRetriever devolve graus horários; FFmpeg -display_rotation é anti-horário.

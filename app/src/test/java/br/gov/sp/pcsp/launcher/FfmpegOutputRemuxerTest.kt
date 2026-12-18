@@ -135,6 +135,37 @@ class FfmpegOutputRemuxerTest {
         assertNull(FfmpegOutputRemuxer.rotationLossWarning(90, "mp4"))
         assertNull(FfmpegOutputRemuxer.rotationLossWarning(270, "mov"))
         val warning = FfmpegOutputRemuxer.rotationLossWarning(90, "mkv")
-        assertTrue(warning != null && warning.contains("mkv") && warning.contains("rotação"))
+        assertTrue(warning != null && warning.contains("mkv") && warning.contains("MP4") && warning.contains("rotação"))
+        val movWarning = FfmpegOutputRemuxer.rotationLossWarning(90, "avi", intermediateExtension = "mov")
+        assertTrue(movWarning != null && movWarning.contains("avi") && movWarning.contains("MOV"))
+    }
+
+    @Test
+    fun previewRemuxArgumentsAlinhaComExecucaoERespeitaGuardaDeRotacao() {
+        assertTrue(FfmpegOutputRemuxer.shouldSkipRemuxForRotation(90, "mkv"))
+        assertFalse(FfmpegOutputRemuxer.shouldSkipRemuxForRotation(90, "mp4"))
+        assertFalse(FfmpegOutputRemuxer.shouldSkipRemuxForRotation(0, "mkv"))
+
+        // MP4 rotacionado -> MKV: remux bloqueado tambem no preview.
+        assertNull(FfmpegOutputRemuxer.previewRemuxArguments("mp4", "mkv", isHevc = false, rotationDegrees = 90))
+        // Mesma extensao ou nao suportada: sem remux.
+        assertNull(FfmpegOutputRemuxer.previewRemuxArguments("mp4", "mp4", isHevc = false))
+        assertNull(FfmpegOutputRemuxer.previewRemuxArguments("mp4", "webm", isHevc = false))
+
+        // SmartJoin HEVC MP4 -> MOV: preserva hev1, maps, metadados e capitulos.
+        val args = FfmpegOutputRemuxer.previewRemuxArguments(
+            inputExtension = "mp4",
+            targetExtension = "mov",
+            isHevc = true,
+            preserveInBandHevc = true,
+            rotationDegrees = -90
+        )
+        assertTrue(args != null)
+        assertTrue(args!!.windowed(2).contains(listOf("-map", "0:v:0")))
+        assertTrue(args.windowed(2).contains(listOf("-map", "0:a?")))
+        assertTrue(args.windowed(2).contains(listOf("-map_metadata", "0")))
+        assertTrue(args.windowed(2).contains(listOf("-map_chapters", "0")))
+        assertTrue(args.windowed(2).contains(listOf("-tag:v", "hev1")))
+        assertTrue(args.windowed(2).contains(listOf("-movflags", "+faststart")))
     }
 }

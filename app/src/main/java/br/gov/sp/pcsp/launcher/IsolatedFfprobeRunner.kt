@@ -6,6 +6,7 @@ import com.arthenica.ffmpegkit.FFprobeSession
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -23,13 +24,18 @@ import java.util.concurrent.atomic.AtomicLong
  */
 internal object IsolatedFfprobeRunner {
 
+    internal const val DEFAULT_TIMEOUT_MS = 120_000L
+    private const val POLL_INTERVAL_MS = 200L
+    private const val CANCEL_GRACE_MS = 2_000L
+
     private val threadCounter = AtomicLong(0L)
 
     fun execute(
         arguments: Array<String>,
         onSessionStarted: (Long) -> Unit = {},
         isCancelled: () -> Boolean = { false },
-        onSessionFinished: (Long) -> Unit = {}
+        onSessionFinished: (Long) -> Unit = {},
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS
     ): FFprobeSession = runIsolated(
         arguments = arguments,
         executorFactory = ::newSingleUseExecutor,
@@ -40,7 +46,8 @@ internal object IsolatedFfprobeRunner {
         cancelSession = { FFmpegKit.cancel(it) },
         onSessionStarted = onSessionStarted,
         isCancelled = isCancelled,
-        onSessionFinished = onSessionFinished
+        onSessionFinished = onSessionFinished,
+        timeoutMs = timeoutMs
     )
 
     internal fun <S> runIsolated(
@@ -51,28 +58,55 @@ internal object IsolatedFfprobeRunner {
         cancelSession: (Long) -> Unit,
         onSessionStarted: (Long) -> Unit = {},
         isCancelled: () -> Boolean = { false },
-        onSessionFinished: (Long) -> Unit = {}
+        onSessionFinished: (Long) -> Unit = {},
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS
     ): S {
         val executor = executorFactory()
         val latch = CountDownLatch(1)
         var startedId: Long? = null
+        var cancelRequested = false
+        var completed = false
         try {
             val session = launch(arguments, { latch.countDown() }, executor)
             val id = sessionIdOf(session)
             startedId = id
             onSessionStarted(id)
-            if (isCancelled()) cancelSession(id)
+            fun requestCancelOnce() {
+                if (!cancelRequested) {
+                    cancelRequested = true
+                    cancelSession(id)
+                }
+            }
+            val safeTimeoutMs = timeoutMs.coerceAtLeast(1L)
+            val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(safeTimeoutMs)
             try {
-                latch.await()
+                while (true) {
+                    if (isCancelled()) {
+                        requestCancelOnce()
+                        completed = latch.await(CANCEL_GRACE_MS, TimeUnit.MILLISECONDS)
+                        break
+                    }
+                    val remainingNs = deadlineNs - System.nanoTime()
+                    if (remainingNs <= 0L) {
+                        requestCancelOnce()
+                        completed = latch.await(CANCEL_GRACE_MS, TimeUnit.MILLISECONDS)
+                        break
+                    }
+                    val waitMs = minOf(POLL_INTERVAL_MS, TimeUnit.NANOSECONDS.toMillis(remainingNs).coerceAtLeast(1L))
+                    if (latch.await(waitMs, TimeUnit.MILLISECONDS)) {
+                        completed = true
+                        break
+                    }
+                }
             } catch (interrupted: InterruptedException) {
-                cancelSession(id)
+                requestCancelOnce()
                 Thread.currentThread().interrupt()
                 throw interrupted
             }
             return session
         } finally {
             startedId?.let(onSessionFinished)
-            executor.shutdown()
+            if (completed) executor.shutdown() else executor.shutdownNow()
         }
     }
 

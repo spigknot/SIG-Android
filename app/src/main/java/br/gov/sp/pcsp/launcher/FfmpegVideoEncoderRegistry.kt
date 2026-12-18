@@ -40,56 +40,65 @@ object FfmpegVideoEncoderRegistry {
     private val MIME_FOR_CODEC = mapOf("h264" to "video/avc", "hevc" to "video/hevc")
     private val CODEC_FOR_MIME = mapOf("video/avc" to "h264", "video/hevc" to "hevc")
 
+    private val catalogLock = Any()
+    private val probeLock = Any()
+
     @Volatile
     private var cachedCatalog: List<FfmpegVideoEncoders.Option>? = null
     @Volatile
     private var cachedProbed: List<FfmpegVideoEncoders.Option>? = null
 
     /** Catalogo do aparelho: encoders de hardware (por nome) + CPU (libx264). */
-    @Synchronized
     fun detect(): List<FfmpegVideoEncoders.Option> {
         cachedCatalog?.let { return it }
-        val catalog = buildList {
-            MIME_FOR_CODEC.forEach { (codec, mime) ->
-                hardwareEncoderNames(mime).forEach { name ->
-                    add(
-                        FfmpegVideoEncoders.Option(
-                            key = name,
-                            label = friendlyLabel(name),
-                            path = FfmpegVideoEncoders.PATH_HARDWARE,
-                            codec = codec,
-                            encoder = if (codec == "hevc") "hevc_mediacodec" else "h264_mediacodec",
-                            priority = vendorPriority(name),
-                            codecName = name,
-                            shortLabel = vendorName(name)
+        synchronized(catalogLock) {
+            cachedCatalog?.let { return it }
+            val catalog = buildList {
+                MIME_FOR_CODEC.forEach { (codec, mime) ->
+                    hardwareEncoderNames(mime).forEach { name ->
+                        add(
+                            FfmpegVideoEncoders.Option(
+                                key = name,
+                                label = friendlyLabel(name),
+                                path = FfmpegVideoEncoders.PATH_HARDWARE,
+                                codec = codec,
+                                encoder = if (codec == "hevc") "hevc_mediacodec" else "h264_mediacodec",
+                                priority = vendorPriority(name),
+                                codecName = name,
+                                shortLabel = vendorName(name)
+                            )
                         )
-                    )
+                    }
                 }
-            }
-            // Software: so H.264 — este build nao traz libx265 (verificado no
-            // libavcodec.so do pacote nativo).
-            add(
-                FfmpegVideoEncoders.Option(
-                    key = "cpu",
-                    label = "CPU (libx264)",
-                    path = FfmpegVideoEncoders.PATH_CPU,
-                    codec = "h264",
-                    encoder = "libx264",
-                    priority = 100
+                // Software: so H.264 — este build nao traz libx265 (verificado no
+                // libavcodec.so do pacote nativo).
+                add(
+                    FfmpegVideoEncoders.Option(
+                        key = "cpu",
+                        label = "CPU (libx264)",
+                        path = FfmpegVideoEncoders.PATH_CPU,
+                        codec = "h264",
+                        encoder = "libx264",
+                        priority = 100
+                    )
                 )
-            )
+            }
+            cachedCatalog = catalog
+            return catalog
         }
-        cachedCatalog = catalog
-        return catalog
     }
 
-    /** Catalogo depois da sondagem real (cache por processo; roda fora da UI). */
-    @Synchronized
+    /** Catalogo depois da sondagem real (cache por processo; roda fora da UI).
+     * Usa lock separado de [detect] para nao bloquear chamadas da main thread durante probes FFmpeg. */
     fun probed(): List<FfmpegVideoEncoders.Option> {
         cachedProbed?.let { return it }
-        val probed = probe(detect())
-        cachedProbed = probed
-        return probed
+        val base = detect()
+        synchronized(probeLock) {
+            cachedProbed?.let { return it }
+            val probed = probe(base)
+            cachedProbed = probed
+            return probed
+        }
     }
 
     /** Sondagem: 1 quadro de verdade com cada opcao de hardware.

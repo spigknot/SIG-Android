@@ -1267,8 +1267,10 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
                     "-f", "concat",
                     "-safe", "0",
                     "-i", listFile.absolutePath,
+                    "-map", "0",
                     "-c", "copy",
                     "-map_metadata", "0",
+                    "-map_chapters", "0",
                     "-avoid_negative_ts", "make_zero",
                     outputFile.absolutePath
                 ),
@@ -1382,23 +1384,25 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
             "-display_rotation:v:0", "0",
             "-i", inputFile.absolutePath,
             "-map", "0:v:0",
-            "-map", "0:a?",
-            "-map", "0:s?",
-            "-map", "0:d?",
-            "-map", "0:t?",
-            "-vf", filters
+            "-map", "0:a?"
         ).apply {
+            val mp4Intermediate = outputFile.extension.equals("mp4", ignoreCase = true)
+            if (!mp4Intermediate) {
+                addAll(listOf("-map", "0:s?", "-map", "0:d?", "-map", "0:t?"))
+            }
+            addAll(listOf("-vf", filters))
             addAll(videoEncodingArguments(encoder, quality, videoBitrate))
             if (encoder.ffmpegName.endsWith("_mediacodec")) {
                 addAll(listOf("-g", gopSize.toString()))
             }
+            addAll(listOf("-c:a", "copy"))
+            if (!mp4Intermediate) {
+                addAll(listOf("-c:s", "copy", "-c:d", "copy", "-c:t", "copy"))
+            }
             addAll(
                 listOf(
-                    "-c:a", "copy",
-                    "-c:s", "copy",
-                    "-c:d", "copy",
-                    "-c:t", "copy",
                     "-map_metadata", "0",
+                    "-map_chapters", "0",
                     "-avoid_negative_ts", "make_zero",
                 )
             )
@@ -1733,7 +1737,8 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
             FfmpegCommandPresenter.PreviewCommand(
                 listOf(
                     "-y", "-f", "concat", "-safe", "0", "-i", File("input.txt").absolutePath,
-                    "-c", "copy", "-map_metadata", "0", "-avoid_negative_ts", "make_zero", File("output.mkv").absolutePath
+                    "-map", "0", "-c", "copy", "-map_metadata", "0", "-map_chapters", "0",
+                    "-avoid_negative_ts", "make_zero", File("output.mkv").absolutePath
                 )
             )
         )
@@ -1749,14 +1754,14 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
     )
 
     private fun finalRotationRemuxPreview(inputExtension: String, hevc: Boolean): List<String>? {
-        val extension = selectedName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        if (extension !in setOf("mp4", "mov", "m4v", "3gp", "3g2", "avi", "mkv") || extension == inputExtension) return null
-        return buildList {
-            addAll(listOf("-y", "-hide_banner", "-loglevel", "error", "-i", File("input.$inputExtension").absolutePath, "-c", "copy"))
-            if (hevc && extension in setOf("mp4", "mov", "m4v", "3gp", "3g2")) addAll(listOf("-tag:v", "hvc1"))
-            if (extension in setOf("mp4", "mov", "m4v", "3gp", "3g2")) addAll(listOf("-movflags", "+faststart"))
-            add(File("output.$extension").absolutePath)
-        }
+        val extension = FfmpegOutputRemuxer.originalVideoExtension(selectedName)
+        return FfmpegOutputRemuxer.previewRemuxArguments(
+            inputExtension = inputExtension,
+            targetExtension = extension,
+            isHevc = hevc,
+            preserveInBandHevc = false,
+            rotationDegrees = 0
+        )
     }
 
     private fun showParallelSegmentsHelp() {
@@ -1849,8 +1854,14 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
         if (outputFilters.isNotEmpty()) {
             args.addAll(listOf("-vf", outputFilters))
         }
-        args.addAll(listOf("-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map", "0:d?", "-map", "0:t?"))
-        args.addAll(listOf("-c", "copy"))
+        val mp4Intermediate = outputFile.extension.equals("mp4", ignoreCase = true)
+        if (mp4Intermediate) {
+            args.addAll(listOf("-map", "0:v:0", "-map", "0:a?"))
+            args.addAll(listOf("-c:a", "copy"))
+        } else {
+            args.addAll(listOf("-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map", "0:d?", "-map", "0:t?"))
+            args.addAll(listOf("-c", "copy"))
+        }
         args.addAll(videoEncodingArguments(encoder, quality, videoBitrate))
         if (isMediaCodecEncoder(encoder)) {
             args.addAll(listOf("-g", (gopSize ?: recommendedGopSize(inputFile)).toString()))

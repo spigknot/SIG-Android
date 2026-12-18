@@ -836,22 +836,56 @@ internal object FfmpegMediaPolicies {
      *   capítulos, legendas e evita cópia dupla em MKV);
      * - Reencode Completo grava direto em MP4/MOV quando a origem suporta Display Matrix
      *   ou quando o encoder é MediaCodec, evitando perda de orientação no MKV do FFmpeg 6.0. */
-    fun cutIntermediateVideoExtension(originalName: String, mode: String, encoderName: String?): String {
+    fun cutIntermediateVideoExtension(
+        originalName: String,
+        mode: String,
+        encoderName: String?,
+        rotationDegrees: Int = 0
+    ): String {
         val originalExt = FfmpegOutputRemuxer.originalVideoExtension(originalName)
         if (mode == FfmpegCutModes.SMART) return "mp4"
         if (FfmpegCutModes.isCopy(mode)) {
-            return originalExt.takeIf { it in DIRECT_COPY_VIDEO_EXTENSIONS } ?: "mkv"
+            val candidate = originalExt.takeIf { it in DIRECT_COPY_VIDEO_EXTENSIONS } ?: "mkv"
+            return if (normalizeRightAngle(rotationDegrees) != 0 && !supportsDisplayMatrixMetadata(candidate)) {
+                "mp4"
+            } else {
+                candidate
+            }
         }
         if (supportsDisplayMatrixMetadata(originalExt)) return originalExt
         return FfmpegOutputRemuxer.intermediateVideoExtension("mkv", encoderName, reencode = true)
     }
 
     /** Container da junção direta sem reencode: mantém o container original suportado
-     * para preservar Display Matrix, capítulos e metadados sem passar por MKV. */
-    fun joinDirectCopyExtension(firstClipName: String): String =
-        FfmpegOutputRemuxer.originalVideoExtension(firstClipName)
+     * para preservar Display Matrix, capítulos e metadados sem passar por MKV.
+     * Quando há rotação em container que descarta Display Matrix no FFmpeg 6.0 (MKV/WebM/AVI),
+     * grava em MP4 para preservar a orientação (o remux final avisa e mantém MP4). */
+    fun joinDirectCopyExtension(firstClipName: String, rotationDegrees: Int = 0): String {
+        val candidate = FfmpegOutputRemuxer.originalVideoExtension(firstClipName)
             .takeIf { it in DIRECT_COPY_VIDEO_EXTENSIONS }
             ?: "mkv"
+        return if (normalizeRightAngle(rotationDegrees) != 0 && !supportsDisplayMatrixMetadata(candidate)) {
+            "mp4"
+        } else {
+            candidate
+        }
+    }
+
+    /** Dimensões de exibição após aplicar rotação de metadados (±90° inverte largura e altura). */
+    fun displayedDimensions(width: Int, height: Int, rotationDegrees: Int): Pair<Int, Int> {
+        val normalized = normalizeRightAngle(rotationDegrees)
+        return if (normalized == 90 || normalized == -90) height to width else width to height
+    }
+
+    /** Dimensões finais pares (mínimo 2) para junção com reencode, calculadas a partir das
+     * dimensões EXIBIDAS de cada clipe — evita quadro quadrado (ex.: 1920x1920) ao juntar
+     * um vídeo vertical rotacionado (1920x1080 rot=-90) com outro já em pé (1080x1920 rot=0). */
+    fun aggregateReencodeDimensions(clips: List<Triple<Int, Int, Int>>): Pair<Int, Int> {
+        if (clips.isEmpty()) return 1280 to 720
+        val displayed = clips.map { (w, h, rot) -> displayedDimensions(w, h, rot) }
+        fun makeEven(value: Int) = ((value.coerceAtLeast(2) + 1) / 2) * 2
+        return makeEven(displayed.maxOf { it.first }) to makeEven(displayed.maxOf { it.second })
+    }
 
     /** Lê rotação anti-horária (convenção FFmpeg) do banner de `ffmpeg -i`.
      * `displaymatrix: rotation of X degrees` já é anti-horária; a tag legada `rotate : X`

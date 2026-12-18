@@ -191,4 +191,64 @@ class IsolatedFfprobeRunnerTest {
             IsolatedFfprobeRunner.failureSummary(logs = "Argument 'abc' already specified", failStackTrace = null, maxLength = 10)
         )
     }
+
+    @Test
+    fun `cancelamento durante a espera aciona cancelSession uma vez e conclui sem travar`() {
+        val cancelledFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        val cancelCount = AtomicInteger(0)
+        val gate = CountDownLatch(1)
+        lateinit var executorRef: ExecutorService
+
+        val session = IsolatedFfprobeRunner.runIsolated(
+            arguments = arrayOf("-v", "error", "input.mp4"),
+            executorFactory = { IsolatedFfprobeRunner.newSingleUseExecutor().also { executorRef = it } },
+            launch = { _, onComplete, executor ->
+                executor.submit {
+                    Thread.sleep(60)
+                    cancelledFlag.set(true)
+                    gate.await(5, TimeUnit.SECONDS)
+                    onComplete()
+                }
+                99L
+            },
+            sessionIdOf = { it },
+            cancelSession = {
+                cancelCount.incrementAndGet()
+                gate.countDown()
+            },
+            isCancelled = { cancelledFlag.get() },
+            timeoutMs = 5_000L
+        )
+
+        assertEquals(99L, session)
+        assertEquals(1, cancelCount.get())
+        assertTrue(executorRef.isShutdown)
+        assertTrue(executorRef.awaitTermination(5, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun `timeout cancela sessao travada e forca encerramento do executor`() {
+        val cancelCount = AtomicInteger(0)
+        val finished = AtomicInteger(0)
+        lateinit var executorRef: ExecutorService
+
+        val session = IsolatedFfprobeRunner.runIsolated(
+            arguments = arrayOf("-v", "error", "input.mp4"),
+            executorFactory = { IsolatedFfprobeRunner.newSingleUseExecutor().also { executorRef = it } },
+            launch = { _, _, executor ->
+                // Worker travado que nunca chama onComplete.
+                executor.submit { Thread.sleep(10_000) }
+                123L
+            },
+            sessionIdOf = { it },
+            cancelSession = { cancelCount.incrementAndGet() },
+            onSessionFinished = { finished.incrementAndGet() },
+            timeoutMs = 150L
+        )
+
+        assertEquals(123L, session)
+        assertEquals(1, cancelCount.get())
+        assertEquals(1, finished.get())
+        assertTrue(executorRef.isShutdown)
+    }
 }

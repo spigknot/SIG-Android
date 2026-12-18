@@ -703,10 +703,16 @@ class FfmpegCutActivity : AppCompatActivity() {
             try {
                 val currentInputFile = copyUriToCache(uri, selectedName)
                 inputFile = currentInputFile
+                val jobRotationDegrees = if (jobMime.startsWith("video/")) detectMetadataRotation(currentInputFile) else 0
                 val outputName = if (jobMime.startsWith("video/")) {
                     buildOutputName(
                         selectedName,
-                        FfmpegMediaPolicies.cutIntermediateVideoExtension(selectedName, jobPlanMode, jobEncoder?.ffmpegName)
+                        FfmpegMediaPolicies.cutIntermediateVideoExtension(
+                            selectedName,
+                            jobPlanMode,
+                            jobEncoder?.ffmpegName,
+                            jobRotationDegrees
+                        )
                     )
                 } else {
                     buildOutputName(selectedName)
@@ -2278,21 +2284,37 @@ class FfmpegCutActivity : AppCompatActivity() {
             return
         }
 
-        val previewExtension = inputName.substringAfterLast('.', "mkv")
         val previewCrop = currentSelectionCrop()
         val previewMode = FfmpegCutModes.videoPlan(selectedCutMode, hasCrop = previewCrop != null).mode
+        val previewExtension = FfmpegMediaPolicies.cutIntermediateVideoExtension(
+            inputName,
+            FfmpegCutModes.COPY,
+            null,
+            selectedRotationDegrees
+        )
         if (previewMode == FfmpegCutModes.COPY) {
             // Sem Reencode: a prévia mostra a cópia fiel dos streams.
-            FfmpegCommandPresenter.preview(
-                status,
-                FfmpegMediaPolicies.cutCopyCommandArguments(
-                    inputPath = input.absolutePath,
-                    outputPath = File("output.$previewExtension").absolutePath,
-                    start = formatSeconds(startMs),
-                    duration = String.format(Locale.US, "%.3f", (endMs - startMs) / 1000.0),
-                    rotationArguments = rotationInputArguments(selectedRotationDegrees)
-                ).asIterable()
-            )
+            val copyCommands = buildList {
+                add(
+                    FfmpegCommandPresenter.PreviewCommand(
+                        FfmpegMediaPolicies.cutCopyCommandArguments(
+                            inputPath = input.absolutePath,
+                            outputPath = File("output.$previewExtension").absolutePath,
+                            start = formatSeconds(startMs),
+                            duration = String.format(Locale.US, "%.3f", (endMs - startMs) / 1000.0),
+                            rotationArguments = rotationInputArguments(selectedRotationDegrees)
+                        ).asIterable()
+                    )
+                )
+                previewFinalVideoRemux(
+                    inputName = inputName,
+                    intermediateExtension = previewExtension,
+                    hevc = selectedStreamBitrates.codecFamily == "hevc",
+                    preserveInBandHevc = false,
+                    rotationDegrees = selectedRotationDegrees
+                )?.let { add(FfmpegCommandPresenter.PreviewCommand(it)) }
+            }
+            FfmpegCommandPresenter.preview(status, copyCommands)
             return
         }
         val intervalSeconds = (endMs - startMs) / 1000.0
@@ -2372,7 +2394,12 @@ class FfmpegCutActivity : AppCompatActivity() {
                 ).asIterable()
             )
         } else {
-            val intermediateExt = FfmpegMediaPolicies.cutIntermediateVideoExtension(inputName, FfmpegCutModes.REENCODE, encoder.ffmpegName)
+            val intermediateExt = FfmpegMediaPolicies.cutIntermediateVideoExtension(
+                inputName,
+                previewMode,
+                encoder.ffmpegName,
+                selectedRotationDegrees
+            )
             val finalExt = FfmpegOutputRemuxer.originalVideoExtension(inputName).ifBlank { intermediateExt }
             val orientationPlan = FfmpegMediaPolicies.preciseCutOrientationPlan(
                 rotationDegrees = selectedRotationDegrees,
@@ -2396,22 +2423,50 @@ class FfmpegCutActivity : AppCompatActivity() {
             args += File("output.$intermediateExt").absolutePath
             commands += FfmpegCommandPresenter.PreviewCommand(args)
         }
-        val intermediateExt = if (hybrid) "mp4" else FfmpegMediaPolicies.cutIntermediateVideoExtension(inputName, FfmpegCutModes.REENCODE, encoder.ffmpegName)
-        previewFinalVideoRemux(inputName, intermediateExt, encoder.codecFamily == "hevc")?.let { remux ->
+        val intermediateExt = if (hybrid) {
+            "mp4"
+        } else {
+            FfmpegMediaPolicies.cutIntermediateVideoExtension(inputName, previewMode, encoder.ffmpegName, selectedRotationDegrees)
+        }
+        val remuxRotation = if (hybrid) {
+            selectedRotationDegrees
+        } else {
+            val finalExt = FfmpegOutputRemuxer.originalVideoExtension(inputName).ifBlank { intermediateExt }
+            val plan = FfmpegMediaPolicies.preciseCutOrientationPlan(
+                rotationDegrees = selectedRotationDegrees,
+                outputExtension = intermediateExt,
+                finalExtension = finalExt,
+                cropFilter = previewCrop?.let(FfmpegPreviewSelection::cropFilter)
+            )
+            if (plan.inputRotationArguments.lastOrNull() == "0") 0 else selectedRotationDegrees
+        }
+        previewFinalVideoRemux(
+            inputName = inputName,
+            intermediateExtension = intermediateExt,
+            hevc = encoder.codecFamily == "hevc",
+            preserveInBandHevc = hybrid,
+            rotationDegrees = remuxRotation
+        )?.let { remux ->
             commands += FfmpegCommandPresenter.PreviewCommand(remux)
         }
         FfmpegCommandPresenter.preview(status, commands)
     }
 
-    private fun previewFinalVideoRemux(inputName: String, intermediateExtension: String, hevc: Boolean): List<String>? {
-        val extension = inputName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        if (extension !in setOf("mp4", "mov", "m4v", "3gp", "3g2", "avi", "mkv") || extension == intermediateExtension) return null
-        return buildList {
-            addAll(listOf("-y", "-hide_banner", "-loglevel", "error", "-i", File("input.$intermediateExtension").absolutePath, "-c", "copy"))
-            if (hevc && extension in setOf("mp4", "mov", "m4v", "3gp", "3g2")) addAll(listOf("-tag:v", "hvc1"))
-            if (extension in setOf("mp4", "mov", "m4v", "3gp", "3g2")) addAll(listOf("-movflags", "+faststart"))
-            add(File("output.$extension").absolutePath)
-        }
+    private fun previewFinalVideoRemux(
+        inputName: String,
+        intermediateExtension: String,
+        hevc: Boolean,
+        preserveInBandHevc: Boolean = false,
+        rotationDegrees: Int = 0
+    ): List<String>? {
+        val extension = FfmpegOutputRemuxer.originalVideoExtension(inputName)
+        return FfmpegOutputRemuxer.previewRemuxArguments(
+            inputExtension = intermediateExtension,
+            targetExtension = extension,
+            isHevc = hevc,
+            preserveInBandHevc = preserveInBandHevc,
+            rotationDegrees = rotationDegrees
+        )
     }
 
     private fun showVideoQualityMenu() {

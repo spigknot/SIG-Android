@@ -59,7 +59,8 @@ class FfmpegCleanAudioActivity : AppCompatActivity() {
     private var selectedName = ""
     private var selectedMode = CleanMode.BALANCED
     private var isProcessing = false
-    private var currentSessionId: Long? = null
+    @Volatile private var cleaningCancelled = false
+    @Volatile private var currentSessionId: Long? = null
     private var preSelectedOutputDirUri: Uri? = null
     private var finalOutputDirUri: Uri? = null
     private var tempOutputFile: File? = null
@@ -163,6 +164,8 @@ class FfmpegCleanAudioActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cleaningCancelled = true
+        recovery.cancel()
         currentSessionId?.let { FFmpegKit.cancel(it) }
         super.onDestroy()
     }
@@ -223,6 +226,7 @@ class FfmpegCleanAudioActivity : AppCompatActivity() {
             return
         }
         recovery.begin()
+        cleaningCancelled = false
         clearOutputResult()
         clearTerminal()
         val jobFilterMode = selectedMode
@@ -437,7 +441,9 @@ class FfmpegCleanAudioActivity : AppCompatActivity() {
             }
         )
         currentSessionId = session.sessionId
+        if (cleaningCancelled) FFmpegKit.cancel(session.sessionId)
         latch.await()
+        currentSessionId = null
         val completed = sessionRef.get() ?: session
         FfmpegCommandPresenter.completeLastShown(status, ReturnCode.isSuccess(completed.returnCode))
         recovery.completed(arguments, completed)
@@ -485,9 +491,10 @@ class FfmpegCleanAudioActivity : AppCompatActivity() {
     }
 
     private fun cancelCleaning() {
+        cleaningCancelled = true
         recovery.cancel()
         status.text = "Cancelando..."
-        currentSessionId?.let { FFmpegKit.cancel(it) } ?: FFmpegKit.cancel()
+        currentSessionId?.let { FFmpegKit.cancel(it) }
     }
 
     private fun clearOutputResult() {
