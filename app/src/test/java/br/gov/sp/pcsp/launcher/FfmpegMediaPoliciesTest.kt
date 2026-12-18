@@ -658,4 +658,86 @@ class FfmpegMediaPoliciesTest {
         assertNull(FfmpegMediaPolicies.audioOffsetWarning(0.021, 0.0))
         assertNull(FfmpegMediaPolicies.audioOffsetWarning(null, 0.0))
     }
+
+    @Test
+    fun displayMatrixContainerAndCutJoinExtensionsAvoidMkvRotationLoss() {
+        assertTrue(FfmpegMediaPolicies.supportsDisplayMatrixMetadata("mp4"))
+        assertTrue(FfmpegMediaPolicies.supportsDisplayMatrixMetadata(".MOV"))
+        assertFalse(FfmpegMediaPolicies.supportsDisplayMatrixMetadata("mkv"))
+        assertFalse(FfmpegMediaPolicies.supportsDisplayMatrixMetadata("webm"))
+        assertFalse(FfmpegMediaPolicies.supportsDisplayMatrixMetadata("avi"))
+
+        assertEquals("mp4", FfmpegMediaPolicies.metadataRotationContainerExtension("clip.mp4"))
+        assertEquals("mov", FfmpegMediaPolicies.metadataRotationContainerExtension("clip.MOV"))
+        assertEquals("mp4", FfmpegMediaPolicies.metadataRotationContainerExtension("clip.mkv"))
+        assertEquals("mp4", FfmpegMediaPolicies.metadataRotationContainerExtension("clip.webm"))
+
+        assertEquals("mp4", FfmpegMediaPolicies.cutIntermediateVideoExtension("2.mp4", FfmpegCutModes.COPY, null))
+        assertEquals("mov", FfmpegMediaPolicies.cutIntermediateVideoExtension("2.mov", FfmpegCutModes.COPY, null))
+        assertEquals("mkv", FfmpegMediaPolicies.cutIntermediateVideoExtension("2.mkv", FfmpegCutModes.COPY, null))
+        assertEquals("mp4", FfmpegMediaPolicies.cutIntermediateVideoExtension("2.mp4", FfmpegCutModes.REENCODE, "libx264"))
+        assertEquals("mp4", FfmpegMediaPolicies.cutIntermediateVideoExtension("2.mkv", FfmpegCutModes.REENCODE, "h264_mediacodec"))
+        assertEquals("mkv", FfmpegMediaPolicies.cutIntermediateVideoExtension("2.mkv", FfmpegCutModes.REENCODE, "libx264"))
+        assertEquals("mp4", FfmpegMediaPolicies.cutIntermediateVideoExtension("2.mkv", FfmpegCutModes.SMART, "h264_mediacodec"))
+
+        assertEquals("mp4", FfmpegMediaPolicies.joinDirectCopyExtension("1.mp4"))
+        assertEquals("mov", FfmpegMediaPolicies.joinDirectCopyExtension("1.MOV"))
+        assertEquals("mkv", FfmpegMediaPolicies.joinDirectCopyExtension("1.mkv"))
+        assertEquals("mkv", FfmpegMediaPolicies.joinDirectCopyExtension("1.unknown"))
+    }
+
+    @Test
+    fun parseDisplayRotationAndAndroidClockwisePreserveSignConvention() {
+        assertEquals(90, FfmpegMediaPolicies.parseDisplayRotation("displaymatrix: rotation of 90.00 degrees"))
+        assertEquals(-90, FfmpegMediaPolicies.parseDisplayRotation("displaymatrix: rotation of -90.00 degrees"))
+        assertEquals(-90, FfmpegMediaPolicies.parseDisplayRotation("      rotate          : 90"))
+        assertEquals(90, FfmpegMediaPolicies.parseDisplayRotation("      rotate          : 270"))
+        assertEquals(180, FfmpegMediaPolicies.parseDisplayRotation("      rotate          : 180"))
+        assertNull(FfmpegMediaPolicies.parseDisplayRotation("Stream #0:0: Video: h264"))
+
+        // MediaMetadataRetriever devolve graus horários; FFmpeg -display_rotation é anti-horário.
+        assertEquals(90, FfmpegMediaPolicies.displayRotationFromAndroidClockwise(270))
+        assertEquals(-90, FfmpegMediaPolicies.displayRotationFromAndroidClockwise(90))
+        assertEquals(180, FfmpegMediaPolicies.displayRotationFromAndroidClockwise(180))
+        assertEquals(0, FfmpegMediaPolicies.displayRotationFromAndroidClockwise(0))
+    }
+
+    @Test
+    fun preciseCutOrientationPlanMaterializesOnlyWhenNeeded() {
+        // MP4 sem crop: preserva Display Matrix nos metadados sem girar pixels.
+        val mp4NoCrop = FfmpegMediaPolicies.preciseCutOrientationPlan(90, "mp4", "mp4", null)
+        assertEquals(listOf("-display_rotation:v:0", "90"), mp4NoCrop.inputRotationArguments)
+        assertNull(mp4NoCrop.videoFilter)
+
+        // MP4 com crop: materializa rotação ANTES do crop e zera Display Matrix.
+        val mp4WithCrop = FfmpegMediaPolicies.preciseCutOrientationPlan(90, "mp4", "mp4", "crop=500:800:10:20")
+        assertEquals(listOf("-display_rotation:v:0", "0"), mp4WithCrop.inputRotationArguments)
+        assertEquals("transpose=2,crop=500:800:10:20", mp4WithCrop.videoFilter)
+
+        // MKV sem crop: FFmpeg 6.0 não grava Display Matrix em MKV, então materializa nos pixels.
+        val mkvNoCrop = FfmpegMediaPolicies.preciseCutOrientationPlan(-90, "mp4", "mkv", null)
+        assertEquals(listOf("-display_rotation:v:0", "0"), mkvNoCrop.inputRotationArguments)
+        assertEquals("transpose=1", mkvNoCrop.videoFilter)
+
+        // Sem rotação com crop: só o crop.
+        val zeroWithCrop = FfmpegMediaPolicies.preciseCutOrientationPlan(0, "mp4", "mp4", "crop=500:500:0:0")
+        assertTrue(zeroWithCrop.inputRotationArguments.isEmpty())
+        assertEquals("crop=500:500:0:0", zeroWithCrop.videoFilter)
+    }
+
+    @Test
+    fun cutCopyAndDirectConcatPreserveDisplayRotationAndFaststartOnMp4() {
+        val copyMp4 = FfmpegMediaPolicies.cutCopyCommandArguments(
+            "in.mp4", "out.mp4", "1.000", "5.000", listOf("-display_rotation:v:0", "90")
+        ).toList()
+        assertTrue(copyMp4.windowed(2).contains(listOf("-movflags", "+faststart")))
+        assertTrue(copyMp4.windowed(2).contains(listOf("-display_rotation:v:0", "90")))
+        assertEquals("out.mp4", copyMp4.last())
+
+        val concatMp4 = FfmpegMediaPolicies.directConcatCommandArguments("list.txt", "out.mp4", rotationDegrees = 90).toList()
+        assertTrue(concatMp4.indexOf("-display_rotation:v:0") < concatMp4.indexOf("-i"))
+        assertEquals("90", concatMp4[concatMp4.indexOf("-display_rotation:v:0") + 1])
+        assertTrue(concatMp4.windowed(2).contains(listOf("-movflags", "+faststart")))
+        assertEquals("out.mp4", concatMp4.last())
+    }
 }

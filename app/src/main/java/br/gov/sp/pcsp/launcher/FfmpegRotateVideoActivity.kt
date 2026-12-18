@@ -594,12 +594,12 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
         val degrees = readDegrees()
         val metadataOnly = metadataRotation.isChecked
         if (metadataOnly && !containerRemapConfirmed &&
-            FfmpegMediaPolicies.safeContainerExtension(selectedName) != selectedName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            FfmpegMediaPolicies.metadataRotationContainerExtension(selectedName) != selectedName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         ) {
             AlertDialog.Builder(this)
-                .setTitle("A saída precisa usar MKV")
-                .setMessage("O container informado pelo arquivo não é reconhecido para cópia de metadados. O app fará um preflight real e, se compatível, salvará a saída em MKV. Deseja continuar?")
-                .setPositiveButton("Usar MKV") { _, _ -> rotateSelectedVideo(containerRemapConfirmed = true) }
+                .setTitle("A saída precisa usar MP4")
+                .setMessage("O container atual não preserva rotação por metadados no FFmpeg 6.0 (ex.: MKV/WebM/AVI). O app fará um preflight real e, se compatível, salvará a saída em MP4. Deseja continuar?")
+                .setPositiveButton("Usar MP4") { _, _ -> rotateSelectedVideo(containerRemapConfirmed = true) }
                 .setNegativeButton("Cancelar", null)
                 .show()
             return
@@ -617,7 +617,7 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
         }
         val hasHorizontalFlip = !metadataOnly && flipHorizontal.isChecked
         val hasVerticalFlip = !metadataOnly && flipVertical.isChecked
-        if (!metadataOnly && degrees == 0 && !hasHorizontalFlip && !hasVerticalFlip) {
+        if (!metadataOnly && degrees == 0 && !hasHorizontalFlip && !hasVerticalFlip && previewSelection == null) {
             AlertDialog.Builder(this)
                 .setMessage("Você não pediu nenhuma mudança. Tem certeza?")
                 .setPositiveButton("Sim") { _, _ -> executeRotation(uri, degrees, metadataOnly) }
@@ -661,7 +661,8 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
         val hasTrim = startMs > 0L || endMs < durationMs
         val requestedParallel = parallelKeyframes.isChecked
         val orderedFilters = buildOrderedFilters()
-        val canUseParallel = !hasTrim && !metadataOnly && requestedParallel && orderedFilters.isNotBlank()
+        val hasVisualTransform = orderedFilters.isNotBlank() || currentSelectionCropFilter() != null
+        val canUseParallel = !hasTrim && !metadataOnly && requestedParallel && hasVisualTransform
         val encoder = selectedCodec ?: FfmpegVideoEncoder("h264_mediacodec", "h264")
         val quality = selectedVideoQuality
 
@@ -671,7 +672,7 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
                 "Processamento paralelo ignorado: corte (trim) requer processamento sequencial.",
                 Toast.LENGTH_SHORT
             ).show()
-        } else if (requestedParallel && orderedFilters.isBlank()) {
+        } else if (requestedParallel && !hasVisualTransform) {
             Toast.makeText(
                 this,
                 "Processamento paralelo ignorado: não há transformação física para dividir em trechos.",
@@ -722,18 +723,25 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
                         "rotate_preflight_${System.currentTimeMillis()}.${currentTempOutput.extension}"
                     )
                     try {
+                        val currentRotation = detectCurrentMetadataRotation(currentInputFile)
+                        val expectedRotation = FfmpegMediaPolicies.metadataRotationAfterClockwiseRequest(currentRotation, degrees)
                         val preflight = FFmpegKit.executeWithArguments(
                             FfmpegMediaPolicies.metadataCopyPreflightArguments(
                                 currentInputFile.absolutePath,
                                 preflightOutput.absolutePath,
-                                detectCurrentMetadataRotation(currentInputFile),
+                                currentRotation,
                                 degrees
                             )
                         )
                         if (ReturnCode.isSuccess(preflight.returnCode)) {
-                            tracker.completeCurrentTask()
-                            tracker.startCurrentTask()
-                            null
+                            val appliedRotation = detectCurrentMetadataRotation(preflightOutput)
+                            if (appliedRotation != expectedRotation) {
+                                "O container ${preflightOutput.extension} não aplicou a rotação solicitada nos metadados (esperado ${expectedRotation}°, obtido ${appliedRotation}°)."
+                            } else {
+                                tracker.completeCurrentTask()
+                                tracker.startCurrentTask()
+                                null
+                            }
                         } else {
                             preflight.allLogsAsString.orEmpty().lines()
                                 .map(String::trim)
@@ -1106,7 +1114,7 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
                 tracker.setTaskEncoder(segmentTaskOffset + index, encoder.shortName)
             }
             
-            val filters = (sourceRotationFilters + buildOrderedFilters().split(',').filter { it.isNotBlank() }).joinToString(",")
+            val filters = (sourceRotationFilters + buildOrderedFilters().split(',').filter { it.isNotBlank() } + listOfNotNull(currentSelectionCropFilter())).joinToString(",")
             // Um valor manual controla tanto a divisao quanto o total de trechos codificados juntos.
             // Sem valor manual, preservamos o padrao seguro de usar todos os nucleos menos um.
             val workerCount = minOf(requestedSegmentCount ?: defaultWorkerCount, segments.size).coerceAtLeast(1)
@@ -1600,7 +1608,7 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
             val retriever = android.media.MediaMetadataRetriever()
             val rotation = try {
                 retriever.setDataSource(this, uri)
-                normalizeMetadataDegrees(
+                FfmpegMediaPolicies.displayRotationFromAndroidClockwise(
                     retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
                 )
             } catch (_: Throwable) {
@@ -1637,7 +1645,7 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
         val endMs = (parseTime(inputTo.text?.toString().orEmpty()) ?: durationMs.takeIf { it > startMs } ?: 1_000L)
             .coerceAtLeast(startMs + 1L)
         if (metadataOnly) {
-            val extension = FfmpegMediaPolicies.safeContainerExtension(input.name)
+            val extension = FfmpegMediaPolicies.metadataRotationContainerExtension(input.name)
             val args = FfmpegMediaPolicies.metadataRotationCopyArguments(
                 input.absolutePath,
                 File("output.$extension").absolutePath,
@@ -1655,8 +1663,9 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
             return
         }
         val requestedFilters = buildOrderedFilters()
+        val hasVisualTransform = requestedFilters.isNotBlank() || currentSelectionCropFilter() != null
         val canUseParallel = parallelKeyframes.isChecked && startMs == 0L &&
-            (durationMs <= 0L || endMs >= durationMs) && requestedFilters.isNotBlank()
+            (durationMs <= 0L || endMs >= durationMs) && hasVisualTransform
         val commands = if (canUseParallel) {
             buildParallelCommandPreview(input, encoder, requestedFilters)
         } else {
@@ -1711,7 +1720,8 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
             File("output_%05d.mkv").absolutePath
         )
         val filters = (FfmpegMediaPolicies.physicalRotationFilters(previewMetadataRotation) +
-            requestedFilters.split(',').filter(String::isNotBlank)).joinToString(",")
+            requestedFilters.split(',').filter(String::isNotBlank) +
+            listOfNotNull(currentSelectionCropFilter())).joinToString(",")
         val chunkExtension = if (isMediaCodecEncoder(encoder)) "mp4" else "mkv"
         val rotateArgs = buildSegmentRotationArguments(
             File("input.mkv"), File("output.$chunkExtension"), filters, encoder,
@@ -1834,9 +1844,7 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
         if (hasTrim) args.addAll(listOf("-t", formatFfmpegTime(trimDurationMs)))
         // Recorte por seleção: entra DEPOIS dos filtros de giro/espelho, como no
         // Windows ("transpose=1,crop=200:100:5:5").
-        val cropFilter = previewSelection
-            ?.let { FfmpegPreviewSelection.cropPixels(it, displayWidth(), displayHeight()) }
-            ?.let { FfmpegPreviewSelection.cropFilter(it) }
+        val cropFilter = currentSelectionCropFilter()
         val outputFilters = listOfNotNull(physicalFilters.takeIf { it.isNotEmpty() }, cropFilter).joinToString(",")
         if (outputFilters.isNotEmpty()) {
             args.addAll(listOf("-vf", outputFilters))
@@ -1850,6 +1858,7 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
         args.addAll(
             listOf(
                 "-map_metadata", "0",
+                "-map_chapters", "0",
                 "-avoid_negative_ts", "make_zero"
             )
         )
@@ -2137,8 +2146,6 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
 
     }
 
-    private fun normalizeMetadataDegrees(degrees: Int): Int = FfmpegMediaPolicies.normalizeRightAngle(degrees)
-
     private fun detectCurrentMetadataRotation(inputFile: File): Int {
         return try {
             val session = FFmpegKit.executeWithArguments(arrayOf("-hide_banner", "-i", inputFile.absolutePath))
@@ -2150,23 +2157,13 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
         }
     }
 
-    private fun parseDisplayRotation(logs: String): Int? {
-        val displayMatrixRotation = Regex("""rotation of\s+(-?\d+(?:\.\d+)?)\s+degrees""", RegexOption.IGNORE_CASE)
-            .find(logs)
-            ?.groupValues
-            ?.getOrNull(1)
-            ?.toDoubleOrNull()
-            ?.let { kotlin.math.round(it).toInt() }
-        if (displayMatrixRotation != null) {
-            return normalizeMetadataDegrees(displayMatrixRotation)
-        }
-        return Regex("""rotate\s*:\s*(-?\d+)""", RegexOption.IGNORE_CASE)
-            .find(logs)
-            ?.groupValues
-            ?.getOrNull(1)
-            ?.toIntOrNull()
-            ?.let { normalizeMetadataDegrees(-it) }
-    }
+    private fun currentSelectionCropFilter(): String? =
+        previewSelection
+            ?.let { FfmpegPreviewSelection.cropPixels(it, displayWidth(), displayHeight()) }
+            ?.let { FfmpegPreviewSelection.cropFilter(it) }
+
+    private fun parseDisplayRotation(logs: String): Int? =
+        FfmpegMediaPolicies.parseDisplayRotation(logs)
 
     private fun readDegrees(): Int {
         return when (rotationOptions.checkedRadioButtonId) {
@@ -2571,7 +2568,7 @@ class FfmpegRotateVideoActivity : AppCompatActivity() {
     private fun buildOutputName(name: String, metadataOnly: Boolean): String {
         val base = name.substringBeforeLast('.', name).ifBlank { "video" }
             .replace(Regex("""[\\/:*?"<>|]"""), "_")
-        val extension = if (metadataOnly) FfmpegMediaPolicies.safeContainerExtension(name) else "mkv"
+        val extension = if (metadataOnly) FfmpegMediaPolicies.metadataRotationContainerExtension(name) else "mkv"
         return "${base}_girado.$extension"
     }
 

@@ -368,12 +368,28 @@ internal object FfmpegMediaPolicies {
         addAll(listOf("-avoid_negative_ts", "make_zero", outputPath))
     }.toTypedArray()
 
-    fun directConcatCommandArguments(listPath: String, outputPath: String): Array<String> = arrayOf(
-        "-y", "-fflags", "+genpts", "-f", "concat", "-safe", "0",
-        "-i", listPath,
-        "-map", "0", "-map_metadata", "0", "-map_chapters", "0",
-        "-c", "copy", "-avoid_negative_ts", "make_zero", outputPath
-    )
+    fun directConcatCommandArguments(
+        listPath: String,
+        outputPath: String,
+        rotationDegrees: Int? = null
+    ): Array<String> = buildList {
+        addAll(listOf("-y", "-fflags", "+genpts"))
+        rotationDegrees?.let(::normalizeRightAngle)?.takeIf { it != 0 }?.let {
+            addAll(listOf("-display_rotation:v:0", it.toString()))
+        }
+        addAll(
+            listOf(
+                "-f", "concat", "-safe", "0",
+                "-i", listPath,
+                "-map", "0", "-map_metadata", "0", "-map_chapters", "0",
+                "-c", "copy", "-avoid_negative_ts", "make_zero"
+            )
+        )
+        if (supportsDisplayMatrixMetadata(outputPath.substringAfterLast('.', ""))) {
+            addAll(listOf("-movflags", "+faststart"))
+        }
+        add(outputPath)
+    }.toTypedArray()
 
     fun joinAudioCommandArguments(
         inputPaths: List<String>,
@@ -435,7 +451,11 @@ internal object FfmpegMediaPolicies {
         addAll(rotationArguments)
         addAll(listOf("-ss", start, "-i", inputPath, "-t", duration))
         addAll(cutMappedCopyArguments())
-        addAll(listOf("-avoid_negative_ts", "make_zero", outputPath))
+        addAll(listOf("-avoid_negative_ts", "make_zero"))
+        if (supportsDisplayMatrixMetadata(outputPath.substringAfterLast('.', ""))) {
+            addAll(listOf("-movflags", "+faststart"))
+        }
+        add(outputPath)
     }.toTypedArray()
 
     /**
@@ -792,6 +812,104 @@ internal object FfmpegMediaPolicies {
             180 -> listOf("hflip", "vflip")
             else -> emptyList()
         }
+
+    /** Containers da família ISO BMFF/QuickTime onde o FFmpeg 6.0 grava `Display Matrix`.
+     * Matroska (`.mkv`), WebM e AVI descartam `AV_PKT_DATA_DISPLAYMATRIX` no FFmpeg 6.0. */
+    private val DISPLAY_MATRIX_EXTENSIONS = setOf("mp4", "mov", "m4v", "3gp", "3g2")
+
+    /** Containers suportados para cópia direta de streams sem recodificação. */
+    private val DIRECT_COPY_VIDEO_EXTENSIONS = setOf("mp4", "mov", "m4v", "3gp", "3g2", "mkv", "webm", "avi")
+
+    fun supportsDisplayMatrixMetadata(extension: String): Boolean =
+        extension.trim().trimStart('.').lowercase(Locale.ROOT) in DISPLAY_MATRIX_EXTENSIONS
+
+    /** Container seguro para rotação somente por metadados no FFmpeg 6.0:
+     * mantém MP4/MOV/M4V/3GP/3G2 e usa MP4 para os demais (MKV perderia a rotação). */
+    fun metadataRotationContainerExtension(name: String): String =
+        name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            .takeIf(::supportsDisplayMatrixMetadata)
+            ?: "mp4"
+
+    /** Container intermediário do Cortar vídeo:
+     * - SmartCut sempre finaliza em MP4;
+     * - Sem Reencode grava direto no container original suportado (preserva Display Matrix,
+     *   capítulos, legendas e evita cópia dupla em MKV);
+     * - Reencode Completo grava direto em MP4/MOV quando a origem suporta Display Matrix
+     *   ou quando o encoder é MediaCodec, evitando perda de orientação no MKV do FFmpeg 6.0. */
+    fun cutIntermediateVideoExtension(originalName: String, mode: String, encoderName: String?): String {
+        val originalExt = FfmpegOutputRemuxer.originalVideoExtension(originalName)
+        if (mode == FfmpegCutModes.SMART) return "mp4"
+        if (FfmpegCutModes.isCopy(mode)) {
+            return originalExt.takeIf { it in DIRECT_COPY_VIDEO_EXTENSIONS } ?: "mkv"
+        }
+        if (supportsDisplayMatrixMetadata(originalExt)) return originalExt
+        return FfmpegOutputRemuxer.intermediateVideoExtension("mkv", encoderName, reencode = true)
+    }
+
+    /** Container da junção direta sem reencode: mantém o container original suportado
+     * para preservar Display Matrix, capítulos e metadados sem passar por MKV. */
+    fun joinDirectCopyExtension(firstClipName: String): String =
+        FfmpegOutputRemuxer.originalVideoExtension(firstClipName)
+            .takeIf { it in DIRECT_COPY_VIDEO_EXTENSIONS }
+            ?: "mkv"
+
+    /** Lê rotação anti-horária (convenção FFmpeg) do banner de `ffmpeg -i`.
+     * `displaymatrix: rotation of X degrees` já é anti-horária; a tag legada `rotate : X`
+     * é horária e tem o sinal invertido. */
+    fun parseDisplayRotation(logs: String): Int? {
+        val displayMatrix = Regex("""rotation of\s+(-?\d+(?:\.\d+)?)\s+degrees""", RegexOption.IGNORE_CASE)
+            .find(logs)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toDoubleOrNull()
+            ?.let { kotlin.math.round(it).toInt() }
+        if (displayMatrix != null) return normalizeRightAngle(displayMatrix)
+        return Regex("""rotate\s*:\s*(-?\d+)""", RegexOption.IGNORE_CASE)
+            .find(logs)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+            ?.let { normalizeRightAngle(-it) }
+    }
+
+    /** Converte `MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION` (horário) para a
+     * convenção anti-horária do `-display_rotation` do FFmpeg (ex.: 270° CW → +90° CCW). */
+    fun displayRotationFromAndroidClockwise(clockwiseDegrees: Int): Int =
+        normalizeRightAngle(-clockwiseDegrees)
+
+    /** Plano de orientação e filtro do corte com reencode completo. */
+    data class PreciseCutOrientationPlan(
+        val inputRotationArguments: List<String>,
+        val videoFilter: String?
+    )
+
+    /** Decide entre preservar a rotação nos metadados ou materializá-la nos pixels.
+     * Com recorte de área (crop), a prévia é orientada para exibição, então a rotação
+     * precisa entrar em `-vf` antes do crop; se o container não suportar Display Matrix
+     * no FFmpeg 6.0 (ex.: MKV), a rotação também é materializada nos pixels. */
+    fun preciseCutOrientationPlan(
+        rotationDegrees: Int,
+        outputExtension: String,
+        finalExtension: String,
+        cropFilter: String?
+    ): PreciseCutOrientationPlan {
+        val normalized = normalizeRightAngle(rotationDegrees)
+        val cleanCrop = cropFilter?.takeIf { it.isNotBlank() }
+        val mustMaterialize = normalized != 0 &&
+            (cleanCrop != null || !supportsDisplayMatrixMetadata(outputExtension) || !supportsDisplayMatrixMetadata(finalExtension))
+        return if (mustMaterialize) {
+            val filters = physicalRotationFilters(normalized) + listOfNotNull(cleanCrop)
+            PreciseCutOrientationPlan(
+                inputRotationArguments = listOf("-display_rotation:v:0", "0"),
+                videoFilter = filters.joinToString(",").takeIf { it.isNotEmpty() }
+            )
+        } else {
+            PreciseCutOrientationPlan(
+                inputRotationArguments = if (normalized == 0) emptyList() else listOf("-display_rotation:v:0", normalized.toString()),
+                videoFilter = cleanCrop
+            )
+        }
+    }
 
     fun parseAudioChannelCount(audioLine: String, fallback: Int = 2): Int {
         val text = audioLine.lowercase(Locale.ROOT)

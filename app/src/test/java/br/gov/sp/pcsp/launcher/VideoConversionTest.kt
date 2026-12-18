@@ -488,6 +488,7 @@ class VideoConversionTest {
         assertTrue(concatRun.windowed(2).containsAll(listOf(
             listOf("-map", "0:v:0"),
             listOf("-map", "1:3"),
+            listOf("-map_metadata", "1"),
             listOf("-c:v", "copy"),
             listOf("-tag:v", "hvc1"),
             listOf("-c:a", "aac"),

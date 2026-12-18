@@ -2,6 +2,7 @@ package br.gov.sp.pcsp.launcher
 
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.util.Log
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegSession
@@ -70,7 +71,7 @@ object FfmpegOutputRemuxer {
         addAll(listOf("-i", inputPath))
         addAll(listOf("-map", "0:v:0", "-map", "0:a?"))
         addAll(listOf("-c", "copy"))
-        addAll(listOf("-map_metadata", "0"))
+        addAll(listOf("-map_metadata", "0", "-map_chapters", "0"))
         // SmartJoin repete VPS/SPS/PPS dentro do stream; hvc1 não permite
         // essa troca de parâmetros. Outros pipelines mantêm a tag anterior.
         if (isHevc && isMovContainer) addAll(listOf("-tag:v", if (preserveInBandHevc) "hev1" else "hvc1"))
@@ -94,6 +95,14 @@ object FfmpegOutputRemuxer {
         else -> null
     }
 
+    /** Aviso quando o remux para o container de destino descartaria a rotação
+     * `Display Matrix` no FFmpeg 6.0 (ex.: MP4 rotacionado → MKV/AVI). */
+    fun rotationLossWarning(rotationDegrees: Int, targetExtension: String): String? {
+        if (FfmpegMediaPolicies.normalizeRightAngle(rotationDegrees) == 0) return null
+        if (FfmpegMediaPolicies.supportsDisplayMatrixMetadata(targetExtension)) return null
+        return "O container $targetExtension não preserva a rotação nos metadados no FFmpeg 6.0; o arquivo foi mantido em MP4 para preservar a orientação."
+    }
+
     fun remuxToOriginalContainer(
         inputFile: File,
         originalExtension: String,
@@ -113,6 +122,16 @@ object FfmpegOutputRemuxer {
         // entrada antes de o FFmpeg conseguir le-la.
         if (inputFile.extension.equals(extension, ignoreCase = true)) {
             return RemuxResult(inputFile, false, extrasWarning(inputFile))
+        }
+
+        // No FFmpeg 6.0, remuxar um intermediario com Display Matrix para MKV/AVI
+        // descarta a orientacao silenciosamente. Mantemos o intermediario em MP4.
+        if (!FfmpegMediaPolicies.supportsDisplayMatrixMetadata(extension)) {
+            val rotationWarning = rotationLossWarning(detectVideoRotation(inputFile), extension)
+            if (rotationWarning != null) {
+                Log.w(TAG, "remux ignorado para preservar rotacao: $rotationWarning")
+                return RemuxResult(inputFile, false, rotationWarning)
+            }
         }
 
         val output = File(inputFile.parentFile, "${inputFile.nameWithoutExtension}.$extension")
@@ -226,6 +245,22 @@ object FfmpegOutputRemuxer {
                 extractor?.release()
             } catch (_: Throwable) {
                 // stub de teste: nao ha recurso nativo para liberar
+            }
+        }
+    }
+
+    private fun detectVideoRotation(file: File): Int {
+        var retriever: MediaMetadataRetriever? = null
+        return try {
+            retriever = MediaMetadataRetriever()
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        } catch (_: Throwable) {
+            0
+        } finally {
+            try {
+                retriever?.release()
+            } catch (_: Throwable) {
             }
         }
     }

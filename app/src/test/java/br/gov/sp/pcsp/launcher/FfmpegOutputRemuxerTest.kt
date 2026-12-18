@@ -124,4 +124,17 @@ class FfmpegOutputRemuxerTest {
             FfmpegOutputRemuxer.inventoryMismatch(1, 2, 0, 2)
         )
     }
+
+    @Test
+    fun remuxArgumentsPreservaCapitulosERotationLossWarningBloqueiaMkvRotacionado() {
+        val args = FfmpegOutputRemuxer.remuxArguments("/tmp/entrada.mkv", "/tmp/saida.mp4", false, true).toList()
+        assertTrue(args.windowed(2).contains(listOf("-map_metadata", "0")))
+        assertTrue(args.windowed(2).contains(listOf("-map_chapters", "0")))
+
+        assertNull(FfmpegOutputRemuxer.rotationLossWarning(0, "mkv"))
+        assertNull(FfmpegOutputRemuxer.rotationLossWarning(90, "mp4"))
+        assertNull(FfmpegOutputRemuxer.rotationLossWarning(270, "mov"))
+        val warning = FfmpegOutputRemuxer.rotationLossWarning(90, "mkv")
+        assertTrue(warning != null && warning.contains("mkv") && warning.contains("rotação"))
+    }
 }

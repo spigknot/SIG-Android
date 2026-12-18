@@ -703,7 +703,14 @@ class FfmpegCutActivity : AppCompatActivity() {
             try {
                 val currentInputFile = copyUriToCache(uri, selectedName)
                 inputFile = currentInputFile
-                val outputName = if(jobMime.startsWith("video/") && jobPlanMode==FfmpegCutModes.SMART) buildOutputName(selectedName).substringBeforeLast('.')+".mp4" else buildOutputName(selectedName)
+                val outputName = if (jobMime.startsWith("video/")) {
+                    buildOutputName(
+                        selectedName,
+                        FfmpegMediaPolicies.cutIntermediateVideoExtension(selectedName, jobPlanMode, jobEncoder?.ffmpegName)
+                    )
+                } else {
+                    buildOutputName(selectedName)
+                }
                 val currentTempOutput = recovery.file("output", "_$outputName") { File(cacheDir, "${System.currentTimeMillis()}_$outputName") }
                 tempOutput = currentTempOutput
                 val tracker = FfmpegTaskTracker(status, listOf("Preparando arquivo"))
@@ -943,9 +950,15 @@ class FfmpegCutActivity : AppCompatActivity() {
         }
 
         val rotationDegrees = detectMetadataRotation(inputFile)
-        val args = mutableListOf("-y")
-        args += "-noautorotate"
-        args.addAll(rotationInputArguments(rotationDegrees))
+        val finalExtension = FfmpegOutputRemuxer.originalVideoExtension(selectedName).ifBlank { outputFile.extension }
+        val orientationPlan = FfmpegMediaPolicies.preciseCutOrientationPlan(
+            rotationDegrees = rotationDegrees,
+            outputExtension = outputFile.extension,
+            finalExtension = finalExtension,
+            cropFilter = crop?.let(FfmpegPreviewSelection::cropFilter)
+        )
+        val args = mutableListOf("-y", "-noautorotate")
+        args.addAll(orientationPlan.inputRotationArguments)
         args += listOf(
             "-ss", formatSeconds(startMs),
             "-i", inputFile.absolutePath,
@@ -960,14 +973,17 @@ class FfmpegCutActivity : AppCompatActivity() {
         // cada faixa e reencodada em AAC com o proprio perfil (politica igual
         // a do SIG Windows).
         args.addAll(FfmpegMediaPolicies.preciseAudioTrackArguments(streamBitrates.audioTracks))
-        // Recorte por seleção: o filtro entra DEPOIS do mapeamento e antes do
-        // encoder (copiar streams não recorta pixels — por isso o reencode).
-        crop?.let { args.addAll(listOf("-vf", FfmpegPreviewSelection.cropFilter(it))) }
+        // Recorte por seleção / materialização de rotação: quando há crop ou
+        // container sem Display Matrix, a rotação física entra ANTES do crop.
+        orientationPlan.videoFilter?.let { args.addAll(listOf("-vf", it)) }
         args.addAll(FfmpegVideoEncoders.codecNameArguments(enc.codecName))
         // Tag hvc1 só faz sentido quando o arquivo final é MP4/MOV; o alvo aqui é
         // o contêiner original do arquivo de entrada.
         args.addAll(FfmpegVideoEncoders.hevcTagArguments(enc.ffmpegName, selectedName))
         args.addAll(listOf("-avoid_negative_ts", "make_zero"))
+        if (FfmpegMediaPolicies.supportsDisplayMatrixMetadata(outputFile.extension)) {
+            args.addAll(listOf("-movflags", "+faststart"))
+        }
         args.add(outputFile.absolutePath)
         return args.toTypedArray()
     }
@@ -1543,13 +1559,7 @@ class FfmpegCutActivity : AppCompatActivity() {
         return try {
             val session = FFmpegKit.executeWithArguments(arrayOf("-hide_banner", "-i", inputFile.absolutePath))
             val logs = session.allLogsAsString.orEmpty()
-            val displayMatrix = Regex(
-                """rotation of\s+(-?\d+(?:\.\d+)?)\s+degrees""",
-                RegexOption.IGNORE_CASE
-            ).find(logs)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
-            val rotateTag = Regex("""rotate\s*:\s*(-?\d+)""", RegexOption.IGNORE_CASE)
-                .find(logs)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
-            normalizeRotationDegrees(displayMatrix ?: rotateTag ?: 0.0)
+            FfmpegMediaPolicies.parseDisplayRotation(logs) ?: 0
         } catch (e: Throwable) {
             Log.w(TAG, "Could not detect rotation metadata", e)
             0
@@ -1560,21 +1570,13 @@ class FfmpegCutActivity : AppCompatActivity() {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(this, uri)
-            normalizeRotationDegrees(
-                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toDoubleOrNull() ?: 0.0
-            )
+            val clockwise = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            FfmpegMediaPolicies.displayRotationFromAndroidClockwise(clockwise)
         } catch (_: Throwable) {
             0
         } finally {
             retriever.release()
         }
-    }
-
-    private fun normalizeRotationDegrees(value: Double): Int {
-        var normalized = Math.round(value).toInt() % 360
-        if (normalized > 180) normalized -= 360
-        if (normalized <= -180) normalized += 360
-        return normalized
     }
 
     private fun rotationInputArguments(rotationDegrees: Int): List<String> {
@@ -1944,10 +1946,11 @@ class FfmpegCutActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildOutputName(name: String): String {
+    private fun buildOutputName(name: String, videoExtension: String = "mkv"): String {
+        val safeExt = videoExtension.trim().trimStart('.').ifBlank { "mkv" }
         val dotIndex = name.lastIndexOf('.')
-        if (dotIndex <= 0) return if (selectedMime.startsWith("video/")) "${name}_cortado.mkv" else "${name}_cortado"
-        val extension = if (selectedMime.startsWith("video/")) ".mkv" else name.substring(dotIndex)
+        if (dotIndex <= 0) return if (selectedMime.startsWith("video/")) "${name}_cortado.$safeExt" else "${name}_cortado"
+        val extension = if (selectedMime.startsWith("video/")) ".$safeExt" else name.substring(dotIndex)
         return "${name.substring(0, dotIndex)}_cortado$extension"
     }
 
@@ -2359,7 +2362,7 @@ class FfmpegCutActivity : AppCompatActivity() {
             commands += FfmpegCommandPresenter.PreviewCommand(
                 FfmpegMediaPolicies.hybridConcatArguments(
                     listPath = File("input.txt").absolutePath,
-                    outputPath = File("output.mkv").absolutePath,
+                    outputPath = File("output.mp4").absolutePath,
                     rotationDegrees = selectedRotationDegrees,
                     hasAudio = true,
                     sourcePath = input.absolutePath,
@@ -2369,29 +2372,42 @@ class FfmpegCutActivity : AppCompatActivity() {
                 ).asIterable()
             )
         } else {
+            val intermediateExt = FfmpegMediaPolicies.cutIntermediateVideoExtension(inputName, FfmpegCutModes.REENCODE, encoder.ffmpegName)
+            val finalExt = FfmpegOutputRemuxer.originalVideoExtension(inputName).ifBlank { intermediateExt }
+            val orientationPlan = FfmpegMediaPolicies.preciseCutOrientationPlan(
+                rotationDegrees = selectedRotationDegrees,
+                outputExtension = intermediateExt,
+                finalExtension = finalExt,
+                cropFilter = previewCrop?.let(FfmpegPreviewSelection::cropFilter)
+            )
             val args = mutableListOf("-y", "-noautorotate")
-            args += rotationInputArguments(selectedRotationDegrees)
+            args += orientationPlan.inputRotationArguments
             args += listOf("-ss", formatSeconds(startMs), "-i", input.absolutePath)
             args += listOf("-t", String.format(Locale.US, "%.3f", (endMs - startMs) / 1000.0))
             args += FfmpegMediaPolicies.cutMappedCopyArguments()
             args += videoEncodingArguments(encoder, bitrates.videoBitrateForEncoding(), selectedVideoQuality, bitrates.frameRate)
-            previewCrop?.let { args += listOf("-vf", FfmpegPreviewSelection.cropFilter(it)) }
+            orientationPlan.videoFilter?.let { args += listOf("-vf", it) }
             args += FfmpegVideoEncoders.codecNameArguments(encoder.codecName)
             args += FfmpegVideoEncoders.hevcTagArguments(encoder.ffmpegName, inputName)
-            args += listOf("-avoid_negative_ts", "make_zero", File("output.mkv").absolutePath)
+            args += listOf("-avoid_negative_ts", "make_zero")
+            if (FfmpegMediaPolicies.supportsDisplayMatrixMetadata(intermediateExt)) {
+                args += listOf("-movflags", "+faststart")
+            }
+            args += File("output.$intermediateExt").absolutePath
             commands += FfmpegCommandPresenter.PreviewCommand(args)
         }
-        previewFinalVideoRemux(inputName, encoder.codecFamily == "hevc")?.let { remux ->
+        val intermediateExt = if (hybrid) "mp4" else FfmpegMediaPolicies.cutIntermediateVideoExtension(inputName, FfmpegCutModes.REENCODE, encoder.ffmpegName)
+        previewFinalVideoRemux(inputName, intermediateExt, encoder.codecFamily == "hevc")?.let { remux ->
             commands += FfmpegCommandPresenter.PreviewCommand(remux)
         }
         FfmpegCommandPresenter.preview(status, commands)
     }
 
-    private fun previewFinalVideoRemux(inputName: String, hevc: Boolean): List<String>? {
+    private fun previewFinalVideoRemux(inputName: String, intermediateExtension: String, hevc: Boolean): List<String>? {
         val extension = inputName.substringAfterLast('.', "").lowercase(Locale.ROOT)
-        if (extension !in setOf("mp4", "mov", "m4v", "3gp", "3g2", "avi") ) return null
+        if (extension !in setOf("mp4", "mov", "m4v", "3gp", "3g2", "avi", "mkv") || extension == intermediateExtension) return null
         return buildList {
-            addAll(listOf("-y", "-hide_banner", "-loglevel", "error", "-i", File("input.mkv").absolutePath, "-c", "copy"))
+            addAll(listOf("-y", "-hide_banner", "-loglevel", "error", "-i", File("input.$intermediateExtension").absolutePath, "-c", "copy"))
             if (hevc && extension in setOf("mp4", "mov", "m4v", "3gp", "3g2")) addAll(listOf("-tag:v", "hvc1"))
             if (extension in setOf("mp4", "mov", "m4v", "3gp", "3g2")) addAll(listOf("-movflags", "+faststart"))
             add(File("output.$extension").absolutePath)

@@ -737,7 +737,7 @@ object VideoConversion {
                 addAll(listOf("-i", audioSourceInput!!))
             }
             addAll(listOf("-map", "0:v:0"))
-            if (includeAudio) addAll(listOf("-map", "1:${meta.audioIndex}"))
+            if (includeAudio) addAll(listOf("-map", "1:${meta.audioIndex}", "-map_metadata", "1"))
             addAll(listOf("-c:v", "copy"))
             if (config.codec == Codec.HEVC) addAll(listOf("-tag:v", "hvc1"))
             when (config.audio) {

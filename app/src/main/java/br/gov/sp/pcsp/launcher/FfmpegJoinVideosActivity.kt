@@ -668,15 +668,17 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
                 )
             }
             !checkReencode.isChecked && !checkSmartJoin.isChecked -> buildList {
+                val directExt = FfmpegMediaPolicies.joinDirectCopyExtension(clips.firstOrNull()?.name.orEmpty())
                 add(
                     FfmpegCommandPresenter.PreviewCommand(
                         FfmpegMediaPolicies.directConcatCommandArguments(
                             File("input.txt").absolutePath,
-                            File("output.mkv").absolutePath
+                            File("output.$directExt").absolutePath,
+                            rotationDegrees = profiles.firstOrNull()?.rotationDegrees
                         ).asIterable()
                     )
                 )
-                previewVideoRemux("mkv", profiles.firstOrNull()?.videoCodec.equals("hevc", true))?.let {
+                previewVideoRemux(directExt, profiles.firstOrNull()?.videoCodec.equals("hevc", true))?.let {
                     add(FfmpegCommandPresenter.PreviewCommand(it))
                 }
             }
@@ -1070,6 +1072,13 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
                     // Todos os segmentos do SmartJoin convergem para MPEG-TS e
                     // são finalizados em MP4 antes do remux para o contêiner original.
                     outputNameWithExtension(outputName, "mp4")
+                } else if (!reencodeChecked) {
+                    // Cópia direta sem reencode: grava direto no container original
+                    // suportado para preservar Display Matrix (rotação), capítulos e metadados.
+                    outputNameWithExtension(
+                        outputName,
+                        FfmpegMediaPolicies.joinDirectCopyExtension(clips.firstOrNull()?.name.orEmpty())
+                    )
                 } else {
                     intermediateVideoOutputName(outputName, originalEncoder, reencodeChecked)
                 }
@@ -1112,7 +1121,7 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
                         )
                     } else {
                         val session = executeFfmpegWithProgress(
-                            buildDirectConcatArguments(copiedInputs, tempOutput),
+                            buildDirectConcatArguments(copiedInputs, tempOutput, sourceProfile.rotationDegrees),
                             totalDurationMs(),
                             "Juntando sem reencodar"
                         )
@@ -1314,7 +1323,7 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
         if (direct) {
             val manifest = File(workDir, "direct.txt")
             writeSmartJoinManifest(inputs.mapIndexed { i, file -> SmartJoinPiece(file, videos[i].duration) }, manifest)
-            execute(buildSmartJoinDirectArguments(manifest, stage, tracks), expected, SMART_JOIN_FINALIZE_LABEL, stage)
+            execute(buildSmartJoinDirectArguments(manifest, stage, tracks, target.rotationDegrees), expected, SMART_JOIN_FINALIZE_LABEL, stage)
             sources.forEachIndexed { i, source ->
                 frames.next(source.durationSeconds, videos[i].count(0.0, source.durationSeconds))
             }
@@ -1892,10 +1901,10 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
         )
     }
 
-    private fun buildDirectConcatArguments(inputs: List<File>, outputFile: File): Array<String> {
+    private fun buildDirectConcatArguments(inputs: List<File>, outputFile: File, rotationDegrees: Int? = null): Array<String> {
         val listFile = recovery.file("concat_list", ".txt") { File(cacheDir, "join_list_${System.currentTimeMillis()}.txt") }
         listFile.writeText(inputs.joinToString("\n") { "file '${it.absolutePath.replace("\\", "/")}'" }, Charsets.UTF_8)
-        return FfmpegMediaPolicies.directConcatCommandArguments(listFile.absolutePath, outputFile.absolutePath)
+        return FfmpegMediaPolicies.directConcatCommandArguments(listFile.absolutePath, outputFile.absolutePath, rotationDegrees)
     }
 
     private fun buildReencodeArguments(
@@ -2179,9 +2188,12 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
         "-mpegts_flags", "+resend_headers+initial_discontinuity", "-muxdelay", "0", "-muxpreload", "0",
         "-f", "mpegts", outputFile.absolutePath)
 
-    private fun buildSmartJoinDirectArguments(manifest: File, output: File, tracks: Int): Array<String> = buildList {
-        addAll(listOf("-y", "-f", "concat", "-safe", "0", "-i", manifest.absolutePath,
-            "-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-avoid_negative_ts", "disabled"))
+    private fun buildSmartJoinDirectArguments(manifest: File, output: File, tracks: Int, rotationDegrees: Int = 0): Array<String> = buildList {
+        add("-y")
+        val normalizedRotation = FfmpegMediaPolicies.normalizeRightAngle(rotationDegrees)
+        if (normalizedRotation != 0) addAll(listOf("-display_rotation:v:0", normalizedRotation.toString()))
+        addAll(listOf("-f", "concat", "-safe", "0", "-i", manifest.absolutePath,
+            "-map", "0:v:0", "-map", "0:a?", "-map_metadata", "0", "-c", "copy", "-avoid_negative_ts", "disabled"))
         if (tracks > 0) addAll(listOf("-bsf:a", "setts=ts='if(eq(PREV_OUTPTS,NOPTS),PTS,max(PTS,PREV_OUTPTS+0.001/TB))'"))
         addAll(listOf("-movflags", "+faststart", output.absolutePath))
     }.toTypedArray()
@@ -2238,6 +2250,7 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
         if (outputAudioTracks > 0) addAll(listOf("-c:a", "aac", "-b:a", profile.audioBitrate,
             "-ar", profile.audioSampleRate.toString(), "-ac", profile.audioChannels.toString())) else add("-an")
         if (SmartJoinPlanner.normalizeCodec(profile.videoCodec) == "hevc") addAll(listOf("-tag:v", "hev1"))
+        if (outputAudioTracks > 0) addAll(listOf("-map_metadata", "1"))
         addAll(listOf("-avoid_negative_ts", "disabled", "-max_interleave_delta", "0", "-video_track_timescale", "90000",
             "-movflags", "+faststart", outputFile.absolutePath))
     }.toTypedArray()
@@ -3473,7 +3486,7 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
                 width = fallbackWidth,
                 height = fallbackHeight,
                 fps = "30",
-                rotationDegrees = normalizeRotationForMetadata(firstClip?.rotationDegrees ?: 0),
+                rotationDegrees = FfmpegMediaPolicies.displayRotationFromAndroidClockwise(firstClip?.rotationDegrees ?: 0),
                 videoCodec = DEFAULT_VIDEO_CODEC,
                 videoEncoder = videoEncoderFor(DEFAULT_VIDEO_CODEC, encoderOverride),
                 videoBitrate = FALLBACK_VIDEO_BITRATE,
@@ -3495,7 +3508,7 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
             val resolution = parseResolution(videoLine)
             val videoCodec = detectVideoCodec(videoLine)
             val rotationDegrees = parseDisplayRotation(logs)
-                ?: normalizeRotationForMetadata(firstClip?.rotationDegrees ?: 0)
+                ?: FfmpegMediaPolicies.displayRotationFromAndroidClockwise(firstClip?.rotationDegrees ?: 0)
             val videoBitrate = bestVideoBitrate(inputFile, logs, videoLine)
                 ?: FALLBACK_VIDEO_BITRATE
             val audioSampleRate = parseAudioSampleRate(audioLine) ?: 48000
@@ -3531,7 +3544,7 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
                 width = fallbackWidth,
                 height = fallbackHeight,
                 fps = "30",
-                rotationDegrees = normalizeRotationForMetadata(firstClip?.rotationDegrees ?: 0),
+                rotationDegrees = FfmpegMediaPolicies.displayRotationFromAndroidClockwise(firstClip?.rotationDegrees ?: 0),
                 videoCodec = DEFAULT_VIDEO_CODEC,
                 videoEncoder = videoEncoderFor(DEFAULT_VIDEO_CODEC, encoderOverride),
                 videoBitrate = FALLBACK_VIDEO_BITRATE,
@@ -3648,33 +3661,8 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
         }
     }
 
-    private fun parseDisplayRotation(logs: String): Int? {
-        val displayMatrix = Regex("""rotation of\s+(-?\d+(?:\.\d+)?)\s+degrees""", RegexOption.IGNORE_CASE)
-            .find(logs)
-            ?.groupValues
-            ?.getOrNull(1)
-            ?.toDoubleOrNull()
-            ?.let { kotlin.math.round(it).toInt() }
-        if (displayMatrix != null) {
-            return normalizeRotationForMetadata(displayMatrix)
-        }
-        return Regex("""rotate\s*:\s*(-?\d+)""", RegexOption.IGNORE_CASE)
-            .find(logs)
-            ?.groupValues
-            ?.getOrNull(1)
-            ?.toIntOrNull()
-            ?.let { normalizeRotationForMetadata(it) }
-    }
-
-    private fun normalizeRotationForMetadata(value: Int): Int {
-        val normalized = ((value % 360) + 360) % 360
-        return when (normalized) {
-            90 -> if (value < 0) -270 else 90
-            180 -> 180
-            270 -> if (value < 0) -90 else 270
-            else -> 0
-        }
-    }
+    private fun parseDisplayRotation(logs: String): Int? =
+        FfmpegMediaPolicies.parseDisplayRotation(logs)
 
     private fun displayOrientedReencodeProfile(profile: OutputProfile): OutputProfile {
         val normalized = ((profile.rotationDegrees % 360) + 360) % 360
@@ -3748,7 +3736,7 @@ class FfmpegJoinVideosActivity : AppCompatActivity() {
                 width = video?.let { runCatching { it.getInteger(MediaFormat.KEY_WIDTH) }.getOrNull() }?.let(::makeEven) ?: fallback.width,
                 height = video?.let { runCatching { it.getInteger(MediaFormat.KEY_HEIGHT) }.getOrNull() }?.let(::makeEven) ?: fallback.height,
                 fps = fps,
-                rotationDegrees = normalizeRotationForMetadata(clip.rotationDegrees),
+                rotationDegrees = FfmpegMediaPolicies.displayRotationFromAndroidClockwise(clip.rotationDegrees),
                 videoCodec = videoCodec,
                 videoEncoder = videoEncoderFor(videoCodec),
                 videoBitrate = videoBitrate,
