@@ -148,12 +148,12 @@ object LiveRouteReferenceCost {
     }
 
     /**
-     * ASW5E §2.1 — teto de janela da rota HTP medida em 12 s. Só as rotas
-     * puras de NPU (R1/turbo e small NPU) herdam o teto; híbrido/CPU mantêm
-     * os parâmetros atuais.
+     * ASW5E §2.1 — a política do teto de 12 s foi **abandonada** pelo critério
+     * de qualidade (G2 +0,185 e G3 +0,184 de ΔWER micro; ver relatório ASW5E).
+     * Nenhuma rota herda o teto automaticamente; `maxWindowMs` continua no
+     * contrato apenas para experimentos explícitos do harness.
      */
-    private fun capMsFor(entry: Entry, hardware: String?): Long? =
-        if (isPureNpu(hardware.orEmpty())) entry.windowSeconds * 1000L else null
+    private fun capMsFor(entry: Entry, hardware: String?): Long? = null
 
     private fun capMsFor(modelLabel: String?, hardware: String?): Long? {
         val e = entryFor(modelLabel, hardware) ?: return null

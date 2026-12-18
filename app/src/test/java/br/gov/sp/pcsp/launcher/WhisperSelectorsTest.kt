@@ -25,7 +25,9 @@ class WhisperSelectorsTest {
             floatPronto = true,
         )
         assertEquals(2_693L, rota.decodeMsPerWindow)
-        assertEquals(12_000L, rota.maxWindowMs)
+        // ASW5E: política do teto de 12 s abandonada pelo critério de qualidade;
+        // a rota de referência não deve herdar teto na tela.
+        assertNull(rota.maxWindowMs)
         assertTrue("origem precisa citar a referência medida", rota.source.contains("ASW3C"))
         assertTrue("origem precisa citar a tabela", rota.source.contains("asw3b-asw3c/2"))
         val opcoes = br.gov.sp.pcsp.launcher.livestream.LiveStreamingGovernor.options(rota)
