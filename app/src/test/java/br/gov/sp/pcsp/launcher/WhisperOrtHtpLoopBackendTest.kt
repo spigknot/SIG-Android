@@ -166,6 +166,27 @@ class WhisperOrtHtpLoopBackendTest {
     }
 
     @Test
+    fun `telemetria da janela zera no start e mede prompt e passos HTP`() {
+        val (loop, _, _) = backend(limite = 32)
+        loop.encode(FloatArray(0))
+        loop.start(FloatArray(0), intArrayOf(11, 12, 13))
+        loop.step(21)
+        val t1 = loop.telemetriaJanela
+        assertEquals(3, t1.tokensPrompt)
+        assertEquals(1, t1.passosHtp)
+        assertEquals(1, t1.tokensGerados)
+        assertEquals(0, t1.voltasCpu)
+        assertFalse(t1.decodersCpuCarregados)
+
+        loop.start(FloatArray(0), intArrayOf(31, 32))
+        val t2 = loop.telemetriaJanela
+        assertEquals(2, t2.tokensPrompt)
+        assertEquals(0, t2.passosHtp)
+        assertEquals(0, t2.tokensGerados)
+        assertEquals(0, t2.voltasCpu)
+    }
+
+    @Test
     fun `logits sao desquantizados pelo contrato`() {
         val (loop, _, _) = backend(decoder = DecoderFake(picos = { 5 }))
         loop.encode(FloatArray(0))
