@@ -105,6 +105,7 @@ internal class WhisperOrtHtpLoopBackend(
     private var passosCpuJanela: Int = 0
     private var passosHtpJanela: Int = 0
     private var tokensPromptJanela: Int = 0
+    private var voltasCpuLimiteSemLoopJanela: Int = 0
 
     override val telemetriaJanela: LiveDecodeTelemetry
         get() = LiveDecodeTelemetry(
@@ -115,6 +116,7 @@ internal class WhisperOrtHtpLoopBackend(
             tokensGerados = tokensGerados.size,
             tokensPrompt = tokensPromptJanela,
             decodersCpuCarregados = decodersCpuCarregados(),
+            voltasCpuLimiteSemLoop = voltasCpuLimiteSemLoopJanela,
         )
 
     fun decodersCpuCarregados(): Boolean = decodersCpuLazy.isInitialized()
@@ -167,6 +169,7 @@ internal class WhisperOrtHtpLoopBackend(
         passosCpuJanela = 0
         passosHtpJanela = 0
         tokensPromptJanela = 0
+        voltasCpuLimiteSemLoopJanela = 0
 
         val bytes = codigos ?: WhisperOrtHtpContrato.ocultoParaBytes(hidden)
         val inicio = relogio()
@@ -199,6 +202,10 @@ internal class WhisperOrtHtpLoopBackend(
         }
         if (!WhisperOrtHtpContrato.cabeNaJanela(posicao) || posicao >= limiteHtp) {
             motivoVoltaCpu = "limite:$posicao"
+            // ASW5F §2.2 — estouro de cache sem loop detectado (o detector do
+            // laço ao vivo aborta antes quando há repetição): volta à CPU
+            // mantida e contada à parte.
+            voltasCpuLimiteSemLoopJanela += 1
             return voltarParaCpu(token)
         }
         // T02.5: falha da HTP no meio da janela não perde o pedido — a janela é

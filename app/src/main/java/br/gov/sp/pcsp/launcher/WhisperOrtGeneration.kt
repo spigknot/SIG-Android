@@ -125,13 +125,20 @@ class WhisperOrtGenerator(
         logMel: FloatArray,
         isCancelled: () -> Boolean = { false },
         onPartialText: ((String) -> Unit)? = null,
+        /** ASW5F §2 — `null` no modo arquivo; ligado só no caminho ao vivo. */
+        liveLoop: WhisperOrtLiveLoopGuard? = null,
+        /** Duração real da janela de áudio da chamada (ms). */
+        duracaoJanelaMs: Long = 0L,
     ): WhisperOrtGeneration {
         val startedAt = clock()
         // 1) cancelamento ANTES de qualquer etapa cara
         if (isCancelled()) {
             return failure(WhisperOrtStopReason.CANCELLED, null, 0, startedAt, WhisperOrtFault.Cancelled)
         }
-        val budget = policy.config.newTokenBudget(policy.prompt.size)
+        val tetoConfig = policy.config.newTokenBudget(policy.prompt.size)
+        val budget = if (liveLoop?.limitarTeto == true) {
+            minOf(tetoConfig, WhisperOrtLiveLoop.limiteNovosTokens(duracaoJanelaMs, policy.prompt.size))
+        } else tetoConfig
         if (budget <= 0) {
             return failure(
                 WhisperOrtStopReason.ERROR, null, 0, startedAt,
@@ -139,12 +146,17 @@ class WhisperOrtGenerator(
             )
         }
         val tokens = ArrayList<Int>(budget)
+        // Tokens de TEXTO (fora especiais/timestamp) e o índice de cada um em
+        // `tokens`: o detector de loop só olha fala, jamais estrutura.
+        val tokensTexto = ArrayList<Int>(budget)
+        val posicoesTexto = ArrayList<Int>(budget)
         var firstTokenAt = 0L
         // R02/Frente B — estado do throttle da parcial (só usado quando há callback).
         var lastPartialEmitAt = 0L
         var lastPartialText = ""
         // Intervalo mínimo entre parciais: ~200 ms no relógio injetável [clock].
         val partialThrottleNanos = 200_000_000L
+        val baseTimestamp = WhisperOrtSegments.timestampBegin(policy.config.noTimestampsTokenId)
         try {
             val hidden = backend.encode(logMel)
             // 2) cancelamento DEPOIS do encoder (etapa mais cara)
@@ -158,7 +170,7 @@ class WhisperOrtGenerator(
         // exige texto) e o laço caía direto em EOS.
         var penultimoEraTimestamp = true
             var anteriorEraTimestamp = false
-            val baseTs = WhisperOrtSegments.timestampBegin(policy.config.noTimestampsTokenId)
+            val baseTs = baseTimestamp
             while (true) {
                 if (isCancelled()) {
                     return finish(tokens, WhisperOrtStopReason.CANCELLED, firstTokenAt, startedAt, WhisperOrtFault.Cancelled)
@@ -182,6 +194,44 @@ class WhisperOrtGenerator(
                 )
                 if (next == tokenizer.eosTokenId) {
                     return finish(tokens, WhisperOrtStopReason.EOS, firstTokenAt, startedAt, null)
+                }
+                if (liveLoop?.detectarLoop == true) {
+                    val ehTexto = !tokenizer.isSpecial(next) &&
+                        !WhisperOrtSegments.isTimestamp(next, policy.config.noTimestampsTokenId, tokenizer.vocabSize)
+                    val candidato = if (ehTexto) {
+                        IntArray(tokensTexto.size + 1) { i ->
+                            if (i < tokensTexto.size) tokensTexto[i] else next
+                        }
+                    } else {
+                        tokensTexto.toIntArray()
+                    }
+                    val achado = WhisperOrtLiveLoop.detectar(candidato)
+                    if (achado != null) {
+                        val inicioEmTokens = if (achado.inicio < posicoesTexto.size) {
+                            posicoesTexto[achado.inicio]
+                        } else {
+                            tokens.size
+                        }
+                        val mantidos = tokens.subList(0, inicioEmTokens).toList()
+                        val descartados = (tokens.size + 1) - inicioEmTokens
+                        return finish(
+                            mantidos,
+                            WhisperOrtStopReason.LOOP_ABORTED,
+                            firstTokenAt,
+                            startedAt,
+                            null,
+                            WhisperOrtLoopAbort(
+                                descartados = descartados,
+                                prefixoMantido = achado.inicio,
+                                nGrama = achado.nGrama,
+                                repeticoes = achado.repeticoes,
+                            ),
+                        )
+                    }
+                    if (ehTexto) {
+                        tokensTexto.add(next)
+                        posicoesTexto.add(tokens.size)
+                    }
                 }
                 if (tokens.isEmpty()) firstTokenAt = clock()
                 tokens.add(next)
@@ -417,6 +467,7 @@ class WhisperOrtGenerator(
         firstTokenAt: Long,
         startedAt: Long,
         fault: WhisperOrtFault?,
+        loopAbort: WhisperOrtLoopAbort? = null,
     ): WhisperOrtGeneration {
         val finishedAt = clock()
         return WhisperOrtGeneration(
@@ -427,6 +478,7 @@ class WhisperOrtGenerator(
             firstTokenMillis = if (firstTokenAt == 0L) -1 else (firstTokenAt - startedAt) / 1_000_000,
             totalMillis = (finishedAt - startedAt) / 1_000_000,
             fault = fault,
+            loopAbort = loopAbort,
         )
     }
 
@@ -637,6 +689,13 @@ enum class WhisperOrtStopReason {
     /** Cancelamento observado: parcial, terminal do job preservado. */
     CANCELLED,
 
+    /**
+     * ASW5F §2.2 — repetição degenerada abortada pelo detector ao vivo
+     * (≤4 repetições). Texto anterior preservado, resto descartado e contado;
+     * NÃO é falha de HTP e não dispara a volta para a CPU.
+     */
+    LOOP_ABORTED,
+
     /** Falha de runtime do ORT: única condição que admite nova tentativa. */
     RECOVERABLE,
 
@@ -653,9 +712,14 @@ data class WhisperOrtGeneration(
     val firstTokenMillis: Long,
     val totalMillis: Long,
     val fault: WhisperOrtFault? = null,
+    /** ASW5F §2.2 — preenchido somente quando o detector de loop abortou. */
+    val loopAbort: WhisperOrtLoopAbort? = null,
 ) {
     /** `true` apenas quando a janela terminou em EOS. */
     val complete: Boolean get() = stopReason == WhisperOrtStopReason.EOS
+
+    /** ASW5F §2.2 — texto truncado por aborto de loop (parcial honesto). */
+    val truncated: Boolean get() = loopAbort != null || stopReason == WhisperOrtStopReason.MAX_TOKENS
 
     /** Motivo textual da falha, ou `null` quando não houve. */
     val error: String? get() = fault?.message

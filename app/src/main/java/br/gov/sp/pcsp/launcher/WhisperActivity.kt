@@ -7971,6 +7971,8 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             level = "SEGMENT",
             phaseMs = 0L,
             tailPadMs = 300L,
+            // ASW5F §1 — spool em arquivo no cache privado do app (fora do heap).
+            buffer = br.gov.sp.pcsp.launcher.livestream.LiveRollingAudioBuffer(spoolDir = cacheDir),
             initialTdecHatS = if (rota.decodeMsPerWindow > 0L) rota.decodeMsPerWindow / 1000.0 else 0.55,
         )
         val relogio = LiveStreamClock { SystemClock.elapsedRealtime() }
@@ -8122,7 +8124,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                         pcmRead = leitura,
                     )
                 }
-                is LiveChunkResult.NoSpeech -> LiveWindowDecode(pcmRead = leitura)
+                is LiveChunkResult.NoSpeech -> LiveWindowDecode(
+                    telemetry = result.telemetry, pcmRead = leitura,
+                )
                 is LiveChunkResult.Cancelled -> {
                     if (!preemptado.get()) {
                         falhaDecode.set(

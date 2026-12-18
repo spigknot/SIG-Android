@@ -50,8 +50,13 @@ sealed class LiveChunkResult {
     ) : LiveChunkResult()
 
     /** Silêncio LEGÍTIMO: no_speech do nativo ou portão de energia (R7: só
-     * zero-digital válido), sempre com o motivo — nunca um erro disfarçado. */
-    data class NoSpeech(val reason: String) : LiveChunkResult()
+     * zero-digital válido), sempre com o motivo — nunca um erro disfarçado.
+     * ASW5F §2.2 — carrega a telemetria da janela quando houver (ex.: loop
+     * abortado cujo prefixo preservado ficou vazio). */
+    data class NoSpeech(
+        val reason: String,
+        val telemetry: br.gov.sp.pcsp.launcher.livestream.LiveDecodeTelemetry? = null,
+    ) : LiveChunkResult()
 
     /** Falha (status error, exceção, chunkWav, status perdido) — conta em
      * failedSamples e apresenta motivo; NÃO vira silêncio. */

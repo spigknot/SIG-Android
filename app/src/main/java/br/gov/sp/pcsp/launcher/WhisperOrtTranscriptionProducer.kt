@@ -69,6 +69,12 @@ class WhisperOrtTranscriptionProducer(
          * cairia em `dirAtivo`, que muda de versão entre a admissão e a sessão.
          */
         val snapshotNpu: WhisperNpuSnapshot.Verificado? = null,
+        /**
+         * ASW5F §2 — `true` apenas no pedido do caminho AO VIVO: liga o teto
+         * de tokens por duração e o detector de repetição no laço do decoder.
+         * O modo arquivo mantém o default (`false`) sem mudança.
+         */
+        val aoVivo: Boolean = false,
     )
 
     /** Desfecho do produtor. Nenhum valor implica sucesso por omissão. */
@@ -298,6 +304,7 @@ class WhisperOrtTranscriptionProducer(
                     tokenizer,
                     request.policy,
                     WhisperOrtFrontend(WhisperOrtModelCatalog.filtrosMelOuDefault(pacote.identity.model)),
+                    aoVivo = request.aoVivo,
                 )
                 val inicioInferencia = clock()
                 val filaMs = maxOf(0L, (inicioInferencia - inicioFila) / 1_000_000L)
@@ -309,6 +316,17 @@ class WhisperOrtTranscriptionProducer(
                 }
                 val baseTelemetria = lease.backend.telemetriaJanela
                     ?: LiveDecodeTelemetry()
+                // ASW5F §2.2 — o aborto por loop e o truncamento vêm do laço
+                // (gerador); os contadores de rota/CPU vêm do backend da janela.
+                val telemetria = baseTelemetria.copy(
+                    queueMs = filaMs,
+                    inferMs = inferMs,
+                    loopAbortado = transcript.loopAbortado,
+                    loopMotivo = transcript.loopMotivo,
+                    loopTokensDescartados = transcript.loopTokensDescartados,
+                    truncado = transcript.loopAbortado ||
+                        transcript.stop == WhisperOrtStopReason.MAX_TOKENS,
+                )
                 Outcome.Done(
                     transcript = transcript,
                     cacheHit = hit,
@@ -317,7 +335,7 @@ class WhisperOrtTranscriptionProducer(
                     attempt = request.attempt,
                     rotaEfetiva = efetiva,
                     identidadeNpu = if (WhisperOrtHtpAdmissao.isHtp(efetiva)) request.identidadeNpu else "",
-                    telemetria = baseTelemetria.copy(queueMs = filaMs, inferMs = inferMs),
+                    telemetria = telemetria,
                 )
             } finally {
                 cache.endCompute(lease)

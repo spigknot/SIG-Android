@@ -429,6 +429,8 @@ object WhisperOrtRoute {
                 jobId = jobId, attempt = attempt.incrementAndGet(), pcm = WhisperOrtWav.pcm16Mono(bytes), policy = policy,
                 threads = selection.threads, isCancelled = cancelled, rota = route, identidadeNpu = identity, snapshotNpu = snapshot,
                 onPartialText = onPartialText,
+                // ASW5F §2.2 — só o caminho ao vivo liga teto + detector de loop.
+                aoVivo = true,
             ))) {
                 is WhisperOrtTranscriptionProducer.Outcome.Done -> {
                     val t = result.transcript
@@ -437,7 +439,9 @@ object WhisperOrtRoute {
                     when {
                         cancelled() || t.outcome == WhisperOrtOutcome.CANCELLED -> LiveChunkResult.Cancelled("Onnx RT cancelado")
                         t.outcome == WhisperOrtOutcome.ERROR -> LiveChunkResult.Failed(t.error ?: "Erro no segmento Onnx RT")
-                        t.text.isBlank() -> LiveChunkResult.NoSpeech("Onnx RT sem texto")
+                        t.text.isBlank() -> LiveChunkResult.NoSpeech(
+                            "Onnx RT sem texto", telemetry = result.telemetria,
+                        )
                         else -> {
                             // R01/Frente B: repassa os segmentos com timestamps ao
                             // committer (caminho temporal KIND_SEG, como no CPP).

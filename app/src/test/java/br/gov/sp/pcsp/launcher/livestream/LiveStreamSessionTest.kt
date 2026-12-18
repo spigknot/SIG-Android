@@ -4,6 +4,7 @@ import br.gov.sp.pcsp.launcher.JobTerminalState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -376,6 +377,51 @@ class LiveStreamSessionTest {
         assertNotNull(o)
         assertFalse(o!!.applied)
         assertEquals(1, s.preemptionCount())
+    }
+
+    @Test
+    fun cadencia25sJanela32sEntregueInteiraSemDescobertoNemError() {
+        // ASW5F §1 — Longo (2,5 s) com catch-up/teto adiado de 32 s: a janela
+        // é entregue inteira (anel+spool), o decodificador recebe tudo e o
+        // terminal não vira ERROR por PCM incompleto.
+        val relogio = Relogio(0L)
+        val s = sessao(
+            LiveStreamAgenda.G3, relogio,
+            route = LiveRouteCost(900L, "R1"),
+        )
+        // Cenário do Longo (passadas 49+): teto adiado / catch-up com janelas
+        // acima do anel de 30 s.
+        s.committer.state.ceilingDeferEpisode = 10
+        val bloco = 40_000 // 2,5 s em amostras
+        for (i in 0 until 40) s.writePcm16(pcmBytes(bloco)) // 100 s
+        relogio.ms = 100_000L
+        var viu32 = false
+        var guard = 0
+        while (guard++ < 40) {
+            val p = s.onTick() ?: break
+            val leitura = s.readWindowPcmDetailed(p.wsSample, p.weSample, p.padSamples)
+            assertTrue(
+                "janela ${p.wsSample / 16000.0}-${p.weSample / 16000.0}s inteira (origem=${leitura.origin})",
+                leitura.audioCompleto,
+            )
+            assertEquals(0L, leitura.missingSamples)
+            if (p.weSample - p.wsSample == 32L * 16_000L) viu32 = true
+            s.onPassCompleted(p, decode("segmento"))
+        }
+        relogio.ms = 100_000L
+        s.requestStop(100_000L)
+        guard = 0
+        while (!s.isFinalApplied() && guard++ < 20) {
+            val p = s.onTick() ?: break
+            val leitura = s.readWindowPcmDetailed(p.wsSample, p.weSample, p.padSamples)
+            assertTrue("final inteira (origem=${leitura.origin})", leitura.audioCompleto)
+            assertEquals(0L, leitura.missingSamples)
+            s.onPassCompleted(p, decode("fim"))
+        }
+        assertTrue("o cenário precisa exercitar janela de 32 s", viu32)
+        assertEquals("0 amostras descobertas", 0L, s.uncoveredSamples())
+        val rec = s.finalize()
+        assertNotEquals(JobTerminalState.ERROR, rec.terminal)
     }
 
     @Test

@@ -19,6 +19,17 @@ data class LiveDecodeTelemetry(
     val decodersCpuCarregados: Boolean = false,
     val queueMs: Long? = null,
     val inferMs: Long? = null,
+    /** ASW5F §2.2 — detector de repetição abortou a janela (sem volta à CPU). */
+    val loopAbortado: Boolean = false,
+    val loopMotivo: String? = null,
+    val loopTokensDescartados: Int = 0,
+    /**
+     * ASW5F §2.2 — estouro do cache HTP (199) SEM loop detectado (texto
+     * legítimo longo): a volta para a CPU é mantida e contada à parte.
+     */
+    val voltasCpuLimiteSemLoop: Int = 0,
+    /** ASW5F §2.2 — a janela devolveu texto truncado (loop ou teto). */
+    val truncado: Boolean = false,
 )
 
 /**

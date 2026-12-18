@@ -79,9 +79,30 @@ class LiveRollingAudioBufferTest {
     }
 
     @Test
-    fun anelDescartadoReportaNaoCompletoENaoMascaraPerda() {
+    fun anelDescartadoEhLidoNoSpoolEJanelaAntigaFicaCompleta() {
+        // ASW5F §1: o que sai do anel de 1 s vai para o spool em arquivo; a
+        // janela antiga continua legível inteira (sem falso "PCM incompleto").
         val buffer = LiveRollingAudioBuffer(ringCapacityBytes = 32_000) // 1 s
-        buffer.writePcm16(ByteArray(64_000)) // 2 s: primeiros 32.000 B saíram
+        buffer.writePcm16(ByteArray(64_000)) // 2 s: 1 s saiu do anel para o spool
+        val velha = buffer.readWindow(0, 8_000)
+        assertTrue("janela antiga inteira via spool", velha.audioCompleto)
+        assertEquals(8_000, velha.deliveredSamples)
+        assertEquals("spool", velha.origin)
+        assertTrue(LivePcmWindowGate.usable(velha))
+        val cruzada = buffer.readWindow(12_000, 20_000)
+        assertTrue("janela que cruza anel+spool inteira", cruzada.audioCompleto)
+        assertEquals(8_000, cruzada.deliveredSamples)
+        assertEquals("anel+spool", cruzada.origin)
+    }
+
+    @Test
+    fun falhaDeIoNoSpoolReportaNaoCompletoEPerdaHonesta() {
+        // A perda honesta continua existindo para falha REAL de I/O: o gate
+        // recusa a janela parcial, conta amostras perdidas e nunca mascara.
+        val buffer = LiveRollingAudioBuffer(ringCapacityBytes = 32_000) // 1 s
+        buffer.historico.ioOk = false
+        buffer.writePcm16(ByteArray(64_000)) // 2 s: 1 s expulsa do anel, I/O falha
+        assertTrue(buffer.historico.lostSamples > 0L)
         val velha = buffer.readWindow(0, 8_000)
         assertFalse(velha.audioCompleto)
         assertTrue(velha.bytes.isEmpty())
@@ -96,25 +117,42 @@ class LiveRollingAudioBufferTest {
     }
 
     @Test
-    fun cadencia25sComAnelDe30sDetectaJanelaAntigaEParcial() {
+    fun cadencia25sJanelaDe32sDoLongoEntregueInteira() {
+        // ASW5F §1 — cenário Longo (cadência 2,5 s): janela de 32 s (maior que
+        // o anel de 30 s) lida inteira combinando anel+spool; 0 amostras
+        // faltantes. Mutante "só anel" = ioOk=false faz este teste falhar.
         val buffer = LiveRollingAudioBuffer()
         val bloco = 40_000 // 2,5 s
+        var janelas32 = 0
         for (i in 0 until 40) {
             buffer.writePcm16(ByteArray(bloco * 2))
             val capturado = (i + 1).toLong() * bloco
-            if (capturado >= 12L * 16_000L) {
-                val janela = buffer.readWindow(capturado - 12L * 16_000L, capturado)
-                assertTrue("janela recente tem de estar inteira no anel", janela.audioCompleto)
+            if (capturado >= 32L * 16_000L) {
+                val janela = buffer.readWindow(capturado - 32L * 16_000L, capturado)
+                assertTrue("janela de 32 s inteira na passada ${i + 1}: ${janela.origin}", janela.audioCompleto)
+                assertEquals(32L * 16_000L, janela.deliveredSamples)
+                assertEquals(0L, janela.missingSamples)
+                assertTrue(LivePcmWindowGate.usable(janela))
+                janelas32 += 1
             }
         }
-        val total = 40L * bloco // 100 s
-        val antiga = buffer.readWindow(0, 12L * 16_000L)
-        assertFalse(antiga.audioCompleto)
-        assertTrue(antiga.bytes.isEmpty())
-        val parcial = buffer.readWindow(total - 35L * 16_000L, total - 23L * 16_000L)
-        assertFalse(parcial.audioCompleto)
-        assertTrue(parcial.deliveredSamples in 1 until 12L * 16_000L)
-        assertTrue(parcial.missingSamples > 0L)
+        assertTrue("houve janelas de 32 s", janelas32 > 0)
+        // Memória medida (100 s escritos): o anel em RAM fica com 30 s
+        // (960.000 B) e o spool em ARQUIVO guarda os 70 s expulsos
+        // (1.120.000 amostras = 2.240.000 B), sem crescer o heap com o total.
+        assertEquals(480_000L, buffer.ring.occupancySamples())
+        assertEquals(960_000L, buffer.ring.occupancySamples() * Pcm.BYTES_PER_SAMPLE)
+        assertEquals(70L * 16_000L, buffer.historico.storedSamples)
+        assertEquals(2_240_000L, buffer.historico.storedSamples * Pcm.BYTES_PER_SAMPLE)
+        // Mutante: leitura só do anel (spool desligado) → a de 32 s fica parcial.
+        val soAnel = LiveRollingAudioBuffer()
+        soAnel.historico.ioOk = false
+        for (i in 0 until 40) soAnel.writePcm16(ByteArray(bloco * 2))
+        val total = 40L * bloco
+        val mutante = soAnel.readWindow(total - 32L * 16_000L, total)
+        assertFalse("mutante só-anel tem de falhar a janela de 32 s", mutante.audioCompleto)
+        assertTrue(mutante.missingSamples > 0L)
+        assertFalse(LivePcmWindowGate.usable(mutante))
     }
 
     @Test

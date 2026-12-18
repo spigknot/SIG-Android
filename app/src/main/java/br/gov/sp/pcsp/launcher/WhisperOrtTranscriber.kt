@@ -24,9 +24,17 @@ class WhisperOrtTranscriber(
     private val frontend: WhisperOrtFrontend = WhisperOrtFrontend(),
     private val hopSamples: Int = DEFAULT_HOP_SAMPLES,
     private val clock: () -> Long = { System.nanoTime() },
+    /**
+     * ASW5F §2.2 — `true` somente no caminho ao vivo: liga o teto dinâmico de
+     * tokens e o detector de repetição do decoder. O modo arquivo fica
+     * exatamente como antes (`false`).
+     */
+    private val aoVivo: Boolean = false,
 ) {
 
     private val generator = WhisperOrtGenerator(tokenizer, policy, clock)
+    private val loopAoVivo: WhisperOrtLiveLoopGuard? =
+        if (aoVivo) WhisperOrtLiveLoopGuard() else null
 
     /**
      * Transcreve [pcm] (16 kHz mono float) usando [backend].
@@ -111,7 +119,15 @@ class WhisperOrtTranscriber(
             val inicioFeatures = clock()
             val features = frontend.logMel(frontend.slice(pcm, janela))
             featuresMillis += (clock() - inicioFeatures) / 1_000_000
-            val generation = generator.generate(backend, features, isCancelled, onPartialText)
+            val geracao = generator.generate(
+                backend,
+                features,
+                isCancelled,
+                onPartialText,
+                liveLoop = loopAoVivo,
+                duracaoJanelaMs = usable * 1000L / WhisperOrtFrontend.SAMPLE_RATE,
+            )
+            val generation = geracao
             val retrieval = WhisperOrtSegments.retrieve(
                 tokens = generation.tokens,
                 noTimestampsTokenId = policy.config.noTimestampsTokenId,
@@ -144,6 +160,14 @@ class WhisperOrtTranscriber(
             }
             if (generation.stopReason == WhisperOrtStopReason.CANCELLED) {
                 return assemble(pcm, results, WhisperOrtOutcome.CANCELLED, texto, startedAt, featuresMillis, null)
+            }
+            // ASW5F §2.2 — loop do decoder abortado no teto de 4 repetições:
+            // devolve o texto até o início da repetição, PARCIAL/truncado, e
+            // encerra a janela sem chamar a CPU nem procurar outro seek.
+            if (generation.stopReason == WhisperOrtStopReason.LOOP_ABORTED) {
+                return assemble(
+                    pcm, results, WhisperOrtOutcome.PARTIAL, texto, startedAt, featuresMillis, null,
+                )
             }
             // Avanço: o seek é absoluto (segundos). Nunca para trás.
             val proximo = Math.round(retrieval.seekSeconds * WhisperOrtFrontend.SAMPLE_RATE).toInt()
@@ -196,8 +220,19 @@ class WhisperOrtTranscriber(
             val inicioFeatures = clock()
             val features = frontend.logMel(frontend.slice(pcm, janela))
             featuresMillis += (clock() - inicioFeatures) / 1_000_000
-            val generation = generator.generate(backend, features, isCancelled, onPartialText)
+            val generation = generator.generate(
+                backend,
+                features,
+                isCancelled,
+                onPartialText,
+                liveLoop = loopAoVivo,
+                duracaoJanelaMs = janela.usableSamples.toLong() * 1000L / WhisperOrtFrontend.SAMPLE_RATE,
+            )
             results += WhisperOrtWindowResult(janela, generation)
+            if (generation.stopReason == WhisperOrtStopReason.LOOP_ABORTED) {
+                val parcial = WhisperOrtTextMerge.mergeAll(results.map { it.generation.text })
+                return assemble(pcm, results, WhisperOrtOutcome.PARTIAL, parcial, startedAt, featuresMillis, null)
+            }
             if (generation.stopReason == WhisperOrtStopReason.CANCELLED) {
                 // Preserva o texto ja produzido: cancelar nao apaga fala.
                 val parcial = WhisperOrtTextMerge.mergeAll(results.map { it.generation.text })
@@ -237,6 +272,7 @@ class WhisperOrtTranscriber(
             finalError = "juncao devolveu texto vazio com fala produzida nas janelas"
             finalText = WhisperOrtTextMerge.mergeAll(results.map { it.generation.text })
         }
+        val loopAbort = results.firstNotNullOfOrNull { it.generation.loopAbort }
         return WhisperOrtTranscript(
             text = finalText,
             windows = results,
@@ -247,6 +283,9 @@ class WhisperOrtTranscriber(
             audioMillis = (pcm.size.toLong() * 1000) / WhisperOrtPcm.SAMPLE_RATE,
             plannedWindows = results.size,
             error = finalError,
+            loopAbortado = loopAbort != null,
+            loopMotivo = loopAbort?.motivo,
+            loopTokensDescartados = results.sumOf { it.generation.loopAbort?.descartados ?: 0 },
         )
     }
 
@@ -270,6 +309,10 @@ data class WhisperOrtTranscript(
     val audioMillis: Long = 0,
     val plannedWindows: Int = 0,
     val error: String? = null,
+    /** ASW5F §2.2 — o detector de loop abortou ao menos uma janela. */
+    val loopAbortado: Boolean = false,
+    val loopMotivo: String? = null,
+    val loopTokensDescartados: Int = 0,
 ) {
     /** RTF = tempo de parede / tempo de áudio. */
     val realTimeFactor: Double get() = if (audioMillis <= 0) 0.0 else totalMillis.toDouble() / audioMillis

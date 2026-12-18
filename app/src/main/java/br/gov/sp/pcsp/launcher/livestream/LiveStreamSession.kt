@@ -127,6 +127,14 @@ data class LiveStreamTrace(
     val tokensGerados: Int = 0,
     val tokensPrompt: Int = 0,
     val decodersCpuCarregados: Boolean = false,
+    /** ASW5F §2.2 — detector de loop abortou a janela (texto até a repetição). */
+    val loopAbortado: Boolean = false,
+    val loopMotivo: String? = null,
+    val loopTokensDescartados: Int = 0,
+    /** ASW5F §2.2 — estouro de cache (199) sem loop: volta à CPU contada à parte. */
+    val voltasCpuLimiteSemLoop: Int = 0,
+    /** ASW5F §2.2 — texto truncado (loop ou teto de tokens). */
+    val truncado: Boolean = false,
     /** ASW5E §2.2 — PCM pedido/entregue/origem/alinhamento da janela. */
     val pcmRead: LivePcmWindowRead? = null,
 ) {
@@ -164,6 +172,11 @@ data class LiveStreamTrace(
         o.put("tokens_gerados", tokensGerados)
         o.put("tokens_prompt", tokensPrompt)
         o.put("decoders_cpu_carregados", decodersCpuCarregados)
+        o.put("loop_abortado", loopAbortado)
+        o.put("loop_motivo", loopMotivo ?: org.json.JSONObject.NULL)
+        o.put("loop_tokens_descartados", loopTokensDescartados)
+        o.put("voltas_cpu_limite_sem_loop", voltasCpuLimiteSemLoop)
+        o.put("truncado", truncado)
         o.put("pcm_requested_bytes", pcmRead?.requestedBytes ?: org.json.JSONObject.NULL)
         o.put("pcm_delivered_bytes", pcmRead?.deliveredBytes ?: org.json.JSONObject.NULL)
         o.put("pcm_origin", pcmRead?.origin ?: org.json.JSONObject.NULL)
@@ -579,6 +592,7 @@ class LiveStreamSession(
         finalized = true
         inFlight = null
         finalPlan = null
+        buffer.closeHistory()
         val t = committer.cancel()
         return t
     }
@@ -784,6 +798,11 @@ class LiveStreamSession(
                 tokensGerados = telem?.tokensGerados ?: 0,
                 tokensPrompt = telem?.tokensPrompt ?: 0,
                 decodersCpuCarregados = telem?.decodersCpuCarregados ?: false,
+                loopAbortado = telem?.loopAbortado ?: false,
+                loopMotivo = telem?.loopMotivo,
+                loopTokensDescartados = telem?.loopTokensDescartados ?: 0,
+                voltasCpuLimiteSemLoop = telem?.voltasCpuLimiteSemLoop ?: 0,
+                truncado = telem?.truncado ?: false,
                 pcmRead = decode.pcmRead,
             )
         )
@@ -1007,6 +1026,11 @@ class LiveStreamSession(
                 tokensGerados = decode.telemetry?.tokensGerados ?: 0,
                 tokensPrompt = decode.telemetry?.tokensPrompt ?: 0,
                 decodersCpuCarregados = decode.telemetry?.decodersCpuCarregados ?: false,
+                loopAbortado = decode.telemetry?.loopAbortado ?: false,
+                loopMotivo = decode.telemetry?.loopMotivo,
+                loopTokensDescartados = decode.telemetry?.loopTokensDescartados ?: 0,
+                voltasCpuLimiteSemLoop = decode.telemetry?.voltasCpuLimiteSemLoop ?: 0,
+                truncado = decode.telemetry?.truncado ?: false,
                 pcmRead = decode.pcmRead,
             )
         )
@@ -1143,13 +1167,17 @@ class LiveStreamSession(
                 stopFinalReasonOk = p.reason == Reason.FINAL_STOP,
             )
         }
-        return committer.receipt(
+        val recibo = committer.receipt(
             clickToTerminalS = clickToTerminalS,
             finalPass = fp,
             inflight = inflightReceipt,
             coverageGaps = gaps,
             lostSamplesOverride = lost,
         )
+        // ASW5F §1 — o spool em arquivo é temporário da sessão: o recibo já
+        // foi composto com o que era necessário e o arquivo é removido.
+        buffer.closeHistory()
+        return recibo
     }
 
     /** Maior janela observada (diagnóstico de teto). */
