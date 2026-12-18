@@ -108,6 +108,19 @@ const val LIVE_THERMAL_HEADROOM_SWAP: Double = 0.85
 const val LIVE_THERMAL_HEADROOM_WARN: Double = 0.80
 
 /**
+ * ASW5H §2 — intervalo mínimo entre leituras do `PowerManager.getThermalHeadroom`.
+ *
+ * ASW5G: o laço ao vivo chamava `thermal()` a cada poll de ~50 ms (a decisão era
+ * tomada antes do teste de disparo). Só a passada 0 gravou headroom (0,5907);
+ * as 155 seguintes gravaram `headroom = null` com status 0 — a leitura virava
+ * `NaN`/indisponível sob chamadas repetidas, e o governador nunca viu 0,85
+ * (0 reajustes em 98,95 s). A sonda do lab, no MESMO aparelho, lia a 1 Hz e
+ * sempre obteve valor finito. Cache declarado: no máximo uma leitura a cada
+ * 1,1 s (o laço de passadas é ≥ 0,9 s; a decisão usa leitura com até ~1,1 s).
+ */
+const val LIVE_THERMAL_READ_MIN_INTERVAL_MS: Long = 1_100L
+
+/**
  * Limiar legado de throttling do Android (1,0 = sem folga). Mantido como
  * referência documental; a decisão do governador usa
  * [LIVE_THERMAL_HEADROOM_SWAP] (0,85) — ver ASW5B §2.5.

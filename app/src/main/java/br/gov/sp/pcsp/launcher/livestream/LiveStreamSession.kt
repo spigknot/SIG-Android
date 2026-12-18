@@ -157,6 +157,13 @@ data class LiveStreamTrace(
         o.put("completed_ms", completedMs)
         o.put("ws_ms", wsMs)
         o.put("we_ms", weMs)
+        // ASW5H — coordenadas em AMOSTRAS (a ms truncada desloca ≤15 amostras
+        // e muda a evidência/condições de borda no replay; o recibo antigo só
+        // tinha ms). Aditivo: consumidores antigos ignoram.
+        o.put("ws_sample", wsSample)
+        o.put("we_sample", weSample)
+        o.put("decode_end_sample", decodeEndSample)
+        o.put("trim_sample", result.trim ?: org.json.JSONObject.NULL)
         o.put("decode_end_ms", decodeEndSample / 16L)
         o.put("reason", reason.name)
         o.put("level", level)
@@ -249,6 +256,12 @@ class LiveStreamSession(
     val buffer: LiveRollingAudioBuffer = LiveRollingAudioBuffer(),
     /** Estimativa inicial do custo de decode (s) para o governador autopaced. */
     initialTdecHatS: Double = 0.55,
+    /**
+     * ASW5H §2 — intervalo mínimo entre leituras térmicas (segundos de relógio).
+     * Default de produção = [LIVE_THERMAL_READ_MIN_INTERVAL_MS]; 0 reproduz o
+     * mutante antigo (leitura a cada poll de ~50 ms → headroom NaN).
+     */
+    private val thermalReadIntervalMs: Long = LIVE_THERMAL_READ_MIN_INTERVAL_MS,
 ) {
     /** Relógio injetado (monotônico no aparelho; virtual no diferencial). */
     var clock: LiveStreamClock = LiveStreamClock { 0L }
@@ -319,11 +332,18 @@ class LiveStreamSession(
     /** Tentativas falhas na MESMA origem de janela (`schedWs`); zera ao avançar. */
     private var failedAttemptsAtWs: Int = 0
 
+    /** ASW5H §1 — geometria (`we`) da última falha em `schedWs`; a retentativa não a repete. */
+    private var failedWeAtWs: Long = -1L
+
     /** ASW5B §2.4 — perda medida no fechamento (o recibo não pode subdeclarar). */
     private var finalLostSamples: Long = 0L
 
     /** Histórico de decisões de cadência do governador (perfil × rota × térmica). */
     private var lastDecision: LiveCadenceDecision? = null
+
+    /** ASW5H §2 — cache da leitura térmica (≤ 1 leitura a cada 1,1 s). */
+    private var thermalCached: LiveThermalReading? = null
+    private var thermalCachedAtMs: Long = Long.MIN_VALUE
 
     // ------------------------- captura -------------------------
 
@@ -381,13 +401,35 @@ class LiveStreamSession(
         LiveStreamAgenda.G2 -> 1.75 to null
         LiveStreamAgenda.G3 -> 2.5 to null
         LiveStreamAgenda.PROFILE -> {
-            val reading = thermal()
+            val reading = cachedThermal()
             val adaptiveMs = Math.round(Governor.stepSeconds(tdecHatS) * 1000.0)
             val d = LiveStreamingGovernor.decide(profile, route, reading, adaptiveStepMs = adaptiveMs)
             lastDecision = d
             val stepS = if (d.adaptive) Governor.stepSeconds(tdecHatS) else d.stepMs / 1000.0
             stepS to d
         }
+    }
+
+    /**
+     * ASW5H §2 — leitura térmica com cache de [LIVE_THERMAL_READ_MIN_INTERVAL_MS].
+     *
+     * O `onTick` é chamado a cada ~50 ms; ler o `PowerManager` a cada poll fazia
+     * o headroom virar NaN depois da primeira leitura (ASW5G: 1/156 passadas
+     * com valor). O cache limita a frequência ao regime de 1 Hz que funcionou
+     * na sonda do lab e mantém a decisão do governador com leitura recente.
+     */
+    private fun cachedThermal(): LiveThermalReading {
+        val now = clock.nowMs()
+        val cached = thermalCached
+        if (cached != null && now >= thermalCachedAtMs &&
+            now - thermalCachedAtMs < thermalReadIntervalMs
+        ) {
+            return cached
+        }
+        val fresh = runCatching { thermal() }.getOrElse { LiveThermalReading.unavailable() }
+        thermalCached = fresh
+        thermalCachedAtMs = now
+        return fresh
     }
 
     /** Próxima passada, se houver. Chamar no instante `t` (o relógio injetado). */
@@ -429,19 +471,34 @@ class LiveStreamSession(
             val capRota = route.maxWindowMs
             val catchWinBase = minOf(32000L, 12000L + committer.state.ceilingDeferEpisode * 2000L)
             val catchWinMs = if (capRota != null && capRota > 0L) minOf(catchWinBase, capRota) else catchWinBase
-            val blkEnd = minOf(schedWs + catchWinMs * 16L, captured)
+            var blkEnd = minOf(schedWs + catchWinMs * 16L, captured)
+            if (failedAttemptsAtWs > 0) blkEnd = retryAlternative(schedWs, blkEnd)
+            if (blkEnd <= schedWs) return null
             plan = buildPlan(nowMs, schedWs, blkEnd, Reason.STREAMING, blkEnd, false, 0L,
                 capturedAtSchedule = captured, catchUp = true)
         } else {
             val capBase = if (committer.state.ceilingDeferEpisode > 0) 32000L else 16000L
             val capRota = route.maxWindowMs
             val capMs = if (capRota != null && capRota > 0L) minOf(capBase, capRota) else capBase
-            val we = if (captured - schedWs > capMs * 16L) minOf(captured, schedWs + capMs * 16L) else captured
-            if (we <= analysedEnd) return null
+            var we = if (captured - schedWs > capMs * 16L) minOf(captured, schedWs + capMs * 16L) else captured
+            if (failedAttemptsAtWs > 0) we = retryAlternative(schedWs, we)
+            if (we <= schedWs) return null
+            if (we <= analysedEnd && failedAttemptsAtWs <= 0) return null
             plan = buildPlan(nowMs, schedWs, we, Reason.STREAMING, we, false, 0L, capturedAtSchedule = captured)
         }
         inFlight = plan
         return plan
+    }
+
+    /**
+     * ASW5H §1 — geometria da retentativa: nunca o mesmo retângulo que falhou.
+     * Devolve [plannedWe] quando não há falha pendente na origem; senão a
+     * alternativa pré-registrada de [LiveRetryGeometry] (limitada ao planejado).
+     */
+    private fun retryAlternative(ws: Long, plannedWe: Long): Long {
+        if (failedAttemptsAtWs <= 0 || failedWeAtWs <= ws) return plannedWe
+        val alt = LiveRetryGeometry.alternative(ws, failedWeAtWs) ?: return plannedWe
+        return if (alt < plannedWe) alt else plannedWe
     }
 
     private fun scheduleFinal(nowMs: Long): LivePassPlan {
@@ -666,6 +723,7 @@ class LiveStreamSession(
         // ASW5B §2.4 — a janela foi aplicada: a contagem de retentativas da
         // origem zera (a próxima falha é de outra janela).
         failedAttemptsAtWs = 0
+        failedWeAtWs = -1L
         if (reused) {
             finalApplied = true
             finalPlan = plan
@@ -832,7 +890,10 @@ class LiveStreamSession(
         inFlight = null
         decodeFailures += 1
         decodeFailedSamples += maxOf(0L, plan.weSample - plan.wsSample) + plan.padSamples
-        failureList.add(failure.withGeometry(plan).withThermal(thermal()).copy(atMs = clock.nowMs()))
+        failureList.add(failure.withGeometry(plan).withThermal(cachedThermal()).copy(atMs = clock.nowMs()))
+        // ASW5H §1 — guarda a geometria que acabou de falhar: a retentativa na
+        // mesma origem precisa ser OUTRO retângulo (determinístico ≠ repetir).
+        failedWeAtWs = plan.weSample
         if (plan.reason == Reason.FINAL_STOP) {
             val isLast = plan.weSample >= finalAudioEndSample
             failedAttemptsAtWs += 1
@@ -841,6 +902,9 @@ class LiveStreamSession(
             // elo intermediário da final encadeada, esgotado o teto, o trecho
             // fica descoberto e a cadeia segue para o próximo elo (o último
             // ainda garante a final com pad).
+            // ASW5H §1 (declarado): a FINAL_STOP é o fecho obrigatório — mantém o
+            // orçamento de 2 tentativas e não muda geometria; depois disso aplica
+            // vazia com pad (o áudio fica em uncovered honesto).
             if (failedAttemptsAtWs >= MAX_DECODE_ATTEMPTS) {
                 uncoveredSamples += maxOf(0L, plan.weSample - plan.wsSample)
                 if (!isLast) {
@@ -848,12 +912,14 @@ class LiveStreamSession(
                     buffer.addAnalysed(plan.wsSample, plan.weSample)
                     schedWs = plan.weSample
                     failedAttemptsAtWs = 0
+                    failedWeAtWs = -1L
                     finalPlan = null
                     return LivePassOutcome(plan, null, applied = false, reusedInflight = false)
                 }
                 finalPlan = plan
                 finalApplied = true
                 failedAttemptsAtWs = 0
+                failedWeAtWs = -1L
                 val result = bridge.onDecode(
                     decode = LiveWindowDecode(),
                     wsSample = plan.wsSample,
@@ -873,13 +939,15 @@ class LiveStreamSession(
             return LivePassOutcome(plan, null, applied = false, reusedInflight = false)
         }
         failedAttemptsAtWs += 1
-        if (failedAttemptsAtWs >= MAX_DECODE_ATTEMPTS) {
+        val semAlternativa = LiveRetryGeometry.alternative(plan.wsSample, plan.weSample) == null
+        if (failedAttemptsAtWs >= MAX_DECODE_ATTEMPTS || semAlternativa) {
             // Teto de retentativa: o trecho fica descoberto e a agenda avança.
             uncoveredSamples += maxOf(0L, plan.weSample - plan.wsSample)
             analysedEnd = maxOf(analysedEnd, plan.weSample)
             buffer.addAnalysed(plan.wsSample, plan.weSample)
             schedWs = plan.weSample
             failedAttemptsAtWs = 0
+            failedWeAtWs = -1L
         }
         return LivePassOutcome(plan, null, applied = false, reusedInflight = false)
     }
@@ -945,7 +1013,11 @@ class LiveStreamSession(
         if (drainPending != null) return null
         val total = capturedSamples()
         if (drainWs >= total) return null
-        val blkEnd = minOf(drainWs + 12000L * 16L, total)
+        var blkEnd = minOf(drainWs + 12000L * 16L, total)
+        // ASW5H §1 — retentativa do dreno com geometria diferente (blocos
+        // STREAMING; o bloco final `FINAL_STOP` mantém o fecho obrigatório).
+        if (failedAttemptsAtWs > 0 && blkEnd < total) blkEnd = retryAlternative(drainWs, blkEnd)
+        if (blkEnd <= drainWs) return null
         val last = blkEnd >= total
         val plan = buildPlan(
             scheduledMs = drainInstantMs,
@@ -987,6 +1059,7 @@ class LiveStreamSession(
         analysedEnd = maxOf(analysedEnd, plan.weSample)
         buffer.addAnalysed(plan.wsSample, plan.weSample)
         failedAttemptsAtWs = 0
+        failedWeAtWs = -1L
         traceList.add(
             LiveStreamTrace(
                 seq = traceSeq++,
@@ -1079,17 +1152,20 @@ class LiveStreamSession(
         if (drainPending !== plan) return null
         decodeFailures += 1
         decodeFailedSamples += maxOf(0L, plan.weSample - plan.wsSample) + plan.padSamples
-        failureList.add(failure.withGeometry(plan).withThermal(thermal()).copy(atMs = clock.nowMs()))
+        failureList.add(failure.withGeometry(plan).withThermal(cachedThermal()).copy(atMs = clock.nowMs()))
+        failedWeAtWs = plan.weSample
         failedAttemptsAtWs += 1
-        if (failedAttemptsAtWs < MAX_DECODE_ATTEMPTS) {
+        val semAlternativa = LiveRetryGeometry.alternative(plan.wsSample, plan.weSample) == null
+        if (failedAttemptsAtWs < MAX_DECODE_ATTEMPTS && !semAlternativa) {
             // Libera o plano para o chamador pedir outro: o bloco seguinte cobre o
-            // MESMO trecho (drainWs não avança) com a janela de 12 s recalculada.
+            // MESMO trecho (drainWs não avança) com geometria DIFERENTE (ASW5H §1).
             drainPending = null
             return null
         }
         uncoveredSamples += maxOf(0L, plan.weSample - plan.wsSample)
         drainWs = plan.weSample
         failedAttemptsAtWs = 0
+        failedWeAtWs = -1L
         // `drainPending` continua apontando para o plano: o fecho é aplicado vazio.
         return completeDrain(plan, LiveWindowDecode())
     }

@@ -264,15 +264,21 @@ class WhisperOrtTranscriber(
     ): WhisperOrtTranscript {
         // Coerência: fala produzida e montagem vazia é falha de junção, não
         // "sem fala". Preserva o texto das janelas e marca ERROR.
+        // ASW5H §1: com o loop do decoder ABORTADO, o prefixo mantido pode não
+        // formar segmento (ex.: tokens [ts, ts, R] -> segmentos vazios, texto
+        // bruto "R"). Isso NÃO é falha de junção: o resultado é vazio com
+        // `loopAbortado`/`truncated=true` (PARCIAL), aplicado ao contrato como
+        // decode vazio que não confirma nada nem consome cobertura; a janela
+        // seguinte recobre o áudio.
+        val loopAbort = results.firstNotNullOfOrNull { it.generation.loopAbort }
         var finalOutcome = outcome
         var finalError = error
         var finalText = joinedText
-        if (finalText.isBlank() && results.any { it.generation.text.isNotBlank() }) {
+        if (finalText.isBlank() && loopAbort == null && results.any { it.generation.text.isNotBlank() }) {
             finalOutcome = WhisperOrtOutcome.ERROR
             finalError = "juncao devolveu texto vazio com fala produzida nas janelas"
             finalText = WhisperOrtTextMerge.mergeAll(results.map { it.generation.text })
         }
-        val loopAbort = results.firstNotNullOfOrNull { it.generation.loopAbort }
         return WhisperOrtTranscript(
             text = finalText,
             windows = results,
@@ -316,6 +322,12 @@ data class WhisperOrtTranscript(
 ) {
     /** RTF = tempo de parede / tempo de áudio. */
     val realTimeFactor: Double get() = if (audioMillis <= 0) 0.0 else totalMillis.toDouble() / audioMillis
+
+    /**
+     * ASW5H §1 — resultado vazio/parcial por loop abortado ou teto de tokens.
+     * `LOOP_ABORTED` sem segmento mantém `truncated=true` mesmo com texto vazio.
+     */
+    val truncated: Boolean get() = loopAbortado || stop == WhisperOrtStopReason.MAX_TOKENS
 }
 
 /** Terminal de uma transcrição ORT. */

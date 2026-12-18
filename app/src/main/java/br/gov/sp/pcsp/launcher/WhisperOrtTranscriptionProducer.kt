@@ -324,8 +324,7 @@ class WhisperOrtTranscriptionProducer(
                     loopAbortado = transcript.loopAbortado,
                     loopMotivo = transcript.loopMotivo,
                     loopTokensDescartados = transcript.loopTokensDescartados,
-                    truncado = transcript.loopAbortado ||
-                        transcript.stop == WhisperOrtStopReason.MAX_TOKENS,
+                    truncado = transcript.truncated,
                 )
                 Outcome.Done(
                     transcript = transcript,

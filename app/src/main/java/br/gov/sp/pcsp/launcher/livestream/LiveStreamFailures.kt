@@ -189,3 +189,34 @@ object LiveDecodePhase {
  * retentando para sempre, e o `Parar` sempre emite a `FINAL_STOP`.
  */
 const val MAX_DECODE_ATTEMPTS: Int = 2
+
+/**
+ * ASW5H §1 — retentativa com OUTRA geometria, pré-registrada.
+ *
+ * Falha de decode determinística (mesma janela, mesma entrada) devolve o mesmo
+ * resultado: repetir o mesmo retângulo `[ws, we)` só queima a tentativa. A
+ * regra declarada é:
+ * 1. `we` **recuado 1 000 ms** em relação à janela que falhou;
+ * 2. se a janela não comporta o recuo (`we - ws < 1,5 s`), **divide ao meio**
+ *    (mínimo prático de 500 ms; janelas menores que 1 s são raras e só no
+ *    fecho);
+ * 3. janela degenerada (≤ 1 amostra) não tem geometria alternativa (`null`) e
+ *    o chamador esgota a tentativa.
+ *
+ * O retorno é sempre estritamente menor que [failedWe] e maior que [ws].
+ */
+object LiveRetryGeometry {
+    const val BACKOFF_MS: Long = 1000L
+    const val MIN_WINDOW_MS: Long = 500L
+    const val BACKOFF_SAMPLES: Long = BACKOFF_MS * 16L
+    const val MIN_WINDOW_SAMPLES: Long = MIN_WINDOW_MS * 16L
+
+    fun alternative(ws: Long, failedWe: Long): Long? {
+        val len = failedWe - ws
+        if (len <= 1L) return null
+        val back = failedWe - BACKOFF_SAMPLES
+        if (back - ws >= MIN_WINDOW_SAMPLES) return back
+        if (len >= 2L * MIN_WINDOW_SAMPLES) return ws + len / 2
+        return ws + len / 2
+    }
+}

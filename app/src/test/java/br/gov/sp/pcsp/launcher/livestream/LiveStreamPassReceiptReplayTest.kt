@@ -285,8 +285,11 @@ class LiveStreamPassReceiptReplayTest {
 
         for (r in receipts) {
             val p = r.optInt("pass", r.optInt("window_index", -1))
-            val ws = r.optLong("ws_ms", 0) * 16L
-            val we = r.optLong("we_ms", 0) * 16L
+            // ASW5H — recibo novo grava a amostra exata (`ws_sample`/`we_sample`);
+            // o recibo ASW5G só tinha ms (chão): perde ≤15 amostras por fronteira e
+            // muda evidência/condição de borda. Prefere a amostra quando existe.
+            val ws = if (r.has("ws_sample")) r.optLong("ws_sample") else r.optLong("ws_ms", 0) * 16L
+            val we = if (r.has("we_sample")) r.optLong("we_sample") else r.optLong("we_ms", 0) * 16L
             val reused = reusedInflight(passEvents, p)
             val razao = if (reused) Reason.FINAL_STOP else when (r.optString("reason", "STREAMING")) {
                 "FINAL_STOP" -> Reason.FINAL_STOP
@@ -338,7 +341,8 @@ class LiveStreamPassReceiptReplayTest {
                 evidence = ev,
                 evidenceAbs = evAbs,
                 declaredLevel = cell.optString("level", "SEGMENT"),
-                decodeEndSample = r.optLong("decode_end_ms", r.optLong("we_ms", 0)) * 16L,
+                decodeEndSample = if (r.has("decode_end_sample")) r.optLong("decode_end_sample")
+                    else r.optLong("decode_end_ms", r.optLong("we_ms", 0)) * 16L,
                 decodeHadPad = pad,
                 mutant = Mutant.NONE,
                 wordTimes = emptyList(),
@@ -352,7 +356,12 @@ class LiveStreamPassReceiptReplayTest {
             if (res.partial != r.optBoolean("partial", !res.partial)) divs.add(Div(p, "partial", res.partial, r.optBoolean("partial", false)))
             val appTrim: Any? = if (r.isNull("trim_ms")) null else r.optDouble("trim_ms", -1.0)
             val refTrim: Any? = res.trim?.let { it / 16L }
-            if ((refTrim as Long?)?.toDouble() != (appTrim as Double?)) {
+            val trimOk = if (r.has("trim_sample") && !r.isNull("trim_sample")) {
+                res.trim == r.optLong("trim_sample")
+            } else {
+                (refTrim as Long?)?.toDouble() == (appTrim as Double?)
+            }
+            if (!trimOk) {
                 divs.add(Div(p, "trim_ms", refTrim, appTrim))
             }
             if (res.committedText != r.optString("committed_text", "")) divs.add(Div(p, "committed_text", res.committedText, r.optString("committed_text", "")))
@@ -462,6 +471,37 @@ class LiveStreamPassReceiptReplayTest {
                 )
                 explicado = true
             }
+        }
+        // ASW5H — o recibo ASW5G só guardava ms (`samples/16` truncado). Onde o
+        // `pcm_requested_bytes` denuncia que a amostra real não era múltipla de
+        // 16 (ex.: passada 73 do Longo: 118.894 amostras vs 118.896 de ws_ms..we_ms),
+        // o replay antigo deslocava a janela em ≤15 amostras e mudava a
+        // evidência/condição de borda; todas as divergências caem depois da
+        // primeira passada desalinhada. Recibos ASW5H trazem `ws_sample` etc.
+        val desalinhadas = receipts.mapNotNull { r ->
+            val req = r.optLong("pcm_requested_bytes", -1L)
+            if (req <= 0L) null else {
+                val pedidas = req / 2L - r.optLong("pad_samples", 0L)
+                val spanMs = (r.optLong("we_ms", 0L) - r.optLong("ws_ms", 0L)) * 16L
+                if (pedidas != spanMs) r.optInt("pass", r.optInt("window_index", -1)) else null
+            }
+        }.sorted()
+        val primeiraDesalinhada = desalinhadas.firstOrNull()
+        if (!explicado && divs.isNotEmpty() && primeiraDesalinhada != null &&
+            passesDiv.all { it.pass >= primeiraDesalinhada }
+        ) {
+            val campos = divs.joinToString(", ") {
+                (if (it.pass >= 0) "p${it.pass}." else "terminal.") + it.field
+            }
+            explicacoes.add(
+                "truncamento_ms_recibo_ASW5G: as coordenadas do recibo antigo (ws_ms/we_ms) " +
+                    "são amostra/16 truncado; pcm_requested_bytes prova o desvio de amostras " +
+                    "(desalinhadas=${desalinhadas.take(12)} total=${desalinhadas.size}); " +
+                    "o recibo ASW5H grava ws_sample/we_sample/decode_end_sample/trim_sample " +
+                    "e o replay os prefere; campos divergentes por artefato de instrumento, " +
+                    "não do contrato: $campos"
+            )
+            explicado = true
         }
         val out = JSONObject()
         out.put("id", id)

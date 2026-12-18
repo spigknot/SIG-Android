@@ -3,6 +3,7 @@ package br.gov.sp.pcsp.launcher.livestream
 import br.gov.sp.pcsp.launcher.JobTerminalState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -97,12 +98,14 @@ class LiveDecodeFailurePolicyTest {
         assertEquals(1, s.decodeFailureCount())
         assertEquals("falha não é perda imediata", 0L, s.uncoveredSamples())
 
-        // 3ª janela (retentativa): mesma origem (ws preservado) e mais áudio.
+        // 3ª janela (retentativa): mesma origem (ws preservado), mas OUTRA
+        // geometria (ASW5H §1: retentativa determinística não repete o retângulo).
         s.writePcm16(pcmBytes(20000)) // até 3,75 s
         relogio.ms = 3750L
         val p3 = s.onTick()!!
         assertEquals("a janela recomeça onde falhou", p2.wsSample, p3.wsSample)
-        assertTrue("a retentativa cobre o trecho que falhou", p3.weSample > p2.weSample)
+        assertNotEquals("a retentativa usa outra geometria", p2.weSample, p3.weSample)
+        assertTrue("a retentativa é uma janela válida e menor (recuo de 1 s)", p3.weSample < p2.weSample)
         assertTrue(s.onPassCompleted(p3, decode("bom", "dia"))!!.applied)
 
         // Parar + final.
@@ -145,6 +148,7 @@ class LiveDecodeFailurePolicyTest {
         relogio.ms = 2000L
         val p1b = s.onTick()!!
         assertEquals("retentativa na MESMA origem", p1.wsSample, p1b.wsSample)
+        assertNotEquals("ASW5H §1 — retentativa em OUTRA geometria", p1.weSample, p1b.weSample)
         val out2 = s.onPassFailed(p1b, falha(tipo = "IllegalStateException"))
         assertFalse(out2!!.applied)
         assertTrue("o trecho falhado fica sem cobertura", s.uncoveredSamples() > 0L)
@@ -166,6 +170,100 @@ class LiveDecodeFailurePolicyTest {
         assertEquals("perda irrecuperável é ERROR", JobTerminalState.ERROR, recibo.terminal)
         assertTrue(recibo.lostSamples > 0L)
         assertEquals("FINAL_STOP presente mesmo após falhas", Reason.FINAL_STOP.name, recibo.finalPassReason)
+    }
+
+    /**
+     * ASW5H §1 — vermelho (antes): a sequência 111–113 do Longo (loop abortado
+     * com prefixo sem segmento → `juncao devolveu texto vazio` → 2 falhas
+     * `LiveChunkResult.Failed` → `uncovered=256000` e terminal `ERROR`).
+     * Verde: o loop abortado sem segmento chega como decode VAZIO truncado e é
+     * aplicado ao contrato (não confirma nada, não vira falha); a janela
+     * seguinte recobre o áudio; 0 descoberto e terminal sem `ERROR`.
+     * Mutante: retentativa na mesma janela falhada é rejeitada (assert de
+     * geometria diferente no teste acima e aqui).
+     */
+    @Test
+    fun sequenciaLongo111a113ViraDecodeVazioComCoberturaSemError() {
+        val relogio = Relogio(0L)
+        val s = LiveStreamSession(
+            generation = 1,
+            profile = LiveCadenceProfile.LONG,
+            route = LiveRouteCost(900L, "R1"),
+            agenda = LiveStreamAgenda.G3,
+            level = "SEGMENT",
+            tailPadMs = 300L,
+            initialTdecHatS = 0.55,
+        )
+        s.attach(relogio) { LiveThermalReading.unavailable() }
+        val loopTelem = LiveDecodeTelemetry(
+            loopAbortado = true, loopMotivo = "ngrama_2x4", loopTokensDescartados = 8, truncado = true,
+        )
+        fun vazio() = LiveWindowDecode(telemetry = loopTelem)
+
+        // 111: loop abortado que ainda forma segmento ("R").
+        s.writePcm16(pcmBytes(40_000))
+        relogio.ms = 2_500L
+        val p111 = s.onTick()!!
+        assertEquals(0L, p111.wsSample)
+        val d111 = LiveWindowDecode(
+            words = listOf("R"),
+            segments = listOf(SegmentTime("R", 0.0, 14_563.0)),
+            wordTimes = emptyList(),
+            telemetry = loopTelem,
+        )
+        assertTrue(s.onPassCompleted(p111, d111)!!.applied)
+        assertEquals(0, s.decodeFailureCount())
+
+        // 112: loop abortado SEM segmento → decode vazio truncado aplicado (não Failed).
+        s.writePcm16(pcmBytes(40_000))
+        relogio.ms = 5_000L
+        val p112 = s.onTick()!!
+        val out112 = s.onPassCompleted(p112, vazio())
+        assertTrue("decode vazio é aplicado, não vira ERROR", out112!!.applied)
+        assertEquals("não conta falha de decode", 0, s.decodeFailureCount())
+        assertEquals(0L, s.uncoveredSamples())
+
+        // 113: mesma família (determinística) continua decode vazio aplicado.
+        s.writePcm16(pcmBytes(40_000))
+        relogio.ms = 7_500L
+        val p113 = s.onTick()!!
+        assertTrue(s.onPassCompleted(p113, vazio())!!.applied)
+        assertEquals(0, s.decodeFailureCount())
+        assertEquals(0L, s.uncoveredSamples())
+
+        // Janela seguinte recobre o áudio com fala e o contrato confirma.
+        s.writePcm16(pcmBytes(40_000))
+        relogio.ms = 10_000L
+        val pRec = s.onTick()!!
+        val dRec = LiveWindowDecode(
+            words = listOf("recuperado", "texto"),
+            segments = listOf(SegmentTime("recuperado texto", 0.0, 6_000.0)),
+            wordTimes = emptyList(),
+        )
+        assertTrue(s.onPassCompleted(pRec, dRec)!!.applied)
+        assertEquals("cobertura zerada", 0L, s.uncoveredSamples())
+
+        // Parar + final honesto (sem ERROR).
+        s.requestStop(10_000L)
+        val pf = s.onTick()!!
+        assertEquals(Reason.FINAL_STOP, pf.reason)
+        relogio.ms = 10_300L
+        assertTrue(s.onPassCompleted(pf, decode("fim"))!!.applied)
+        val recibo = s.finalize()
+        assertNotEquals(JobTerminalState.ERROR, recibo.terminal)
+        assertEquals(0L, recibo.lostSamples)
+        assertEquals(0L, s.uncoveredSamples())
+        assertEquals("nenhuma falha por junção vazia", 0, s.decodeFailureCount())
+        assertTrue("loop abortado ficou registrado no traço", s.traces.any { it.loopAbortado && it.truncado })
+    }
+
+    /** ASW5H §1 — a alternativa nunca é o mesmo retângulo; janela pequena divide ao meio. */
+    @Test
+    fun retentativaPorGeometriaNuncaRepeteOMesmoRetangulo() {
+        assertEquals(16_000L, LiveRetryGeometry.alternative(0L, 32_000L)) // recua 1 s
+        assertEquals(5_000L, LiveRetryGeometry.alternative(0L, 10_000L)) // <1,5 s: divide ao meio
+        assertEquals(null, LiveRetryGeometry.alternative(100L, 101L)) // degenerada: sem alternativa
+        assertTrue(LiveRetryGeometry.alternative(0L, 10_000L) != 10_000L)
     }
 
     /**
