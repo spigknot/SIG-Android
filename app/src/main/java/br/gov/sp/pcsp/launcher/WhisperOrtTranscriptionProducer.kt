@@ -1,5 +1,6 @@
 package br.gov.sp.pcsp.launcher
 
+import br.gov.sp.pcsp.launcher.livestream.LiveDecodeTelemetry
 import java.io.File
 
 /**
@@ -89,6 +90,8 @@ class WhisperOrtTranscriptionProducer(
             val replay: String? = null,
             /** Identidade NPU do pedido (vazia na CPU pura). */
             val identidadeNpu: String = "",
+            /** ASW5E §2.1 — contadores/tempos da janela (fila e inferência separadas). */
+            val telemetria: LiveDecodeTelemetry? = null,
         ) : Outcome()
 
         /**
@@ -216,6 +219,7 @@ class WhisperOrtTranscriptionProducer(
         request: Request,
         rota: String,
     ): Outcome {
+        val inicioFila = clock()
         val chave = WhisperOrtSessionCache.keyFor(
             identity = pacote.identity,
             packageVersion = pacote.versionKey,
@@ -295,11 +299,16 @@ class WhisperOrtTranscriptionProducer(
                     request.policy,
                     WhisperOrtFrontend(WhisperOrtModelCatalog.filtrosMelOuDefault(pacote.identity.model)),
                 )
+                val inicioInferencia = clock()
+                val filaMs = maxOf(0L, (inicioInferencia - inicioFila) / 1_000_000L)
                 val transcript = transcriber.transcribe(lease.backend, request.pcm, request.isCancelled, request.onPartialText)
+                val inferMs = maxOf(0L, (clock() - inicioInferencia) / 1_000_000L)
                 val efetiva = lease.backend.rota
                 if (WhisperOrtHtpAdmissao.isHtp(efetiva) && zerarFalhasPermitido(transcript, request)) {
                     aoSucessoHtp(request.identidadeNpu)
                 }
+                val baseTelemetria = lease.backend.telemetriaJanela
+                    ?: LiveDecodeTelemetry()
                 Outcome.Done(
                     transcript = transcript,
                     cacheHit = hit,
@@ -308,6 +317,7 @@ class WhisperOrtTranscriptionProducer(
                     attempt = request.attempt,
                     rotaEfetiva = efetiva,
                     identidadeNpu = if (WhisperOrtHtpAdmissao.isHtp(efetiva)) request.identidadeNpu else "",
+                    telemetria = baseTelemetria.copy(queueMs = filaMs, inferMs = inferMs),
                 )
             } finally {
                 cache.endCompute(lease)

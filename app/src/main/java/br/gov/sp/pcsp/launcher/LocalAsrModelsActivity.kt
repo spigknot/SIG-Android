@@ -6,6 +6,7 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.StatFs
 import android.view.Gravity
@@ -99,16 +100,31 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                 ?.filter { it.valid && it.finishMs > 0.0 } ?: emptyList()
             pontos.minByOrNull { it.finishMs }
         }.getOrNull()
-        val hardware = runCatching {
-            getSharedPreferences("whisper", MODE_PRIVATE).getString("ort_hardware", null)
-        }.getOrNull() ?: runCatching {
-            val stream = LocalAsrSettings.readStateRaw().streamId
-            if (stream.contains("npu", ignoreCase = true)) "NPU" else null
-        }.getOrNull()
-        val modelLabel = runCatching { WhisperLabSeams.requestedModelLabel() }.getOrNull()
-        return br.gov.sp.pcsp.launcher.livestream.LiveRouteReferenceCost.resolve(
+        val prefs = getSharedPreferences("whisper", MODE_PRIVATE)
+        // ASW5E §2.5 — seleção REAL do produto, não o estado do laboratório:
+        // modelo escolhido na Activity do Whisper, hardware salvo pelo
+        // WhisperSelectors e rota efetiva (admissão + pacote verificado/float).
+        val modelLabel = prefs.getString(WhisperSelectors.PREF_SELECTED_MODEL, null)
+        val saved = WhisperSelectors.Hardware.fromPreference(
+            prefs.getString(WhisperSelectors.PREF_ORT_HARDWARE, null)
+        )
+        val admitted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            WhisperOrtHtpAdmissao.socDe(Build.SOC_MODEL)?.habilitado == true &&
+            WhisperOrtHtpAdmissao.fabricanteAdmitido(Build.SOC_MANUFACTURER)
+        val turboVerificado = if (QairtDependencyManager.isInstalled(this)) {
+            val check = runCatching { WhisperOrtNpuPacote.conferenciaRapida(this) }.getOrNull()
+            if (check is WhisperOrtNpuPacote.Conferencia.Ok) {
+                if (check.manifesto.pontaAPonta) 3 else 2
+            } else 0
+        } else 0
+        val catalogo = WhisperSelectors.catalogModelForLabel(modelLabel)
+        val floatPronto = runCatching { WhisperNpuFloatPacotes.prontoRapido(this, catalogo) }.getOrDefault(false)
+        return WhisperSelectors.cadenceRouteCost(
             modelLabel = modelLabel,
-            hardware = hardware,
+            savedHardware = saved,
+            admitted = admitted,
+            turboVerificado = turboVerificado,
+            floatPronto = floatPronto,
             benchmarkMs = bench?.finishMs?.toLong(),
             benchmarkSource = bench?.let { "${it.modelId}" },
         )

@@ -95,11 +95,14 @@ object LiveRouteReferenceCost {
 
     /** Hardware que caracteriza a NPU/HTP nas labels do seletor (inclui "NPU W8A16"). */
     private fun isHybrid(h: String): Boolean =
-        h.contains("hybrid") || h.contains("→") || h.contains("->") || h.contains("htp-cpu") ||
-            h.contains("npu-cpu") || h.contains("npu→cpu")
+        h.lowercase().contains("hybrid") || h.contains("→") || h.contains("->") ||
+            h.lowercase().contains("htp-cpu") || h.lowercase().contains("npu-cpu") ||
+            h.lowercase().contains("npu→cpu")
 
-    private fun isPureNpu(h: String): Boolean =
-        !isHybrid(h) && (h.contains("npu") || h.contains("htp") || h.contains("qnn") || h.contains("w8a16"))
+    private fun isPureNpu(h: String): Boolean {
+        val v = h.lowercase()
+        return !isHybrid(v) && (v.contains("npu") || v.contains("htp") || v.contains("qnn") || v.contains("w8a16"))
+    }
 
     /**
      * Modelo normalizado. Os rótulos do seletor são `v3Turbo`/`small`; o
@@ -141,7 +144,20 @@ object LiveRouteReferenceCost {
     fun reference(modelLabel: String?, hardware: String?): LiveRouteCost {
         val e = entryFor(modelLabel, hardware) ?: return LiveRouteCost(0L, "NAO_MEDIDO")
         val kind = if (e.partial) "referência parcial" else "referência"
-        return LiveRouteCost(e.decodeMsPerWindow, "$kind ${e.origin} (tabela $VERSION)")
+        return LiveRouteCost(e.decodeMsPerWindow, "$kind ${e.origin} (tabela $VERSION)", capMsFor(e, hardware))
+    }
+
+    /**
+     * ASW5E §2.1 — teto de janela da rota HTP medida em 12 s. Só as rotas
+     * puras de NPU (R1/turbo e small NPU) herdam o teto; híbrido/CPU mantêm
+     * os parâmetros atuais.
+     */
+    private fun capMsFor(entry: Entry, hardware: String?): Long? =
+        if (isPureNpu(hardware.orEmpty())) entry.windowSeconds * 1000L else null
+
+    private fun capMsFor(modelLabel: String?, hardware: String?): Long? {
+        val e = entryFor(modelLabel, hardware) ?: return null
+        return capMsFor(e, hardware)
     }
 
     /**
@@ -157,10 +173,11 @@ object LiveRouteReferenceCost {
         benchmarkMs: Long? = null,
         benchmarkSource: String? = null,
     ): LiveRouteCost {
+        val cap = capMsFor(modelLabel, hardware)
         if (benchmarkMs != null && benchmarkMs > 0L) {
             val src = benchmarkSource?.takeIf { it.isNotBlank() } ?: "streaming persistido"
-            return LiveRouteCost(benchmarkMs, "benchmark $src")
+            return LiveRouteCost(benchmarkMs, "benchmark $src", cap)
         }
-        return reference(modelLabel, hardware)
+        return reference(modelLabel, hardware).copy(maxWindowMs = cap)
     }
 }

@@ -1,5 +1,7 @@
 package br.gov.sp.pcsp.launcher
 
+import br.gov.sp.pcsp.launcher.livestream.LiveDecodeTelemetry
+
 /**
  * R115 §T02 — ROTA HTP DE PONTA A PONTA do produto (desenho **Q′** da R114).
  *
@@ -97,6 +99,24 @@ internal class WhisperOrtHtpLoopBackend(
     var motivoVoltaCpu: String? = null
         private set
 
+    // ASW5E §2.1 — contadores POR JANELA (o recibo por passada lê este delta;
+    // os contadores cumulativos acima continuam para os testes existentes).
+    private var voltasCpuJanela: Int = 0
+    private var passosCpuJanela: Int = 0
+    private var passosHtpJanela: Int = 0
+    private var tokensPromptJanela: Int = 0
+
+    override val telemetriaJanela: LiveDecodeTelemetry
+        get() = LiveDecodeTelemetry(
+            voltasCpu = voltasCpuJanela,
+            passosCpu = passosCpuJanela,
+            passosHtp = passosHtpJanela,
+            motivoVoltaCpu = motivoVoltaCpu,
+            tokensGerados = tokensGerados.size,
+            tokensPrompt = tokensPromptJanela,
+            decodersCpuCarregados = decodersCpuCarregados(),
+        )
+
     fun decodersCpuCarregados(): Boolean = decodersCpuLazy.isInitialized()
 
     /** `direto`/`copia` — diagnóstico da realimentação do decoder HTP. */
@@ -143,6 +163,10 @@ internal class WhisperOrtHtpLoopBackend(
         modoCpu = false
         motivoVoltaCpu = null
         posicao = 0
+        voltasCpuJanela = 0
+        passosCpuJanela = 0
+        passosHtpJanela = 0
+        tokensPromptJanela = 0
 
         val bytes = codigos ?: WhisperOrtHtpContrato.ocultoParaBytes(hidden)
         val inicio = relogio()
@@ -170,6 +194,7 @@ internal class WhisperOrtHtpLoopBackend(
         if (modoCpu) {
             tokensGerados.add(token)
             passosCpu += 1
+            passosCpuJanela += 1
             return decodersCpuLazy.value.step(token)
         }
         if (!WhisperOrtHtpContrato.cabeNaJanela(posicao) || posicao >= limiteHtp) {
@@ -200,7 +225,13 @@ internal class WhisperOrtHtpLoopBackend(
         }
         nsPassos += relogio() - inicio
         posicao += 1
-        if (prompt) tokensPrompt += 1 else passosHtp += 1
+        if (prompt) {
+            tokensPrompt += 1
+            tokensPromptJanela += 1
+        } else {
+            passosHtp += 1
+            passosHtpJanela += 1
+        }
         val inicioLogits = relogio()
         val logits = try {
             WhisperOrtHtpContrato.logitsParaFloat(bytes)
@@ -224,13 +255,19 @@ internal class WhisperOrtHtpLoopBackend(
     private fun voltarParaCpu(token: Int): FloatArray {
         modoCpu = true
         voltasCpu += 1
+        voltasCpuJanela += 1
         val hidden = requireNotNull(hiddenJanela) { "janela sem hidden" }
         val prompt = requireNotNull(promptJanela) { "janela sem prompt" }
         val cpu = decodersCpuLazy.value
         cpu.start(hidden, prompt)
-        for (anterior in tokensGerados) cpu.step(anterior)
+        for (anterior in tokensGerados) {
+            cpu.step(anterior)
+            passosCpu += 1
+            passosCpuJanela += 1
+        }
         tokensGerados.add(token)
         passosCpu += 1
+        passosCpuJanela += 1
         return cpu.step(token)
     }
 

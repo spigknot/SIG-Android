@@ -1,5 +1,8 @@
 package br.gov.sp.pcsp.launcher
 
+import br.gov.sp.pcsp.launcher.livestream.LiveRouteCost
+import br.gov.sp.pcsp.launcher.livestream.LiveRouteReferenceCost
+
 /** Preferências e disponibilidade dos seletores de motor e hardware do Whisper. */
 internal object WhisperSelectors {
     enum class Hardware(val label: String, val route: String) {
@@ -162,6 +165,55 @@ internal object WhisperSelectors {
 
     /** Ordem do padrão sem escolha salva: a melhor rota pronta primeiro. */
     private val PADRAO_SEM_ESCOLHA = listOf(Hardware.NPU, Hardware.HYBRID, Hardware.CPU)
+
+    /** Chaves de preferência do produto (`whisper`) compartilhadas com a tela de perfis. */
+    const val PREF_ORT_HARDWARE = "ort_hardware"
+    const val PREF_SELECTED_MODEL = "selected_model"
+
+    /** Converte o rótulo do botão/modelo do produto no id do catálogo ORT. */
+    fun catalogModelForLabel(label: String?): String? {
+        val v = label?.trim()?.lowercase() ?: return null
+        return when {
+            v.isEmpty() -> null
+            v == "v3turbo" || v.contains("large-v3-turbo") || v.contains("largev3turbo") -> MODELO_TURBO
+            v == "small" || v == "whisper-small" -> "whisper-small"
+            v == "base" || v == "whisper-base" -> "whisper-base"
+            v == "tiny" || v == "whisper-tiny" -> "whisper-tiny"
+            else -> label?.trim()
+        }
+    }
+
+    /**
+     * ASW5E §2.5 — custo da rota para a TELA DE PERFIS a partir da seleção real
+     * do produto: modelo selecionado (preferência `selected_model`), hardware
+     * salvo (`ort_hardware`), admissão da NPU e pacote efetivo. O hardware
+     * efetivo é o mesmo do despacho ([effectiveParaModelo]); nada aqui lê o
+     * estado do laboratório.
+     */
+    fun cadenceRouteCost(
+        modelLabel: String?,
+        savedHardware: Hardware?,
+        admitted: Boolean,
+        turboVerificado: Int,
+        floatPronto: Boolean,
+        benchmarkMs: Long? = null,
+        benchmarkSource: String? = null,
+    ): LiveRouteCost {
+        val catalogo = catalogModelForLabel(modelLabel)
+        val hardware = effectiveParaModelo(
+            saved = savedHardware,
+            admitted = admitted,
+            modeloEfetivo = catalogo,
+            verifiedVersion = turboVerificado,
+            floatPronto = floatPronto,
+        )
+        return LiveRouteReferenceCost.resolve(
+            modelLabel = modelLabel,
+            hardware = hardware.label,
+            benchmarkMs = benchmarkMs,
+            benchmarkSource = benchmarkSource,
+        )
+    }
 
     /**
      * Rótulo do turbo no catálogo ORT. O `WhisperSelectors` é puro (sem

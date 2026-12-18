@@ -1,6 +1,45 @@
 package br.gov.sp.pcsp.launcher.livestream
 
 /**
+ * ASW5E §2.2 — leitura de uma janela PCM com o que foi pedido, o que foi
+ * entregue e a origem. O anel é a única origem de bytes (o spool é
+ * contabilidade de excedente e não guarda cópia); [audioCompleto] é falso
+ * quando o início pedido já saiu do anel ou o fim ainda não foi capturado.
+ */
+data class LivePcmWindowRead(
+    val bytes: ByteArray,
+    val requestedBytes: Long,
+    val deliveredBytes: Long,
+    val requestedSamples: Long,
+    val deliveredSamples: Long,
+    val padSamples: Long,
+    val origin: String,
+    val alignment: String,
+    val audioCompleto: Boolean,
+    val retainedFromSample: Long,
+    val retainedToSample: Long,
+) {
+    val missingSamples: Long get() = maxOf(0L, requestedSamples - deliveredSamples)
+    val missingBytes: Long get() = maxOf(0L, requestedBytes - deliveredBytes)
+}
+
+/**
+ * ASW5E §2.2 — porta do PCM para o decodificador. Janela não inteiramente
+ * retida, vazia ou com alinhamento ímpar é **recusada antes do motor**: antes,
+ * o ORT recebia o trecho curto e lançava "PCM16 mono incompleto" (ou pior,
+ * decodificava PCM parcial silenciosamente). A mensagem carrega pedido,
+ * entregue, origem, alinhamento e amostras faltantes.
+ */
+object LivePcmWindowGate {
+    fun usable(read: LivePcmWindowRead): Boolean =
+        read.audioCompleto && read.bytes.isNotEmpty() && read.alignment == "par"
+
+    fun failureMessage(read: LivePcmWindowRead): String =
+        "janela PCM indisponivel: pedido=${read.requestedBytes}B entregue=${read.deliveredBytes}B " +
+            "origem=${read.origin} alinhamento=${read.alignment} faltando=${read.missingSamples} amostras"
+}
+
+/**
  * ASW4 — `LiveRollingAudioBuffer`: o buffer rolante de PCM do contrato, como
  * seam puro e testável.
  *
@@ -41,6 +80,41 @@ class LiveRollingAudioBuffer(
     /** Leitura por faixa de amostra absoluta; fora do retido devolve vazio. */
     fun readRange(fromSample: Long, toSample: Long): ByteArray =
         this.ring.readRange(fromSample, toSample)
+
+    /**
+     * ASW5E §2.2 — leitura com proveniência e completude. Não mascara perda:
+     * se o anel já descartou o início (ou o fim ainda não chegou), devolve o
+     * que existe e `audioCompleto=false` com pedido/entregue e alinhamento.
+     * O silêncio do pad continua sendo acrescentado só depois de contabilizar
+     * o áudio real.
+     */
+    fun readWindow(fromSample: Long, toSample: Long, padSamples: Long = 0L): LivePcmWindowRead {
+        val reqSamples = maxOf(0L, toSample - fromSample)
+        val audio = this.readRange(fromSample, toSample)
+        val deliveredSamples = audio.size.toLong() / Pcm.BYTES_PER_SAMPLE
+        val pad = maxOf(0L, padSamples)
+        val padBytes = (pad * Pcm.BYTES_PER_SAMPLE).toInt()
+        val bytes = if (padBytes == 0) audio else audio.copyOf(audio.size + padBytes)
+        val written = this.ring.writePos / Pcm.BYTES_PER_SAMPLE
+        val retainedFrom = written - this.ring.occupancySamples()
+        val audioCompleto = reqSamples > 0L && deliveredSamples == reqSamples &&
+            fromSample >= retainedFrom && toSample <= written
+        return LivePcmWindowRead(
+            bytes = bytes,
+            requestedBytes = (reqSamples + pad) * Pcm.BYTES_PER_SAMPLE,
+            deliveredBytes = bytes.size.toLong(),
+            // Amostras incluem o pad (o decodificador recebe o total); o
+            // silêncio acrescentado não esconde áudio faltante.
+            requestedSamples = reqSamples + pad,
+            deliveredSamples = deliveredSamples + pad,
+            padSamples = pad,
+            origin = "anel",
+            alignment = if (bytes.size % 2 == 0) "par" else "impar",
+            audioCompleto = audioCompleto,
+            retainedFromSample = retainedFrom,
+            retainedToSample = written,
+        )
+    }
 
     /** Registra um trecho analisado (cobertura) na mesma unidade do contrato. */
     fun addAnalysed(startSample: Long, endSample: Long) = this.coverage.addAnalysed(startSample, endSample)

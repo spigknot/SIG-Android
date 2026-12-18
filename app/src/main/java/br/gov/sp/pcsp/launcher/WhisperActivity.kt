@@ -1664,6 +1664,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     private fun applyModelSelection(model: WhisperModel) {
         selectedModel = model
         buttonModel.text = model.label
+        selectorPrefs.edit().putString(WhisperSelectors.PREF_SELECTED_MODEL, model.label).apply()
         status.text = "${model.label} pronto."
         updateTranscribeEnabled()
     }
@@ -1850,6 +1851,11 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     }
 
     private fun refreshSelectors() {
+        // ASW5E §2.5 — a tela de perfis lê a seleção real do produto; registra o
+        // modelo escolhido junto com o hardware (`ort_hardware`).
+        selectedModel?.label?.let {
+            selectorPrefs.edit().putString(WhisperSelectors.PREF_SELECTED_MODEL, it).apply()
+        }
         val ort = WhisperOrtRoute.isEnabled(this)
         buttonEngine.text = if (ort) "Onnx RT" else "Whisper.cpp"
         buttonBackend.text = if (ort) rotuloHardwareDaTela() else selectedBackend.shortLabel
@@ -5041,6 +5047,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             bytes = f.length()
         )
         buttonModel.text = fileName
+        selectorPrefs.edit().putString(WhisperSelectors.PREF_SELECTED_MODEL, fileName).apply()
         return true
     }
 
@@ -5053,6 +5060,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             selectedModel = officialModels().firstOrNull { it.label == modelLabel }
                 ?: officialModels().firstOrNull { it.file.exists() }
             buttonModel.text = selectedModel?.label ?: "Modelo"
+            selectedModel?.label?.let {
+                selectorPrefs.edit().putString(WhisperSelectors.PREF_SELECTED_MODEL, it).apply()
+            }
         }
     }
 
@@ -8046,7 +8056,27 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         val decodificador = LiveWindowDecoder { wsSample, weSample, _level, padSamples ->
             falhaDecode.set(null)
             preemptado.set(false)
-            val pcmBytes = sessao.readWindowPcmBytes(wsSample, weSample, padSamples)
+            // ASW5E §2.2 — a leitura carrega pedido/entregue/origem/alinhamento;
+            // janela parcial ou vazia NÃO vai ao motor: sem retenção honesta, o
+            // ORT recebia menos bytes e o erro virava "PCM16 mono incompleto".
+            val leitura = sessao.readWindowPcmDetailed(wsSample, weSample, padSamples)
+            val pcmBytes = leitura.bytes
+            if (!br.gov.sp.pcsp.launcher.livestream.LivePcmWindowGate.usable(leitura)) {
+                val msg = br.gov.sp.pcsp.launcher.livestream.LivePcmWindowGate.failureMessage(leitura)
+                falhaDecode.set(
+                    LiveDecodeFailure(
+                        exceptionType = "PcmWindowUnavailable",
+                        phase = LiveDecodePhase.PCM,
+                        route = rotaDecode,
+                        message = msg,
+                        windowStartSample = wsSample,
+                        windowEndSample = weSample,
+                        padSamples = padSamples,
+                        recoverable = true,
+                    ).withPcmRead(leitura)
+                )
+                return@LiveWindowDecoder LiveWindowDecode(pcmRead = leitura)
+            }
             val result: LiveChunkResult = if (ortDecode != null) {
                 val cancelar = {
                     val p = sessao.isStopRequested() &&
@@ -8063,7 +8093,10 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                                 phase = LiveDecodePhase.infer(t),
                                 route = rotaDecode,
                                 message = t.message ?: "",
-                            )
+                                windowStartSample = wsSample,
+                                windowEndSample = weSample,
+                                padSamples = padSamples,
+                            ).withPcmRead(leitura)
                         )
                         LiveChunkResult.Failed(t.message ?: "erro no ORT")
                     }
@@ -8085,9 +8118,11 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                             SegmentTime(it.text, it.t0Ms.toDouble(), it.t1Ms.toDouble())
                         },
                         wordTimes = emptyList(),
+                        telemetry = result.telemetry,
+                        pcmRead = leitura,
                     )
                 }
-                is LiveChunkResult.NoSpeech -> LiveWindowDecode()
+                is LiveChunkResult.NoSpeech -> LiveWindowDecode(pcmRead = leitura)
                 is LiveChunkResult.Cancelled -> {
                     if (!preemptado.get()) {
                         falhaDecode.set(
@@ -8096,11 +8131,14 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                                 phase = LiveDecodePhase.DECODER,
                                 route = rotaDecode,
                                 message = result.reason,
+                                windowStartSample = wsSample,
+                                windowEndSample = weSample,
+                                padSamples = padSamples,
                                 recoverable = true,
-                            )
+                            ).withPcmRead(leitura)
                         )
                     }
-                    LiveWindowDecode()
+                    LiveWindowDecode(pcmRead = leitura)
                 }
                 is LiveChunkResult.Failed -> {
                     if (falhaDecode.get() == null) {
@@ -8110,10 +8148,13 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                                 phase = LiveDecodePhase.infer(result.reason),
                                 route = rotaDecode,
                                 message = result.reason,
-                            )
+                                windowStartSample = wsSample,
+                                windowEndSample = weSample,
+                                padSamples = padSamples,
+                            ).withPcmRead(leitura)
                         )
                     }
-                    LiveWindowDecode()
+                    LiveWindowDecode(pcmRead = leitura)
                 }
             }
         }
@@ -8123,7 +8164,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             liveEvent(
                 "live_stream_decode_failure",
                 sessionGeneration,
-                fields = f.toJson().toString().removePrefix("{").removeSuffix("}")
+                fields = f.toJson().toString()
             )
         }
 
@@ -8133,7 +8174,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 "live_stream_pass_receipt",
                 sessionGeneration,
                 trace.passIndex,
-                fields = trace.toJson().toString().removePrefix("{").removeSuffix("}")
+                fields = trace.toJson().toString()
             )
         }
 
@@ -8162,13 +8203,18 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                             "\"pad_samples\":${plan.padSamples}"
                     )
                     val tracesAntes = sessao.traces.size
+                    val decodeStart = SystemClock.elapsedRealtime()
                     val decode = decodificador.decode(plan.wsSample, plan.weSample, plan.level, plan.padSamples)
                     val falha = falhaDecode.getAndSet(null)
                     val outcome = if (falha != null) {
                         registrarFalha(falha)
                         sessao.onPassFailed(plan, falha)
                     } else {
-                        sessao.onPassCompleted(plan, decode, preempted = preemptado.getAndSet(false))
+                        sessao.onPassCompleted(
+                            plan, decode,
+                            preempted = preemptado.getAndSet(false),
+                            decodeStartedAtMs = decodeStart,
+                        )
                     }
                     // §2.7 — o traço é a fonte do recibo por passada (inclusive a
                     // FINAL_STOP aplicada vazia depois de falha).
@@ -8199,13 +8245,14 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     while (guard++ < 2000) {
                         val dp = sessao.nextDrainPlan() ?: break
                         val tracesAntes = sessao.traces.size
+                        val decodeStart = SystemClock.elapsedRealtime()
                         val decode = decodificador.decode(dp.wsSample, dp.weSample, dp.level, dp.padSamples)
                         val falha = falhaDecode.getAndSet(null)
                         if (falha != null) {
                             registrarFalha(falha)
                             sessao.failDrain(dp, falha)
                         } else {
-                            sessao.completeDrain(dp, decode)
+                            sessao.completeDrain(dp, decode, decodeStartedAtMs = decodeStart)
                         }
                         for (i in tracesAntes until sessao.traces.size) registrarReciboPassada(sessao.traces[i])
                         publishLiveStreamText(sessionGeneration, sessao)

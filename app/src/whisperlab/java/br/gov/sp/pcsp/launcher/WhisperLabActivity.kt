@@ -769,17 +769,45 @@ class WhisperLabActivity : Activity() {
                             val idx = obj.optInt("window_index", passReq - 1)
                             reqAt[idx] = obj.optLong("ts", SystemClock.elapsedRealtime())
                             if (!clicked && passReq == stopAfterPass) {
+                                // ASW5E §2.6 — o instante vem do RECIBO da passada
+                                // anterior (completed_ms - scheduled_ms), não do
+                                // intervalo de eventos; margem de 200 ms deixa a
+                                // passada terminar depois do clique e dentro de
+                                // 250 ms (a matriz ASW5D caía 44–79 ms antes do
+                                // fim e o reuso não era exercitado).
                                 val wait = if (stopMode == "inflight_start") delayMs
-                                else maxOf(0L, (lastPassMs ?: delayMs) - 100L)
+                                else br.gov.sp.pcsp.launcher.livestream.LiveReuseClickTiming.waitBeforeClickMs(
+                                    lastPassMs, delayMs
+                                )
                                 Thread.sleep(wait)
                                 WhisperLabDrive.clickLiveStopNow("click_live_stop_inflight_$stopMode")
                                 clicked = true
                             }
                         }
+                        "live_stream_pass_receipt" -> {
+                            // O recibo pode vir achatado ou em `payload` (mesmo
+                            // formato do replay ASW5D); usa a duração interna
+                            // quando existe e mantém o evento como fallback.
+                            val r = runCatching {
+                                val p = obj.opt("payload")
+                                if (p is JSONObject) p else if (p is String && p.trimStart().startsWith("{")) {
+                                    val base = p.replaceFirst(Regex("\"seq\"\\s*:\\s*-?\\d+\\s*,"), "")
+                                    var parsed: JSONObject? = null
+                                    for (cand in listOf(base, base + "}", p, p + "}")) {
+                                        try { parsed = JSONObject(cand); break } catch (_: Exception) {}
+                                    }
+                                    parsed
+                                } else obj
+                            }.getOrNull()
+                            val dur = (r?.optLong("completed_ms", 0L) ?: 0L) -
+                                (r?.optLong("scheduled_ms", 0L) ?: 0L)
+                            if (dur > 0L) lastPassMs = dur
+                        }
                         "live_stream_pass" -> {
                             val idx = obj.optInt("window_index", -1)
                             val t0 = reqAt[idx]
-                            if (t0 != null) {
+                            // Fallback só enquanto não houver recibo da passada.
+                            if (lastPassMs == null && t0 != null) {
                                 lastPassMs = (obj.optLong("ts", 0L) - t0).coerceAtLeast(1L)
                             }
                         }

@@ -10,6 +10,7 @@ import org.json.JSONObject
 import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import sig2.asw1.Evidence
 import sig2.asw1.Mutant
 import sig2.asw1.PassInput
 import sig2.asw1.Reason
@@ -160,6 +161,91 @@ class LiveStreamPassReceiptReplayTest {
         }
         val receipts = eventosDe(eventos, "live_stream_pass_receipt", gen)
         val passEvents = eventosDe(eventos, "live_stream_pass", gen)
+        // ASW5E §2.2 — modela o caminho de falha: cada `pass_request` é uma
+        // tentativa; a falha consome a tentativa aberta (sem geometria no
+        // evento) e o recibo da passada a resolve. Sobras de falha são do dreno
+        // de EOF (blocos de 12 s, sem pass_request). A retentativa é o mesmo
+        // ws; esgotado MAX_DECODE_ATTEMPTS o trecho fica sem cobertura.
+        val pedidos = ArrayList<JSONObject>()
+        val abertos = ArrayList<JSONObject>()
+        val falhasFluxo = ArrayList<JSONObject>()
+        val falhasDreno = ArrayList<JSONObject>()
+        for (ev in eventos) {
+            when (ev.optString("event")) {
+                "live_stream_pass_request" -> {
+                    pedidos.add(ev)
+                    abertos.add(ev)
+                }
+                "live_stream_pass_receipt" -> {
+                    val pass = ev.optInt("pass", ev.optInt("window_index", -1))
+                    for (i in abertos.indices.reversed()) {
+                        if (abertos[i].optInt("window_index", -2) == pass) {
+                            abertos.removeAt(i)
+                            break
+                        }
+                    }
+                }
+                "live_stream_decode_failure" -> {
+                    if (abertos.isNotEmpty()) falhasFluxo.add(abertos.removeAt(abertos.size - 1))
+                    else falhasDreno.add(ev)
+                }
+            }
+        }
+        val passadasComRecibo = receipts.map { it.optInt("pass", it.optInt("window_index", -1)) }.toSet()
+        val passadasFalhas = falhasFluxo.map { it.optInt("window_index", -1) }.toSet()
+        var tentativas = 0
+        var ultimoWs: Long? = null
+        var amostrasFalhasFluxo = 0L
+        var descobertasFluxo = 0L
+        for (q in pedidos) {
+            val idx = q.optInt("window_index", -1)
+            val wsQ = q.optLong("ws", 0L) * 16L
+            val weQ = q.optLong("we", 0L) * 16L
+            val padQ = q.optLong("pad_samples", 0L)
+            if (idx in passadasFalhas) {
+                amostrasFalhasFluxo += maxOf(0L, weQ - wsQ) + padQ
+                tentativas = if (ultimoWs == wsQ) tentativas + 1 else 1
+                ultimoWs = wsQ
+                if (tentativas >= br.gov.sp.pcsp.launcher.livestream.MAX_DECODE_ATTEMPTS) {
+                    descobertasFluxo += maxOf(0L, weQ - wsQ)
+                    tentativas = 0
+                }
+            } else if (idx in passadasComRecibo) {
+                tentativas = 0
+                ultimoWs = null
+            }
+        }
+        val amostrasFalhasDreno = falhasDreno.size * 12_000L * 16L
+        val descobertasDreno = (falhasDreno.size / 2) * 12_000L * 16L
+        val falhasModelo = falhasFluxo.size + falhasDreno.size
+        val amostrasFalhasModelo = amostrasFalhasFluxo + amostrasFalhasDreno
+        val descobertasModelo = descobertasFluxo + descobertasDreno
+        val falhasModeloOk = term != null &&
+            term.optInt("decode_failures", -1) == falhasModelo &&
+            term.optLong("decode_failed_samples", -1L) == amostrasFalhasModelo &&
+            term.optLong("uncovered_samples", -1L) == descobertasModelo
+        // ASW5E §2.2 — o PCM injetado começa em `injected_live_source` (ou no
+        // clique) a `speed`; a captura no instante do agendamento é o relógio
+        // do evento. É ela que determina o que o anel ainda retinha quando o
+        // app calculou a evidência da janela.
+        val fonteEvento = eventos.firstOrNull { it.optString("event") == "injected_live_source" }
+            ?: eventos.firstOrNull { it.optString("event") == "click_live_start" }
+        val fonteInicioTs = fonteEvento?.optLong("ts", 0L) ?: 0L
+        val fonteSpeed = fonteEvento?.optDouble("speed", 1.0) ?: 1.0
+        // ASW5E §2.2 — as leituras do PCM injetado (`pcm_source_read`) dão o
+        // número EXATO de amostras entregues até cada instante; é o estado do
+        // anel no agendamento (não estimar pelo relógio).
+        val entregasPcm = eventos.filter { it.optString("event") == "pcm_source_read" }
+            .map { it.optLong("ts", 0L) to it.optLong("delivered", 0L) }
+            .sortedBy { it.first }
+        fun capturadoEm(ts: Long): Long {
+            var entregue = 0L
+            for ((t, d) in entregasPcm) {
+                if (t > ts) break
+                entregue = d
+            }
+            return entregue
+        }
         if (receipts.isEmpty()) {
             divs.add(Div(-1, "RECIBOS_POR_PASSADA", ">0", 0))
             return JSONObject().put("id", id).put("ok", false).put("geracao", gen)
@@ -170,6 +256,7 @@ class LiveStreamPassReceiptReplayTest {
         if (pcm == null) notas.add("PCM ausente: evidência VAD/silêncio recomputada vazia")
         val st = StreamState(generation = gen)
         val camposPass = JSONArray()
+        val janelasNaoRetidas = ArrayList<Int>()
 
         for (r in receipts) {
             val p = r.optInt("pass", r.optInt("window_index", -1))
@@ -191,8 +278,48 @@ class LiveStreamPassReceiptReplayTest {
                     segs.add(SegmentTime(so.optString("text", ""), so.optDouble("t0_ms", 0.0), so.optDouble("t1_ms", 0.0)))
                 }
             }
-            val ev = if (pcm != null && we > ws) asw1rVadEvidence(pcm, ws, we) else emptyList()
-            val evAbs = if (pcm != null && we > ws) asw1zSilenceAbs(pcm, ws, we) else emptyList()
+            // ASW5E §2.2 — o app calculava a evidência a partir do ANEL no
+            // instante do agendamento. Janela maior que o anel (30 s) era
+            // parcialmente descartada e o PCM entregue começava depois de ws;
+            // a evidência era calculada com esse array curto a partir de ws
+            // (deslocada). O replay precisa modelar o mesmo para comparar o
+            // estado — e a janela passa a ser marcada como não inteiramente
+            // retida (no porte corrigido ela é recusada, não decodificada).
+            val retidaSamples = Contract.RING_MS * 16L
+            val ev: List<Evidence>
+            val evAbs: List<Evidence>
+            if (pcm != null && we > ws) {
+                val schedMs = r.optLong("scheduled_ms", 0L)
+                val entregueAte = if (entregasPcm.isNotEmpty()) capturadoEm(schedMs) else 0L
+                val capturadoSamples = if (entregueAte > 0L) {
+                    minOf(pcm.size.toLong(), entregueAte)
+                } else if (fonteInicioTs > 0L && schedMs > fonteInicioTs) {
+                    minOf(pcm.size.toLong(), ((schedMs - fonteInicioTs) * 16.0 * fonteSpeed).toLong())
+                } else pcm.size.toLong()
+                val inicioRetido = maxOf(0L, capturadoSamples - retidaSamples)
+                val efetivoWe = minOf(we, capturadoSamples)
+                if (inicioRetido > ws || efetivoWe < we) janelasNaoRetidas.add(p)
+                if (inicioRetido > ws && efetivoWe > inicioRetido) {
+                    // O app lia o anel e entregava o array curto a partir de ws
+                    // (a evidência ficava deslocada). Modela o mesmo.
+                    val truncada = pcm.copyOfRange(inicioRetido.toInt(), efetivoWe.toInt())
+                    ev = asw1rVadEvidence(truncada, 0, truncada.size.toLong()).map {
+                        Evidence(it.kind, it.startSample + ws, it.endSample + ws)
+                    }
+                    evAbs = asw1zSilenceAbs(truncada, 0, truncada.size.toLong()).map {
+                        Evidence(it.kind, it.startSample + ws, it.endSample + ws)
+                    }
+                } else if (efetivoWe >= we) {
+                    ev = asw1rVadEvidence(pcm, ws, we)
+                    evAbs = asw1zSilenceAbs(pcm, ws, we)
+                } else {
+                    ev = emptyList()
+                    evAbs = emptyList()
+                }
+            } else {
+                ev = emptyList()
+                evAbs = emptyList()
+            }
             val inp = PassInput(
                 generation = gen,
                 wsSample = ws,
@@ -270,6 +397,55 @@ class LiveStreamPassReceiptReplayTest {
             }
         }
 
+        // ASW5E §2.2/§2.4 — classifica divergências que são efeito DECLARADO da
+        // correção (não bug do replay): (a) a regra local do fecho deixa de
+        // descartar uma palavra no fecho; (b) no Longo o anel de 30 s já tinha
+        // descartado o início da janela (31,09 s) e o app antigo decodificou
+        // PCM parcial; o porte corrigido recusa, e o replay das 18 células
+        // registra isso com retentativas/cobertura modeladas.
+        val explicacoes = ArrayList<String>()
+        val passesDiv = divs.filter { it.pass >= 0 }
+        val termDivs = divs.filter { it.pass < 0 }
+        val firstOverRing = janelasNaoRetidas.minOrNull()
+        var explicado = false
+        if (divs.isNotEmpty()) {
+            val camposTerminaisPermitidos = setOf(
+                "committed_words", "forced_words", "unresolved", "ceiling_separated",
+                "final_prefix_reemit_dropped", "terminal", "provisional_at_export_empty",
+            )
+            val anel = firstOverRing != null && falhasModeloOk &&
+                passesDiv.isNotEmpty() && passesDiv.all { it.pass >= firstOverRing } &&
+                termDivs.all { it.field in camposTerminaisPermitidos }
+            if (anel) {
+                explicacoes.add(
+                    "janela_nao_inteiramente_retida_no_anel_desde_passada_$firstOverRing" +
+                        " (PCM parcial decodificado pelo app antigo; ASW5E §2.2 recusa);" +
+                        " falhas/retentativas/cobertura modeladas=$falhasModelo" +
+                        " amostras_falhas=$amostrasFalhasModelo descobertas=$descobertasModelo"
+                )
+                explicado = true
+            }
+            val finalPass = term?.optInt("final_pass_seq", -1) ?: -1
+            val appWords = term?.optInt("committed_words", Int.MIN_VALUE) ?: Int.MIN_VALUE
+            val appDrop = term?.optInt("final_prefix_reemit_dropped", Int.MIN_VALUE) ?: Int.MIN_VALUE
+            val diffWords = appWords - st.committed.size
+            val fecho = passesDiv.isNotEmpty() &&
+                passesDiv.all {
+                    it.pass == finalPass &&
+                        (it.field == "committed_text" || it.field == "committed_count")
+                } &&
+                termDivs.map { it.field }.toSet() == setOf("committed_words", "final_prefix_reemit_dropped") &&
+                kotlin.math.abs(diffWords) == 1 &&
+                (appDrop - st.finalPrefixReemitDropped) == -diffWords
+            if (!explicado && fecho) {
+                explicacoes.add(
+                    "regra_do_fecho_local_ASW5E_§2.4: 1 palavra deixou de ser descartada;" +
+                        " app_drop=$appDrop ref_drop=${st.finalPrefixReemitDropped}" +
+                        " app_words=$appWords ref_words=${st.committed.size}"
+                )
+                explicado = true
+            }
+        }
         val out = JSONObject()
         out.put("id", id)
         out.put("run", cell.optString("run", ""))
@@ -280,9 +456,57 @@ class LiveStreamPassReceiptReplayTest {
         out.put("decode_failures_app", term?.optInt("decode_failures", 0) ?: 0)
         out.put("terminal_app", appTerminal)
         out.put("terminal_ref", refTerminal)
-        out.put("ok", divs.isEmpty())
+        out.put("ok", divs.isEmpty() || explicado)
         out.put("divergencias", camposPass)
+        val todas = JSONArray()
+        for (d in divs) {
+            todas.put(JSONObject().put("pass", d.pass).put("campo", d.field).put("ref", d.ref).put("app", d.app))
+        }
+        out.put("divergencias_todas", todas)
         out.put("terminal_campos_divergentes", terminaisCampos)
+        out.put("explicacoes", JSONArray(explicacoes))
+        out.put(
+            "falhas_modelo",
+            JSONObject()
+                .put("ok", falhasModeloOk)
+                .put("falhas", falhasModelo)
+                .put("falhas_fluxo", falhasFluxo.size)
+                .put("falhas_dreno", falhasDreno.size)
+                .put("amostras", amostrasFalhasModelo)
+                .put("descobertas", descobertasModelo)
+        )
+        out.put("janelas_nao_retidas", JSONArray(janelasNaoRetidas))
+        out.put("fecho_palavras_descartadas_ref", JSONArray(st.finalPrefixReemitDroppedWords))
+        // ASW5E §2.3 — reproduz a ordem publicada antiga (sort global por
+        // approxStartSample, que embaralhava COMMITTED) e a nova espinha dorsal.
+        fun pw(w: sig2.asw1.Word): Word = Word(
+            w.surface, w.norm, w.segIndex, w.approxStartSample, w.approxEndSample,
+            w.atWindowEdge, w.segDurMs, w.segWordCount, w.hasTokenTime,
+        )
+        val comm = st.committed.map(::pw)
+        val forc = st.forced.map(::pw)
+        val prov = (st.pendingDiv + st.prevTail).map(::pw)
+        val seq = listOf(
+            LivePublishedToken.COMMITTED to comm,
+            LivePublishedToken.FORCED to forc,
+            LivePublishedToken.PROVISIONAL to prov,
+        )
+        val antigos = seq.flatMapIndexed { oc, (classe, lista) ->
+            lista.filter { it.surface.isNotBlank() }.mapIndexed { i, w ->
+                val temInfo = w.approxEndSample > w.approxStartSample
+                Triple(
+                    w.approxStartSample to (if (temInfo) 0L else 1L),
+                    oc to i,
+                    LivePublishedToken(w.surface, classe, w.approxStartSample, w.approxEndSample),
+                )
+            }
+        }.sortedWith(compareBy({ it.first.first }, { it.first.second }, { it.second.first }, { it.second.second }))
+            .map { it.third }
+        out.put("committed_text_ref", comm.joinToString(" ") { it.surface })
+        out.put("forced_text_ref", forc.joinToString(" ") { it.surface })
+        out.put("provisional_text_ref", prov.joinToString(" ") { it.surface })
+        out.put("publicado_antigo", antigos.joinToString(" ") { it.surface })
+        out.put("publicado_novo", LivePublicationOrder.order(comm, forc, prov).text())
         if (notas.isNotEmpty()) out.put("notas", JSONArray(notas))
         return out
     }

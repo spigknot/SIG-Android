@@ -179,6 +179,7 @@ class LiveStreamEndToEndDifferentialTest {
         val pcmCache = mutableMapOf<String, ShortArray>()
 
         val cellFilter = System.getenv("ASW4B_DIFF_CELL")?.takeIf { it.isNotBlank() }
+        val onlyNoStop = System.getenv("ASW5E_E2E_ONLY_NO_STOP") == "true"
         for (rawId in cellsById.keys.sorted()) {
             if (cellFilter != null && !rawId.contains(cellFilter)) continue
             val id = rawId
@@ -191,6 +192,7 @@ class LiveStreamEndToEndDifferentialTest {
             val phaseMs = p.optLong("phaseMs", 0L)
             val stepOverrideS = p.optDouble("stepOverrideS", 0.0).let { if (it.isNaN()) 0.0 else it }
             val stopAtS = if (p.isNull("stopAtS")) null else p.getDouble("stopAtS")
+            if (onlyNoStop && stopAtS != null) continue
             val clockMode = p.optString("clockMode", "ASW1")
             val thermalT1S = if (p.isNull("thermalT1S")) null else p.getDouble("thermalT1S")
             val thermalT2S = if (p.isNull("thermalT2S")) null else p.getDouble("thermalT2S")
@@ -239,6 +241,14 @@ class LiveStreamEndToEndDifferentialTest {
                     RefDecodeOut(emptyList(), emptyList(), emptyList())
                 }
             }
+            // Células ASW4/ASW3E não são rota HTP (são cpp-large/cpp-tiny com
+            // relógio R1). O teto de 12 s da rota HTP é exercitado no teste
+            // dedicado ASW5E; aqui o diferencial rodado é o de 16 s original.
+            // A prova ASW5E pode rodar o mesmo diferencial com teto e sem as
+            // células de Parar (o modelo de 250 ms do Parar é validado no
+            // teste focal do LiveStreamSession).
+            val routeCapMs: Long? = System.getenv("ASW5E_E2E_ROUTE_CAP_MS")
+                ?.toLongOrNull()?.takeIf { it > 0L }
             val ref = refReplay(
                 pcmSamples = pcm.size.toLong(),
                 profile = profile,
@@ -254,6 +264,7 @@ class LiveStreamEndToEndDifferentialTest {
                 thermalT2S = thermalT2S,
                 finalPadSamples = 4800L,
                 finalPadDecode = padDecode,
+                routeCapMs = routeCapMs,
             )
             val refTerminal = refFinalize(ref.st, pendingSpool = 0L)
             val refExp = refExportRecord(ref.st, refTerminal)
@@ -266,7 +277,7 @@ class LiveStreamEndToEndDifferentialTest {
             val session = LiveStreamSession(
                 generation = 1,
                 profile = if (agenda == LiveStreamAgenda.PROFILE) LiveCadenceProfile.BALANCED else LiveCadenceProfile.FAST,
-                route = LiveRouteCost((cost4 * 1000.0).toLong(), "relógio virtual do diferencial"),
+                route = LiveRouteCost((cost4 * 1000.0).toLong(), "relógio virtual do diferencial", routeCapMs),
                 agenda = agenda,
                 level = level,
                 phaseMs = phaseMs,
@@ -314,7 +325,8 @@ class LiveStreamEndToEndDifferentialTest {
                 session.onPassCompleted(pl.plan, pl.decode, pl.tdS)
             }
 
-            while (t < durationS) {
+            var iteracoes = 0
+            while ((t < durationS || (stopAtS != null && !session.isFinalApplied())) && iteracoes++ < 100000) {
                 t += 0.25
                 val tickMs = (t * 1000.0).toLong()
                 // firePendings(t): conclusões devidas antes da decisão deste tique
@@ -342,10 +354,25 @@ class LiveStreamEndToEndDifferentialTest {
                         asw3eTdec(clockMode, profile, (plan.weSample - plan.wsSample) / 16000.0)
                     }
                     pending = Planned(plan, decode, tdS = td, dueS = t + td)
-                    if (stopAtS != null && plan.reason == Reason.FINAL_STOP) break
-                } else if (stopAtS != null && t >= stopAtS - 1e-9) {
-                    // Espelho do harness: no modo Parar, tique sem passe = não há final.
-                    break
+                    if (stopAtS != null && plan.reason == Reason.FINAL_STOP) {
+                        // ASW5E §2.1 — final encadeada: fecha cada elo no relógio
+                        // virtual e agenda o próximo até finalApplied.
+                        pending?.let { finishPending(it) }
+                        var guardFinal = 0
+                        while (!session.isFinalApplied() && guardFinal++ < 200) {
+                            val np = session.onTick() ?: break
+                            val nd = appDecoder.decode(np.wsSample, np.weSample, np.level, np.padSamples)
+                            val ntd = if (np.catchUp) {
+                                val cw = minOf(32000L, 12000L + session.committer.state.ceilingDeferEpisode * 2000L)
+                                asw3eTdec(clockMode, profile, cw / 1000.0)
+                            } else {
+                                asw3eTdec(clockMode, profile, (np.weSample - np.wsSample) / 16000.0)
+                            }
+                            clock.ms += (ntd * 1000.0).toLong()
+                            session.onPassCompleted(np, nd, ntd)
+                        }
+                        break
+                    }
                 }
             }
             // firePendings(Double.MAX_VALUE)

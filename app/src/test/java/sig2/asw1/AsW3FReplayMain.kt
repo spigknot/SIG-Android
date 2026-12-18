@@ -245,9 +245,12 @@ fun asw3eReplay(
     thermalStep1S: Double = 1.75, thermalStep2S: Double = 2.5,
     finalPadSamples: Long = 0L,
     finalPadDecode: ((Long, Long, String, String?) -> DecodeOut)? = null,
+    /** ASW5E §2.1 — teto de janela da rota (ms); a final é encadeada. */
+    routeCapMs: Long? = null,
 ): AsW3eReplayResult {
     val st = StreamState()
     st.spoolCapBytes = Pcm.SPOOL_CAP_BYTES
+    val capSamples = routeCapMs?.takeIf { it > 0L }?.times(16L)
     fun tdec(windowS: Double): Double = asw3eTdec(clockMode, profile, windowS)
     fun decodePass(ws: Long, we: Long, finalPass: Boolean, prompt: String?): DecodeOut {
         return if (finalPass && finalPadSamples > 0 && decoder is FinalPadDecoder && finalPadDecode != null)
@@ -289,14 +292,19 @@ fun asw3eReplay(
     var stopDone = false
     var finalWsSample = 0L
     var finalWeSample = 0L
-    while (t < pcmSamples / 16000.0 && guard < 100000) {
+    var finalAudioEndSample = -1L
+    while ((t < pcmSamples / 16000.0 || (stopMode && !stopDone && finalAudioEndSample > analysedEnd)) && guard < 100000) {
         guard++
         t += 0.25
         firePendings(t)
+        val stopAlcancado = stopMode && t >= stopAtS!! - 1e-9
         val captured = minOf(pcmSamples, (t * 16000).toLong())
+        if (stopAlcancado && finalAudioEndSample < 0L) finalAudioEndSample = captured
         val lagS = (captured - analysedEnd) / 16000.0
         if (lagS > 20) catchup = true
         if (catchup && lagS < 6) catchup = false
+        // ASW5E §2.1: com teto de rota, janela de teto já analisada não prende a agenda.
+        if (capSamples != null && schedWs + capSamples <= analysedEnd) schedWs = analysedEnd
         val stepS = when {
             thermalT1S != null && t >= thermalT1S ->
                 if (thermalT2S != null && t >= thermalT2S) thermalStep2S else thermalStep1S
@@ -304,13 +312,16 @@ fun asw3eReplay(
             else -> Governor.stepSeconds(tdecHat)
         }
         val needS = stepS + if (firstTrigger) phaseMs / 1000.0 else 0.0
-        if (t >= workerFree && captured - analysedEnd >= needS * 16000 && captured > analysedEnd) {
+        val isFinal = stopAlcancado
+        val haTrabalho = if (isFinal) finalAudioEndSample > analysedEnd else captured - analysedEnd >= needS * 16000
+        if (t >= workerFree && haTrabalho && captured > analysedEnd) {
             firstTrigger = false
-            val isFinal = stopMode && t >= stopAtS!! - 1e-9
             val reasonNow = if (isFinal) Reason.FINAL_STOP else Reason.STREAMING
-            if (catchup) {
-                val catchWinMs = minOf(32000L, 12000L + st.ceilingDeferEpisode * 2000L)
-                val blkEnd = if (isFinal) captured else minOf(schedWs + catchWinMs * 16L, captured)
+            var finalChunkLast = false
+            if (catchup && !isFinal) {
+                val catchWinBase = minOf(32000L, 12000L + st.ceilingDeferEpisode * 2000L)
+                val catchWinMs = if (routeCapMs != null && routeCapMs > 0L) minOf(catchWinBase, routeCapMs) else catchWinBase
+                val blkEnd = minOf(schedWs + catchWinMs * 16L, captured)
                 val promptNow = if (arm == "B1") asw1yPrompt(st, schedWs) else null
                 val dout = decodePass(schedWs, blkEnd, isFinal, promptNow); val words = dout.words; val segs = dout.segments
                 val inp = PassInput(wsSample = schedWs, weSample = blkEnd, words = words, segments = segs, reason = reasonNow, declaredLevel = declaredLevel, decodeEndSample = blkEnd, decodeHadPad = isFinal, wordTimes = dout.wordTimes, evidence = asw1rVadEvidence(pcm, schedWs, blkEnd), evidenceAbs = asw1zSilenceAbs(pcm, schedWs, blkEnd))
@@ -356,27 +367,38 @@ fun asw3eReplay(
                 pendings.add(Pend(t + td, t, t + td, inp, after))
                 tdecHat = Governor.updateHat(tdecHat, td); workerFree = t + td
             } else {
-                val capMs = if (st.ceilingDeferEpisode > 0) 32000L else 16000L
-                val we = if (isFinal) captured else if (captured - schedWs > capMs * 16L) minOf(captured, schedWs + capMs * 16L) else captured
-                if (we <= analysedEnd) continue
+                val capBase = if (st.ceilingDeferEpisode > 0) 32000L else 16000L
+                val capMs = if (routeCapMs != null && routeCapMs > 0L) minOf(capBase, routeCapMs) else capBase
+                val we = if (isFinal) {
+                    val fimFinal = finalAudioEndSample
+                    val cap = capSamples
+                    if (cap != null && schedWs + cap < fimFinal) schedWs + cap else fimFinal
+                } else if (captured - schedWs > capMs * 16L) minOf(captured, schedWs + capMs * 16L) else captured
+                if (!isFinal && we <= analysedEnd) continue
+                finalChunkLast = isFinal && we >= finalAudioEndSample
                 val promptNow = if (arm == "B1") asw1yPrompt(st, schedWs) else null
                 val dout = decodePass(schedWs, we, isFinal, promptNow); val words = dout.words; val segs = dout.segments
-                val inp = PassInput(wsSample = schedWs, weSample = we, words = words, segments = segs, reason = reasonNow, declaredLevel = declaredLevel, decodeEndSample = we, decodeHadPad = isFinal, wordTimes = dout.wordTimes, evidence = asw1rVadEvidence(pcm, schedWs, we), evidenceAbs = asw1zSilenceAbs(pcm, schedWs, we))
+                val inp = PassInput(wsSample = schedWs, weSample = we, words = words, segments = segs, reason = reasonNow, declaredLevel = declaredLevel, decodeEndSample = we, decodeHadPad = finalChunkLast, wordTimes = dout.wordTimes, evidence = asw1rVadEvidence(pcm, schedWs, we), evidenceAbs = asw1zSilenceAbs(pcm, schedWs, we))
                 if (isFinal) { finalWsSample = inp.wsSample; finalWeSample = inp.weSample }
                 val td = tdec((we - inp.wsSample) / 16000.0)
                 val after: (PassResult) -> Unit = { r ->
                     analysedEnd = maxOf(analysedEnd, we)
                     ledger.addAnalysed(inp.wsSample, we)
-                    schedWs = r.trim ?: st.ws
+                    if (isFinal && !finalChunkLast) {
+                        // elo intermediário da final encadeada (ASW5E §2.1)
+                        schedWs = we
+                    } else {
+                        schedWs = r.trim ?: st.ws
+                    }
                 }
                 pendings.add(Pend(t + td, t, t + td, inp, after))
                 tdecHat = Governor.updateHat(tdecHat, td); workerFree = t + td
             }
-            if (isFinal) { stopDone = true; break }
+            if (isFinal && finalChunkLast) { stopDone = true; break }
         }
         // ASW1Y "Parar": no modo cache, o clique e um tick com passe agendado
         // (janela nao tarpada); se o tick passar sem agendar, para e registra.
-        if (stopMode && t >= stopAtS!! - 1e-9 && !stopDone) break
+        // ASW5E: com final encadeada, o laço continua até o último elo.
     }
     firePendings(Double.MAX_VALUE)
     // dreno: blocos de 12 s, ultimo FINAL_STOP (como simulate)

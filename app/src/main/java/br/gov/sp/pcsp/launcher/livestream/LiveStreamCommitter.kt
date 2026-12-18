@@ -111,6 +111,10 @@ data class LiveWindowDecode(
     val words: List<String> = emptyList(),
     val segments: List<SegmentTime> = emptyList(),
     val wordTimes: List<SegmentTime> = emptyList(),
+    /** ASW5E §2.1 — telemetria opcional do backend para o recibo por passada. */
+    val telemetry: LiveDecodeTelemetry? = null,
+    /** ASW5E §2.2 — leitura PCM que produziu esta janela (pedido/entregue/origem). */
+    val pcmRead: LivePcmWindowRead? = null,
 )
 
 /**

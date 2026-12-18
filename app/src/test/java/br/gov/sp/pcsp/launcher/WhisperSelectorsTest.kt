@@ -16,6 +16,41 @@ class WhisperSelectorsTest {
     }
 
     @Test
+    fun `tela de perfis usa a selecao real small NPU e declara Rapido indisponivel`() {
+        val rota = WhisperSelectors.cadenceRouteCost(
+            modelLabel = "small",
+            savedHardware = Hardware.NPU,
+            admitted = true,
+            turboVerificado = 3,
+            floatPronto = true,
+        )
+        assertEquals(2_693L, rota.decodeMsPerWindow)
+        assertEquals(12_000L, rota.maxWindowMs)
+        assertTrue("origem precisa citar a referência medida", rota.source.contains("ASW3C"))
+        assertTrue("origem precisa citar a tabela", rota.source.contains("asw3b-asw3c/2"))
+        val opcoes = br.gov.sp.pcsp.launcher.livestream.LiveStreamingGovernor.options(rota)
+        val rapido = opcoes.first {
+            it.profile == br.gov.sp.pcsp.launcher.livestream.LiveCadenceProfile.FAST
+        }
+        assertFalse("Rápido não cabe em 2693 ms", rapido.available)
+        assertTrue(rapido.reason.contains("não cabe"))
+    }
+
+    @Test
+    fun `small sem pacote float efetiva CPU nao finge NPU`() {
+        val rota = WhisperSelectors.cadenceRouteCost(
+            modelLabel = "small",
+            savedHardware = Hardware.NPU,
+            admitted = true,
+            turboVerificado = 3,
+            floatPronto = false,
+        )
+        assertTrue(rota.source.startsWith("NAO_MEDIDO"))
+        val opcoes = br.gov.sp.pcsp.launcher.livestream.LiveStreamingGovernor.options(rota)
+        assertTrue(opcoes.all { it.available })
+    }
+
+    @Test
     fun `hardware depende do SoC modelo e versao verificada`() {
         for (hardware in listOf(Hardware.HYBRID, Hardware.NPU)) {
             assertEquals(Choice.UNSUPPORTED_SOC, WhisperSelectors.choice(hardware, false, true, 3))

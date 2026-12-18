@@ -445,7 +445,7 @@ object WhisperOrtRoute {
                             // cai no caminho estimado (KIND_EST), como antes.
                             val chunkMs = bytes.size / 32L
                             val segs = WhisperOrtLiveSegments.paraLiveSegmentTime(t, chunkMs)
-                            LiveChunkResult.Success(t.text, segs)
+                            LiveChunkResult.Success(t.text, segs, telemetry = result.telemetria)
                         }
                     }
                 }

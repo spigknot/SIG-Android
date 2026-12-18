@@ -184,6 +184,41 @@ class LiveFinalPrefixReemitTest {
     }
 
     @Test
+    fun palavraNovaComMesmaNormaLongeDaConfirmadaNaoEhReemissao() {
+        // ASW5E §2.4 — a norma "tranquilo" existe em COMMITTED às 10 s, mas a
+        // fala nova do fecho (25–26 s, antes do piso de 2 s do último
+        // confirmado às 30,5 s) está longe do span confirmado e não está entre
+        // as 8 últimas confirmadas. A regra antiga ("norma em qualquer ponto")
+        // a descartava; a contraparte local a mantém.
+        val st = StreamState()
+        val committed = mutableListOf(word("tranquilo", 10000, 10500))
+        for (i in 0 until 12) {
+            committed.add(word("palavra$i", 12000 + i * 1000L, 12500 + i * 1000L))
+        }
+        committed.add(word("fim", 30000, 30500))
+        st.committed.addAll(committed.map { it.copy() })
+        st.committedInWindow.addAll(committed.map { it.copy() })
+        val ws = 25000L * 16
+        val we = 31000L * 16
+        val inp = PassInput(
+            generation = 1,
+            wsSample = ws,
+            weSample = we,
+            words = listOf("tranquilo"),
+            segments = listOf(seg("tranquilo", 0, 1000)),
+            reason = Reason.FINAL_STOP,
+            declaredLevel = "SEGMENT",
+            decodeEndSample = we,
+            decodeHadPad = false,
+            wordTimes = emptyList(),
+        )
+        val r = onPass(st, inp)
+        assertEquals(0, st.finalPrefixReemitDropped)
+        assertTrue("fala nova tem de entrar", r.delta.contains("tranquilo"))
+        assertEquals(2, st.committed.count { it.norm == "tranquilo" })
+    }
+
+    @Test
     fun c1Asw3fC2ContinuaIgual() {
         val f1 = asw3fF1()
         assertEquals(listOf("A", "viatura", "segue", "em", "patrulhamento", "permanente."), f1.delta)

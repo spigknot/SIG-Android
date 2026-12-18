@@ -209,6 +209,12 @@ object Contract {
     // tem "A" em 15.970 ms contra "alto." em 17.560 ms (1,59 s): com 1 s a fala
     // nova seria descartada, entao a margem e 2 s.
     const val FINAL_PREFIX_REEMIT_TOL_MS = 2L * DUP_SPAN_TOL_MS
+    // ASW5E §2.4: contraparte local do fecho. A reemissao so vale com a mesma
+    // norma/valor perto do span bruto (tolerancia acima) OU entre as N ultimas
+    // confirmadas antes de committedCoverageEnd. N pre-registrado = 8; antes a
+    // regra aceitava qualquer ocorrencia da norma em COMMITTED e descartava
+    // palavra nova (N1-B, 15 palavras).
+    const val FINAL_PREFIX_REEMIT_NEAR_WORDS = 8
     const val DUP_PHRASE_GAP_MS = 250L
     const val EXIT_CEILING_TOL_MS = 200L
     // ASW1W SS2.1: dedupe do proprio lote (mesma norma/valor + overlap>=50% das duas spans)
@@ -667,6 +673,8 @@ class StreamState(var generation: Int = 1) {
     // ASW5C SS2.1: palavras do bruto descartadas como reemissao do prefixo na
     // FINAL_STOP quando o corte por sufixo nao encontra alinhamento.
     var finalPrefixReemitDropped = 0
+    /** ASW5E §2.4 — superfícies descartadas pelo fecho, para auditoria do N1-B. */
+    val finalPrefixReemitDroppedWords: MutableList<String> = mutableListOf()
     var schedDeferredAdvances = 0
     var dupCommitDropped = 0
     var closureEdgeResolved = 0
@@ -1805,8 +1813,26 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
         val committedCoverageEnd = st.committed.lastOrNull()?.approxEndSample
         if (committedCoverageEnd == null) emptySet() else {
             val floor = committedCoverageEnd - Contract.FINAL_PREFIX_REEMIT_TOL_MS * 16L
+            val tolSamples = Contract.FINAL_PREFIX_REEMIT_TOL_MS * 16L
+            val near = st.committed
+                .filter { it.approxEndSample <= committedCoverageEnd }
+                .takeLast(Contract.FINAL_PREFIX_REEMIT_NEAR_WORDS)
             raw.indices.filter { i ->
-                raw[i].approxEndSample < floor && st.committed.any { it.norm == raw[i].norm }
+                val rw = raw[i]
+                if (rw.approxEndSample >= floor) {
+                    false
+                } else if (near.any { sameValue(it, rw) }) {
+                    true
+                } else {
+                    st.committed.any { cw ->
+                        sameValue(cw, rw) && Contract.overlapLen(
+                            cw.approxStartSample - tolSamples,
+                            cw.approxEndSample + tolSamples,
+                            rw.approxStartSample,
+                            rw.approxEndSample,
+                        ) > 0
+                    }
+                }
             }.toSet()
         }
     } else emptySet()
@@ -2290,6 +2316,7 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
         // continua no hCurr/raw (sem reescrever COMMITTED).
         if ((hOff + idx) in finalPrefixReemitIdx) {
             st.finalPrefixReemitDropped += 1
+            st.finalPrefixReemitDroppedWords.add(raw[hOff + idx].surface)
             kNew = idx + 1
             continue
         }

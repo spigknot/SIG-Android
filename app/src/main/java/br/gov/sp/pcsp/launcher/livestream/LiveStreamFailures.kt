@@ -1,6 +1,27 @@
 package br.gov.sp.pcsp.launcher.livestream
 
 /**
+ * ASW5E §2.1 — telemetria de UMA janela decodificada no backend (rota HTP/ORT).
+ *
+ * Os contadores vêm do WhisperOrtHtpLoopBackend por janela (não cumulativos):
+ * `voltasCpu`/`passosCpu`/`passosHtp`, motivo da volta (`limite:...` ou
+ * `falha:...`), tokens gerados e tamanho do prompt, e se os decoders CPU já
+ * foram carregados. `queueMs`/`inferMs` separam o tempo de espera do tempo de
+ * inferência medido no produtor.
+ */
+data class LiveDecodeTelemetry(
+    val voltasCpu: Int = 0,
+    val passosCpu: Int = 0,
+    val passosHtp: Int = 0,
+    val motivoVoltaCpu: String? = null,
+    val tokensGerados: Int = 0,
+    val tokensPrompt: Int = 0,
+    val decodersCpuCarregados: Boolean = false,
+    val queueMs: Long? = null,
+    val inferMs: Long? = null,
+)
+
+/**
  * ASW5B §2.4 — **falha de decode da janela**, tipada e localizada.
  *
  * O defeito da ASW5 era o silêncio: os 7 chunks falhos do `Equilibrado` e os 6
@@ -41,6 +62,12 @@ data class LiveDecodeFailure(
     val recoverable: Boolean = true,
     /** Instante da falha no relógio da sessão (ms). */
     val atMs: Long = 0L,
+    /** ASW5E §2.2 — PCM pedido/entregue, origem e alinhamento quando a falha é de leitura. */
+    val requestedBytes: Long? = null,
+    val deliveredBytes: Long? = null,
+    val origin: String? = null,
+    val alignment: String? = null,
+    val missingSamples: Long? = null,
 ) {
     val windowMs: Long get() = maxOf(0L, (windowEndSample - windowStartSample) / 16L)
 
@@ -57,6 +84,15 @@ data class LiveDecodeFailure(
     fun withThermal(reading: LiveThermalReading): LiveDecodeFailure =
         if (thermalStatus != 0 || headroom != null || skinC != null) this
         else copy(thermalStatus = reading.thermalStatus, headroom = reading.headroom, skinC = reading.skinC)
+
+    /** ASW5E §2.2 — preenche a proveniência da leitura PCM que falhou. */
+    fun withPcmRead(read: LivePcmWindowRead): LiveDecodeFailure = copy(
+        requestedBytes = read.requestedBytes,
+        deliveredBytes = read.deliveredBytes,
+        origin = read.origin,
+        alignment = read.alignment,
+        missingSamples = read.missingSamples,
+    )
 
     /** Objeto JSON do recibo por passada (§2.7) / evento de instrumentação. */
     fun toJson(): org.json.JSONObject {
@@ -76,6 +112,11 @@ data class LiveDecodeFailure(
         o.put("skin_c", skinC ?: org.json.JSONObject.NULL)
         o.put("recoverable", recoverable)
         o.put("at_ms", atMs)
+        o.put("pcm_requested_bytes", requestedBytes ?: org.json.JSONObject.NULL)
+        o.put("pcm_delivered_bytes", deliveredBytes ?: org.json.JSONObject.NULL)
+        o.put("pcm_origin", origin ?: org.json.JSONObject.NULL)
+        o.put("pcm_alignment", alignment ?: org.json.JSONObject.NULL)
+        o.put("pcm_missing_samples", missingSamples ?: org.json.JSONObject.NULL)
         return o
     }
 }
@@ -94,6 +135,8 @@ object LiveDecodePhase {
     const val DECODER: String = "decoder"
     /** Backend QNN/HTP/. */
     const val QNN: String = "qnn"
+    /** ASW5E — leitura do PCM da janela (anel/spool/alinhamento). */
+    const val PCM: String = "pcm"
     /** Não classificada — nunca omitida. */
     const val UNKNOWN: String = "desconhecida"
 

@@ -16,7 +16,11 @@ package br.gov.sp.pcsp.launcher
 object WhisperOrtWav {
     /** PCM16 LE mono do microfone, sem conversão de mídia ou arquivo intermediário. */
     internal fun pcm16Mono(bytes: ByteArray): FloatArray {
-        require(bytes.isNotEmpty() && bytes.size % 2 == 0) { "PCM16 mono incompleto" }
+        // ASW5E §2.2 — mensagem não confunde vazio (janela fora do anel) com
+        // byte ímpar (fronteira de amostra). O caminho ao vivo já recusa a
+        // janela antes daqui com pedido/entregue/origem no recibo.
+        require(bytes.isNotEmpty()) { "PCM16 vazio" }
+        require(bytes.size % 2 == 0) { "PCM16 com ${bytes.size} bytes (ímpar)" }
         return FloatArray(bytes.size / 2) { i ->
             ((bytes[2 * i].toInt() and 255) or (bytes[2 * i + 1].toInt() shl 8)) / 32768f
         }

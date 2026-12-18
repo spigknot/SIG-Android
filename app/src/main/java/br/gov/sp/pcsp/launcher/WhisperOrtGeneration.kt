@@ -1,5 +1,7 @@
 package br.gov.sp.pcsp.launcher
 
+import br.gov.sp.pcsp.launcher.livestream.LiveDecodeTelemetry
+
 /**
  * Laço de geração greedy do Whisper sobre um backend injetável
  * (ORT1-D03/D04/D06, corrigido no adendo1 §1).
@@ -543,6 +545,13 @@ interface WhisperOrtBackend : AutoCloseable {
      * (80 no small) — é o que o transcriber usa para escolher o frontend.
      */
     val melBinsDetectados: Int get() = WhisperOrtFrontend.N_MELS
+
+    /**
+     * ASW5E §2.1 — telemetria da ÚLTIMA janela deste backend (o produtor lê
+     * depois de cada transcrição). Backends que não expõem contadores devolvem
+     * `null`; o recibo grava zero/null declarado, nunca inventa volta.
+     */
+    val telemetriaJanela: LiveDecodeTelemetry? get() = null
 }
 
 /**

@@ -250,6 +250,134 @@ class LiveStreamSessionTest {
         assertEquals(LiveCadenceProfile.BALANCED, decisao2.effective)
     }
 
+    private fun falha(rota: String = "ORT") = LiveDecodeFailure(
+        exceptionType = "Teste",
+        phase = LiveDecodePhase.DECODER,
+        route = rota,
+        message = "falha injetada",
+        recoverable = true,
+    )
+
+    @Test
+    fun finalStopEncadeadaRespeitaTetoDaRota() {
+        val relogio = Relogio(0L)
+        val s = sessao(
+            LiveStreamAgenda.G1, relogio,
+            route = LiveRouteCost(1_100L, "R1", maxWindowMs = 12_000L),
+        )
+        s.writePcm16(pcmBytes(30 * 16_000))
+        s.requestStop(0L)
+        val p1 = s.onTick()!!
+        assertEquals(Reason.FINAL_STOP, p1.reason)
+        assertEquals(0L, p1.wsSample)
+        assertEquals(12L * 16_000, p1.weSample)
+        assertEquals(0L, p1.padSamples)
+        assertFalse(p1.decodeHadPad)
+        assertNotNull(s.onPassCompleted(p1, decode("um")))
+
+        val p2 = s.onTick()!!
+        assertEquals(Reason.FINAL_STOP, p2.reason)
+        assertEquals(12L * 16_000, p2.wsSample)
+        assertEquals(24L * 16_000, p2.weSample)
+        assertEquals(0L, p2.padSamples)
+        assertNotNull(s.onPassCompleted(p2, decode("dois")))
+
+        val p3 = s.onTick()!!
+        assertEquals(Reason.FINAL_STOP, p3.reason)
+        assertEquals(24L * 16_000, p3.wsSample)
+        assertEquals(30L * 16_000, p3.weSample)
+        assertEquals(4_800L, p3.padSamples)
+        assertTrue(p3.decodeHadPad)
+        assertNotNull(s.onPassCompleted(p3, decode("tres")))
+        assertTrue(s.isFinalApplied())
+
+        val rec = s.finalize()
+        assertEquals("FINAL_STOP", rec.finalPassReason)
+        assertEquals(p3.passIndex, rec.finalPassSeq)
+        assertEquals(300L, rec.finalPassPadMs)
+    }
+
+    @Test
+    fun pararSemTetoPassaDe3sComTetoFicaAbaixoDe3s() {
+        fun tempoParar(cap: Long?): Double {
+            val relogio = Relogio(20_000L)
+            val s = sessao(
+                LiveStreamAgenda.G1, relogio,
+                route = LiveRouteCost(1_100L, "R1", maxWindowMs = cap),
+            )
+            s.writePcm16(pcmBytes(20 * 16_000))
+            s.requestStop(20_000L)
+            var guard = 0
+            while (!s.isFinalApplied() && guard++ < 10) {
+                val p = s.onTick() ?: break
+                val winS = (p.weSample - p.wsSample) / 16_000.0
+                val custo = if (winS > 12.0) 9.0 else 0.5 + 0.05 * winS
+                relogio.ms += (custo * 1000.0).toLong()
+                s.onPassCompleted(p, decode("x"), decodeSecondsOverride = custo)
+            }
+            assertTrue("a final precisa ter sido aplicada", s.isFinalApplied())
+            return s.finalize().clickToTerminalS
+        }
+        val semTeto = tempoParar(null)
+        val comTeto = tempoParar(12_000L)
+        assertTrue("janela de 20 s sem teto custa 9 s: $semTeto", semTeto > 3.0)
+        assertTrue("finais encadeadas ≤12 s fecham em ≤3 s: $comTeto", comTeto <= 3.0)
+    }
+
+    @Test
+    fun finalExisteMesmoQuandoAFinalFalhaDuasVezes() {
+        val relogio = Relogio(0L)
+        val s = sessao(LiveStreamAgenda.G1, relogio)
+        s.writePcm16(pcmBytes(4 * 16_000))
+        s.requestStop(0L)
+        val f1 = s.onTick()!!
+        val o1 = s.onPassFailed(f1, falha())
+        assertNotNull(o1)
+        assertFalse("primeira falha ainda retenta", o1!!.applied)
+        val f2 = s.onTick()!!
+        assertEquals(Reason.FINAL_STOP, f2.reason)
+        val o2 = s.onPassFailed(f2, falha())
+        assertNotNull(o2)
+        assertTrue("final vazia entra depois do teto", o2!!.applied)
+        assertTrue(s.isFinalApplied())
+        val rec = s.finalize()
+        assertEquals("FINAL_STOP", rec.finalPassReason)
+        assertEquals(300L, rec.finalPassPadMs)
+    }
+
+    @Test
+    fun drenoDeEofRegistraAFinalStopNoRecibo() {
+        val relogio = Relogio(0L)
+        val s = sessao(LiveStreamAgenda.G1, relogio)
+        s.writePcm16(pcmBytes(3 * 16_000))
+        s.beginEofDrain(0L)
+        var ultimo: LivePassPlan? = null
+        while (true) {
+            val p = s.nextDrainPlan() ?: break
+            ultimo = p
+            s.completeDrain(p, decode("x"))
+        }
+        assertNotNull(ultimo)
+        assertEquals(Reason.FINAL_STOP, ultimo!!.reason)
+        val rec = s.finalize()
+        assertEquals("FINAL_STOP", rec.finalPassReason)
+        assertEquals(300L, rec.finalPassPadMs)
+    }
+
+    @Test
+    fun preempcaoContaUmaVezNoRecibo() {
+        val relogio = Relogio(1_250L)
+        val s = sessao(LiveStreamAgenda.G1, relogio)
+        s.writePcm16(pcmBytes(20_000))
+        val plano = s.onTick()!!
+        s.requestStop(1_250L)
+        relogio.ms = 1_550L
+        val o = s.onPassCompleted(plano, decode("x"), preempted = true)
+        assertNotNull(o)
+        assertFalse(o!!.applied)
+        assertEquals(1, s.preemptionCount())
+    }
+
     @Test
     fun cancelamentoViraCancelledSemConfirmarCaudaNemCriarNovoTerminal() {
         val relogio = Relogio(1250L)

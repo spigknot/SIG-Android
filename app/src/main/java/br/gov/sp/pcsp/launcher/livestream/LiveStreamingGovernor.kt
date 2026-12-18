@@ -118,6 +118,12 @@ const val LIVE_THERMAL_HEADROOM_LIMIT: Double = 1.0
 data class LiveRouteCost(
     val decodeMsPerWindow: Long,
     val source: String = "medido",
+    /**
+     * ASW5E §2.1 — teto de janela da rota em ms (`null` = parâmetros atuais).
+     * A rota HTP medida em 12 s (R1/turbo e small NPU) não pode receber janela
+     * maior que a faixa em que o custo foi medido; a final é encadeada.
+     */
+    val maxWindowMs: Long? = null,
 )
 
 /**

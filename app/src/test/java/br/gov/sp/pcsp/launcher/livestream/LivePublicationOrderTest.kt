@@ -77,6 +77,31 @@ class LivePublicationOrderTest {
     }
 
     @Test
+    fun committedEhEspinhaDorsalMesmoComSpanInterpoladoForaDeOrdem() {
+        val committed = listOf(
+            w("a", 0, 100),
+            w("b", 900, 1_000),
+            w("c", 400, 500),
+        )
+        val ordem = LivePublicationOrder.order(committed, emptyList())
+        assertTrue("há span, mas a ordem de COMMITTED não muda", ordem.timestamped)
+        assertEquals(listOf("a", "b", "c"), ordem.tokens.map { it.surface })
+    }
+
+    @Test
+    fun ambiguidadeVaiParaOFimDaSequenciaConfirmadaContinua() {
+        val committed = listOf(w("a", 0, 100), w("b", 100, 200), w("c", 200, 300))
+        val forced = listOf(w("x", 150, 250))
+        val ordem = LivePublicationOrder.order(committed, forced)
+        // x sobrepõe b/c; não entra no meio da sequência contínua a-b-c.
+        assertEquals(listOf("a", "b", "c", "x"), ordem.tokens.map { it.surface })
+        assertEquals(
+            listOf("COMMITTED", "COMMITTED", "COMMITTED", "FORCED"),
+            ordem.tokens.map { it.className },
+        )
+    }
+
+    @Test
     fun semTempoNaoSeInventaOrdemEZeraDeclarado() {
         val committed = listOf(Word("bom", "bom", 0, 0, 0), Word("dia", "dia", 0, 0, 0))
         val forced = listOf(Word("todos", "todos", 0, 0, 0))

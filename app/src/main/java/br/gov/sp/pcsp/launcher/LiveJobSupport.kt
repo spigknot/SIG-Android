@@ -1,5 +1,6 @@
 package br.gov.sp.pcsp.launcher
 
+import br.gov.sp.pcsp.launcher.livestream.LiveDecodeTelemetry
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -44,6 +45,8 @@ sealed class LiveChunkResult {
     data class Success(
         val text: String,
         val segments: List<LiveSegmentTime> = emptyList(),
+        /** ASW5E §2.1 — telemetria do backend desta janela (quando houver). */
+        val telemetry: LiveDecodeTelemetry? = null,
     ) : LiveChunkResult()
 
     /** Silêncio LEGÍTIMO: no_speech do nativo ou portão de energia (R7: só

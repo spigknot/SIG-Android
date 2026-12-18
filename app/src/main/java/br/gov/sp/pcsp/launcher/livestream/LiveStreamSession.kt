@@ -116,6 +116,19 @@ data class LiveStreamTrace(
     val thermalStatus: Int = 0,
     val headroom: Double? = null,
     val skinC: Double? = null,
+    /** ASW5E §2.1 — fila separada da inferência (ms). */
+    val queueMs: Long? = null,
+    val inferMs: Long? = null,
+    /** ASW5E §2.1 — contadores da rota HTP desta janela (delta por janela). */
+    val voltasCpu: Int = 0,
+    val passosCpu: Int = 0,
+    val passosHtp: Int = 0,
+    val motivoVoltaCpu: String? = null,
+    val tokensGerados: Int = 0,
+    val tokensPrompt: Int = 0,
+    val decodersCpuCarregados: Boolean = false,
+    /** ASW5E §2.2 — PCM pedido/entregue/origem/alinhamento da janela. */
+    val pcmRead: LivePcmWindowRead? = null,
 ) {
     val wsMs: Long get() = wsSample / 16L
     val weMs: Long get() = weSample / 16L
@@ -142,6 +155,20 @@ data class LiveStreamTrace(
         o.put("decode_had_pad", decodeHadPad)
         o.put("pad_samples", padSamples)
         o.put("decode_s", decodeS)
+        o.put("queue_ms", queueMs ?: org.json.JSONObject.NULL)
+        o.put("infer_ms", inferMs ?: org.json.JSONObject.NULL)
+        o.put("voltas_cpu", voltasCpu)
+        o.put("passos_cpu", passosCpu)
+        o.put("passos_htp", passosHtp)
+        o.put("motivo_volta_cpu", motivoVoltaCpu ?: org.json.JSONObject.NULL)
+        o.put("tokens_gerados", tokensGerados)
+        o.put("tokens_prompt", tokensPrompt)
+        o.put("decoders_cpu_carregados", decodersCpuCarregados)
+        o.put("pcm_requested_bytes", pcmRead?.requestedBytes ?: org.json.JSONObject.NULL)
+        o.put("pcm_delivered_bytes", pcmRead?.deliveredBytes ?: org.json.JSONObject.NULL)
+        o.put("pcm_origin", pcmRead?.origin ?: org.json.JSONObject.NULL)
+        o.put("pcm_alignment", pcmRead?.alignment ?: org.json.JSONObject.NULL)
+        o.put("pcm_audio_completo", pcmRead?.audioCompleto ?: org.json.JSONObject.NULL)
         o.put("catch_up", catchUp)
         o.put("drain", drain)
         o.put("words_raw", org.json.JSONArray(words))
@@ -297,12 +324,13 @@ class LiveStreamSession(
 
     /** PCM da janela `[ws, we)` + `padSamples` de silêncio digital, em bytes S16LE. */
     @Synchronized
-    fun readWindowPcmBytes(wsSample: Long, weSample: Long, padSamples: Long = 0L): ByteArray {
-        val bytes = buffer.readRange(wsSample, weSample)
-        val padBytes = (padSamples * Pcm.BYTES_PER_SAMPLE).toInt().coerceAtLeast(0)
-        if (padBytes == 0) return bytes
-        return bytes.copyOf(bytes.size + padBytes)
-    }
+    fun readWindowPcmBytes(wsSample: Long, weSample: Long, padSamples: Long = 0L): ByteArray =
+        readWindowPcmDetailed(wsSample, weSample, padSamples).bytes
+
+    /** ASW5E §2.2 — PCM da janela com pedido/entregue, origem e alinhamento. */
+    @Synchronized
+    fun readWindowPcmDetailed(wsSample: Long, weSample: Long, padSamples: Long = 0L): LivePcmWindowRead =
+        buffer.readWindow(wsSample, weSample, padSamples)
 
     /** PCM da janela como amostras (para decodificador/diagnóstico). */
     @Synchronized
@@ -362,6 +390,12 @@ class LiveStreamSession(
             return scheduleFinal(nowMs)
         }
         if (inFlight != null) return null
+        // ASW5E §2.1 — com teto de rota, uma janela de teto inteiramente já
+        // analisada não pode prender a agenda em schedWs (o contrato pode
+        // manter st.ws atrás de analysedEnd enquanto há pendência). Avança o
+        // início para o fim analisado; o blocos seguintes continuam.
+        val capRotaSamples = route.maxWindowMs?.takeIf { it > 0L }?.times(Pcm.SAMPLES_PER_MS)
+        if (capRotaSamples != null && schedWs + capRotaSamples <= analysedEnd) schedWs = analysedEnd
 
         val captured = capturedSamples()
         val lagS = (captured - analysedEnd) / 16000.0
@@ -379,12 +413,16 @@ class LiveStreamSession(
 
         val plan: LivePassPlan
         if (catchUp) {
-            val catchWinMs = minOf(32000L, 12000L + committer.state.ceilingDeferEpisode * 2000L)
+            val capRota = route.maxWindowMs
+            val catchWinBase = minOf(32000L, 12000L + committer.state.ceilingDeferEpisode * 2000L)
+            val catchWinMs = if (capRota != null && capRota > 0L) minOf(catchWinBase, capRota) else catchWinBase
             val blkEnd = minOf(schedWs + catchWinMs * 16L, captured)
             plan = buildPlan(nowMs, schedWs, blkEnd, Reason.STREAMING, blkEnd, false, 0L,
                 capturedAtSchedule = captured, catchUp = true)
         } else {
-            val capMs = if (committer.state.ceilingDeferEpisode > 0) 32000L else 16000L
+            val capBase = if (committer.state.ceilingDeferEpisode > 0) 32000L else 16000L
+            val capRota = route.maxWindowMs
+            val capMs = if (capRota != null && capRota > 0L) minOf(capBase, capRota) else capBase
             val we = if (captured - schedWs > capMs * 16L) minOf(captured, schedWs + capMs * 16L) else captured
             if (we <= analysedEnd) return null
             plan = buildPlan(nowMs, schedWs, we, Reason.STREAMING, we, false, 0L, capturedAtSchedule = captured)
@@ -394,19 +432,27 @@ class LiveStreamSession(
     }
 
     private fun scheduleFinal(nowMs: Long): LivePassPlan {
-        val we = finalAudioEndSample
-        val padSamples = tailPadMs * Pcm.SAMPLES_PER_MS
+        // ASW5E §2.1 — a rota HTP tem teto de janela; a passada final que
+        // precisaria de mais tempo vira passadas finais encadeadas de até o
+        // teto. Cada elo é FINAL_STOP (mesma regra de fechamento/alinhamento do
+        // contrato); só o último leva o pad de 300 ms e fecha o estado.
+        val capSamples = route.maxWindowMs?.takeIf { it > 0L }?.times(Pcm.SAMPLES_PER_MS)
+        if (capSamples != null && schedWs + capSamples <= analysedEnd) schedWs = analysedEnd
+        val remaining = finalAudioEndSample - schedWs
+        val last = capSamples == null || capSamples <= 0L || remaining <= capSamples
+        val we = if (last) finalAudioEndSample else schedWs + capSamples!!
+        val padSamples = if (last) tailPadMs * Pcm.SAMPLES_PER_MS else 0L
         val plan = buildPlan(
             scheduledMs = nowMs,
             wsSample = schedWs,
             weSample = we,
             reason = Reason.FINAL_STOP,
             decodeEndSample = we,
-            decodeHadPad = true,
+            decodeHadPad = last,
             padSamples = padSamples,
             capturedAtSchedule = finalAudioEndSample,
         )
-        finalPlan = plan
+        if (last) finalPlan = plan else finalPlan = null
         inFlight = plan
         return plan
     }
@@ -556,12 +602,13 @@ class LiveStreamSession(
         decode: LiveWindowDecode,
         decodeSecondsOverride: Double? = null,
         preempted: Boolean = false,
+        decodeStartedAtMs: Long? = null,
     ): LivePassOutcome? {
         if (finalized || cancelled) return null
         if (inFlight !== plan) return null
         val nowMs = clock.nowMs()
         var reused = false
-        if (stopRequested && finalPlan == null) {
+        if (stopRequested && finalPlan == null && plan.reason != Reason.FINAL_STOP) {
             val waitRealMs = maxOf(0L, nowMs - stopClickMs)
             inflightRealWaitMs = waitRealMs
             val withinWait = waitRealMs <= LIVE_INFLIGHT_WAIT_MS
@@ -570,6 +617,7 @@ class LiveStreamSession(
                 // Passada obsoleta: descarta sem tocar no estado.
                 inFlight = null
                 val reason = if (preempted) "PREEMPTADO_APOS_250MS" else "NAO_CONCLUIU_EM_250MS"
+                if (preempted) preemptions += 1
                 inflightReceipt = LiveInflightReceipt(true, LIVE_INFLIGHT_WAIT_MS, false, reason, waitRealMs)
                 return LivePassOutcome(plan, null, applied = false, reusedInflight = false)
             }
@@ -616,7 +664,17 @@ class LiveStreamSession(
         // `blkEnd < captured` do catch-up dava outra origem de janela.
         val capturedNow = plan.capturedAtSchedule
         // Após a passada (espelho do harness da linha PC).
-        if (plan.catchUp) {
+        // ASW5E §2.1 — elo intermediário da final encadeada: a agenda continua
+        // no fim do elo, sem reordenar/trim do estado (a junção é do contrato;
+        // o próximo elo é outra FINAL_STOP até o fim do áudio).
+        val finalEloIntermediario = !reused && plan.reason == Reason.FINAL_STOP &&
+            plan.weSample < finalAudioEndSample
+        if (finalEloIntermediario) {
+            analysedEnd = maxOf(analysedEnd, plan.weSample)
+            buffer.addAnalysed(plan.wsSample, plan.weSample)
+            schedWs = plan.weSample
+            finalPlan = null
+        } else if (plan.catchUp) {
             analysedEnd = maxOf(analysedEnd, plan.weSample)
             buffer.addAnalysed(plan.wsSample, plan.weSample)
             var desired = if (plan.weSample < capturedNow) plan.weSample - 2000L * 16L else state.ws
@@ -662,11 +720,11 @@ class LiveStreamSession(
         }
         val decodeS = decodeSecondsOverride ?: (nowMs - plan.scheduledMs) / 1000.0
         tdecHatS = Governor.updateHat(tdecHatS, decodeS)
-        if (plan.reason == Reason.FINAL_STOP) {
+        if (plan.reason == Reason.FINAL_STOP && (reused || plan.weSample >= finalAudioEndSample)) {
             finalApplied = true
             finalPlan = plan
         }
-        recordTrace(plan, decode, result, nowMs, reused, decodeS)
+        recordTrace(plan, decode, result, nowMs, reused, decodeS, decodeStartedAtMs)
         return LivePassOutcome(plan, result, applied = true, reusedInflight = reused)
     }
 
@@ -677,9 +735,17 @@ class LiveStreamSession(
         completedMs: Long,
         reused: Boolean,
         decodeS: Double,
+        decodeStartedAtMs: Long? = null,
+        decodeEndedAtMs: Long? = null,
     ) {
         val st = committer.state
         val reading = lastDecision?.thermal
+        val telem = decode.telemetry
+        val endedMs = decodeEndedAtMs ?: completedMs
+        val fila = telem?.queueMs
+            ?: decodeStartedAtMs?.let { maxOf(0L, it - plan.scheduledMs) }
+        val infer = telem?.inferMs
+            ?: decodeStartedAtMs?.let { maxOf(0L, endedMs - it) }
         traceList.add(
             LiveStreamTrace(
                 seq = traceSeq++,
@@ -709,6 +775,16 @@ class LiveStreamSession(
                 thermalStatus = reading?.thermalStatus ?: 0,
                 headroom = reading?.headroom,
                 skinC = reading?.skinC,
+                queueMs = fila,
+                inferMs = infer,
+                voltasCpu = telem?.voltasCpu ?: 0,
+                passosCpu = telem?.passosCpu ?: 0,
+                passosHtp = telem?.passosHtp ?: 0,
+                motivoVoltaCpu = telem?.motivoVoltaCpu,
+                tokensGerados = telem?.tokensGerados ?: 0,
+                tokensPrompt = telem?.tokensPrompt ?: 0,
+                decodersCpuCarregados = telem?.decodersCpuCarregados ?: false,
+                pcmRead = decode.pcmRead,
             )
         )
     }
@@ -739,13 +815,26 @@ class LiveStreamSession(
         decodeFailedSamples += maxOf(0L, plan.weSample - plan.wsSample) + plan.padSamples
         failureList.add(failure.withGeometry(plan).withThermal(thermal()).copy(atMs = clock.nowMs()))
         if (plan.reason == Reason.FINAL_STOP) {
+            val isLast = plan.weSample >= finalAudioEndSample
             failedAttemptsAtWs += 1
             // O fecho do Parar não pode desaparecer por falha de decode: depois do
-            // teto, aplica a FINAL_STOP vazia (o trecho fica sem cobertura).
+            // teto, aplica a FINAL_STOP vazia (o trecho fica sem cobertura). Num
+            // elo intermediário da final encadeada, esgotado o teto, o trecho
+            // fica descoberto e a cadeia segue para o próximo elo (o último
+            // ainda garante a final com pad).
             if (failedAttemptsAtWs >= MAX_DECODE_ATTEMPTS) {
                 uncoveredSamples += maxOf(0L, plan.weSample - plan.wsSample)
+                if (!isLast) {
+                    analysedEnd = maxOf(analysedEnd, plan.weSample)
+                    buffer.addAnalysed(plan.wsSample, plan.weSample)
+                    schedWs = plan.weSample
+                    failedAttemptsAtWs = 0
+                    finalPlan = null
+                    return LivePassOutcome(plan, null, applied = false, reusedInflight = false)
+                }
                 finalPlan = plan
                 finalApplied = true
+                failedAttemptsAtWs = 0
                 val result = bridge.onDecode(
                     decode = LiveWindowDecode(),
                     wsSample = plan.wsSample,
@@ -856,7 +945,11 @@ class LiveStreamSession(
 
     /** Aplica um bloco do dreno (decodificação já obtida). */
     @Synchronized
-    fun completeDrain(plan: LivePassPlan, decode: LiveWindowDecode): PassResult? {
+    fun completeDrain(
+        plan: LivePassPlan,
+        decode: LiveWindowDecode,
+        decodeStartedAtMs: Long? = null,
+    ): PassResult? {
         if (finalized || cancelled) return null
         if (drainPending !== plan) return null
         drainPending = null
@@ -903,10 +996,23 @@ class LiveStreamSession(
                 thermalStatus = lastDecision?.thermal?.thermalStatus ?: 0,
                 headroom = lastDecision?.thermal?.headroom,
                 skinC = lastDecision?.thermal?.skinC,
+                queueMs = decode.telemetry?.queueMs
+                    ?: decodeStartedAtMs?.let { maxOf(0L, it - plan.scheduledMs) },
+                inferMs = decode.telemetry?.inferMs
+                    ?: decodeStartedAtMs?.let { maxOf(0L, clock.nowMs() - it) },
+                voltasCpu = decode.telemetry?.voltasCpu ?: 0,
+                passosCpu = decode.telemetry?.passosCpu ?: 0,
+                passosHtp = decode.telemetry?.passosHtp ?: 0,
+                motivoVoltaCpu = decode.telemetry?.motivoVoltaCpu,
+                tokensGerados = decode.telemetry?.tokensGerados ?: 0,
+                tokensPrompt = decode.telemetry?.tokensPrompt ?: 0,
+                decodersCpuCarregados = decode.telemetry?.decodersCpuCarregados ?: false,
+                pcmRead = decode.pcmRead,
             )
         )
         if (drainLast) {
             finalApplied = true
+            finalPlan = plan
             drainPending = null
             draining = false
             return result

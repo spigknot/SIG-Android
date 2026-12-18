@@ -64,6 +64,76 @@ class LiveRollingAudioBufferTest {
     }
 
     @Test
+    fun leituraDetalhadaTrazPedidoEntregueOrigemEAlinhamento() {
+        val buffer = LiveRollingAudioBuffer()
+        buffer.writePcm16(ByteArray(32_000))
+        val r = buffer.readWindow(0, 16_000, padSamples = 4_800)
+        assertTrue(r.audioCompleto)
+        assertEquals(16_000 + 4_800, r.deliveredSamples)
+        assertEquals(16_000 + 4_800, r.requestedSamples)
+        assertEquals((16_000 + 4_800) * 2L, r.requestedBytes)
+        assertEquals(r.bytes.size.toLong(), r.deliveredBytes)
+        assertEquals("anel", r.origin)
+        assertEquals("par", r.alignment)
+        assertTrue(LivePcmWindowGate.usable(r))
+    }
+
+    @Test
+    fun anelDescartadoReportaNaoCompletoENaoMascaraPerda() {
+        val buffer = LiveRollingAudioBuffer(ringCapacityBytes = 32_000) // 1 s
+        buffer.writePcm16(ByteArray(64_000)) // 2 s: primeiros 32.000 B saíram
+        val velha = buffer.readWindow(0, 8_000)
+        assertFalse(velha.audioCompleto)
+        assertTrue(velha.bytes.isEmpty())
+        assertEquals(8_000, velha.missingSamples)
+        assertFalse(LivePcmWindowGate.usable(velha))
+        val parcial = buffer.readWindow(12_000, 20_000)
+        assertFalse(parcial.audioCompleto)
+        assertEquals(4_000, parcial.deliveredSamples)
+        assertEquals(4_000, parcial.missingSamples)
+        val msg = LivePcmWindowGate.failureMessage(parcial)
+        assertTrue(msg.contains("pedido=") && msg.contains("entregue=") && msg.contains("origem=anel") && msg.contains("alinhamento=par"))
+    }
+
+    @Test
+    fun cadencia25sComAnelDe30sDetectaJanelaAntigaEParcial() {
+        val buffer = LiveRollingAudioBuffer()
+        val bloco = 40_000 // 2,5 s
+        for (i in 0 until 40) {
+            buffer.writePcm16(ByteArray(bloco * 2))
+            val capturado = (i + 1).toLong() * bloco
+            if (capturado >= 12L * 16_000L) {
+                val janela = buffer.readWindow(capturado - 12L * 16_000L, capturado)
+                assertTrue("janela recente tem de estar inteira no anel", janela.audioCompleto)
+            }
+        }
+        val total = 40L * bloco // 100 s
+        val antiga = buffer.readWindow(0, 12L * 16_000L)
+        assertFalse(antiga.audioCompleto)
+        assertTrue(antiga.bytes.isEmpty())
+        val parcial = buffer.readWindow(total - 35L * 16_000L, total - 23L * 16_000L)
+        assertFalse(parcial.audioCompleto)
+        assertTrue(parcial.deliveredSamples in 1 until 12L * 16_000L)
+        assertTrue(parcial.missingSamples > 0L)
+    }
+
+    @Test
+    fun byteImparNaoViraAmostraEAOrigemContinuaAnel() {
+        val buffer = LiveRollingAudioBuffer()
+        assertEquals(2L, buffer.writePcm16(byteArrayOf(1, 2, 3)))
+        val r = buffer.readWindow(0, 1)
+        assertTrue(r.audioCompleto)
+        assertEquals("par", r.alignment)
+        assertEquals("anel", r.origin)
+        val spool = LiveRollingAudioBuffer(spoolCapacityBytes = 1_000)
+        spool.writePcm16(ByteArray(64_000))
+        spool.spoolExcess(1_000)
+        assertEquals(0L, spool.spoolExcess(1_500)) // 750 amostras perdidas
+        assertEquals(750L, spool.lostSamples())
+        assertEquals("anel", spool.readWindow(0, 16_000).origin)
+    }
+
+    @Test
     fun chaveDeLaboratorioNasceDesligada() {
         assertFalse(LiveStreamingLab.DEFAULT_ENABLED)
         assertFalse(LiveStreamingLab.enabled(null))

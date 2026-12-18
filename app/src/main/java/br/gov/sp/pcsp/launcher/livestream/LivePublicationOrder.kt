@@ -55,41 +55,121 @@ data class LiveOrderedPublication(
 
 object LivePublicationOrder {
 
+    private data class Insertion(
+        val slot: Int,
+        val word: Word,
+        val className: String,
+        val classOrder: Int,
+        val index: Int,
+    )
+
     /**
-     * Intercala confirmadas e forçadas (e, se pedido, as provisórias) pela
-     * posição no áudio. A intercalação é um *merge* estável das duas/três
-     * sequências já ordenadas: nenhuma classe muda de ordem internamente.
+     * ASW5E §2.3 — intercala forçadas/provisórias na **espinha dorsal** de
+     * `COMMITTED` sem nunca reordenar as confirmadas (a ASW5B ordenava tudo por
+     * `approxStartSample` e trocava palavras do próprio `COMMITTED` quando os
+     * spans interpolados não seguiam a ordem de publicação; era o
+     * "de seguia andando Eu" do N1-A e a permuta do N1-B).
      *
-     * Empate de início: a palavra confirmada vem antes da forçada (a
-     * confirmação é a leitura de maior autoridade no mesmo instante), e as
-     * provisórias vêm por último no mesmo instante (são cauda).
+     * Regras:
+     * 1. a ordem relativa de `COMMITTED` é imutável (prefixo, inclusive quando
+     *    os spans são interpolados ou fora de ordem);
+     * 2. forçada/provisória só entra **entre duas confirmadas** quando o span
+     *    inteiro cai no intervalo livre `[fim da anterior, início da seguinte]`;
+     * 3. fora disso (sobreposição, span interpolado que cruza confirmada ou
+     *    sem encaixe), vai para o ponto seguro: depois da última confirmada que
+     *    termina antes dela; se esse ponto cair dentro de uma sequência
+     *    confirmada contínua, anda até o fim da sequência;
+     * 4. cada token continua carregando a sua classe.
      */
     fun order(
         committed: List<Word>,
         forced: List<Word>,
         provisional: List<Word> = emptyList(),
     ): LiveOrderedPublication {
-        val tempos = committed.any { temInfo(it) } || forced.any { temInfo(it) }
-        val sequencias = listOf(
-            LivePublishedToken.COMMITTED to committed,
-            LivePublishedToken.FORCED to forced,
-            LivePublishedToken.PROVISIONAL to provisional,
-        )
+        val tempos = committed.any { temInfo(it) } || forced.any { temInfo(it) } || provisional.any { temInfo(it) }
         if (!tempos) {
             // Sem posição: preserva a ordem de publicação (classe a classe).
-            val tokens = sequencias.flatMap { (classe, lista) ->
+            val tokens = listOf(
+                LivePublishedToken.COMMITTED to committed,
+                LivePublishedToken.FORCED to forced,
+                LivePublishedToken.PROVISIONAL to provisional,
+            ).flatMap { (classe, lista) ->
                 lista.map { LivePublishedToken(it.surface, classe, it.approxStartSample, it.approxEndSample) }
             }
             return LiveOrderedPublication(tokens, timestamped = false)
         }
-        val tokens = sequencias.flatMapIndexed { ordemClasse, (classe, lista) ->
-            lista.filter { it.surface.isNotBlank() }.mapIndexed { i, w ->
-                // Desempate estável: posição, depois classe, depois índice original.
-                Triple(w.approxStartSample to (if (temInfo(w)) 0L else 1L), ordemClasse to i,
-                    LivePublishedToken(w.surface, classe, w.approxStartSample, w.approxEndSample))
+        val size = committed.size
+        fun slotOf(w: Word): Int {
+            if (!temInfo(w) || size == 0) return size
+            // Antes da primeira / depois da última confirmada: também é fora
+            // de qualquer sequência confirmada.
+            if (temInfo(committed.first()) && w.approxEndSample <= committed.first().approxStartSample) return 0
+            if (temInfo(committed.last()) && w.approxStartSample >= committed.last().approxEndSample) return size
+            for (i in 0 until size - 1) {
+                val a = committed[i]
+                val b = committed[i + 1]
+                if (temInfo(a) && temInfo(b) &&
+                    w.approxStartSample >= a.approxEndSample && w.approxEndSample <= b.approxStartSample
+                ) return i + 1
             }
-        }.sortedWith(compareBy({ it.first.first }, { it.first.second }, { it.second.first }, { it.second.second }))
-            .map { it.third }
+            // Ambíguo: depois da última confirmada que termina antes do início
+            // da palavra; nunca no meio de uma sequência contínua.
+            var safe = 0
+            for (i in 0 until size) {
+                val c = committed[i]
+                if (temInfo(c) && c.approxEndSample <= w.approxStartSample) safe = i + 1
+            }
+            var k = safe
+            if (k in 1 until size) {
+                var prevEnd = committed[k - 1].approxEndSample
+                while (k < size && temInfo(committed[k]) &&
+                    committed[k].approxStartSample <= prevEnd
+                ) {
+                    prevEnd = maxOf(prevEnd, committed[k].approxEndSample)
+                    k++
+                }
+            }
+            return k
+        }
+        val insertions = ArrayList<Insertion>()
+        forced.forEachIndexed { i, w ->
+            if (w.surface.isNotBlank()) {
+                insertions.add(Insertion(slotOf(w), w, LivePublishedToken.FORCED, 1, i))
+            }
+        }
+        provisional.forEachIndexed { i, w ->
+            if (w.surface.isNotBlank()) {
+                insertions.add(Insertion(slotOf(w), w, LivePublishedToken.PROVISIONAL, 2, i))
+            }
+        }
+        val tokens = ArrayList<LivePublishedToken>(size + insertions.size)
+        for (slot in 0..size) {
+            insertions.filter { it.slot == slot }
+                .sortedWith(
+                    compareBy<Insertion>(
+                        { if (temInfo(it.word)) it.word.approxStartSample else Long.MAX_VALUE },
+                        { it.classOrder },
+                        { it.index },
+                    )
+                )
+                .forEach {
+                    tokens.add(
+                        LivePublishedToken(
+                            it.word.surface, it.className,
+                            it.word.approxStartSample, it.word.approxEndSample,
+                        )
+                    )
+                }
+            if (slot < size) {
+                val c = committed[slot]
+                tokens.add(
+                    LivePublishedToken(
+                        c.surface, LivePublishedToken.COMMITTED,
+                        c.approxStartSample, c.approxEndSample,
+                    )
+                )
+            }
+        }
         return LiveOrderedPublication(tokens, timestamped = true)
     }
 
