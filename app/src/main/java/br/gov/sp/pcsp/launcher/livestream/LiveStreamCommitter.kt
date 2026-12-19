@@ -148,6 +148,7 @@ fun livePassInput(
     decodeHadPad = decodeHadPad,
     wordTimes = decode.wordTimes,
     passIndex = passIndex,
+    loopAborted = decode.telemetry?.loopAbortado ?: false,
 )
 
 /** Ponte para a função normativa (evita ambiguidade com o membro `onPass`). */

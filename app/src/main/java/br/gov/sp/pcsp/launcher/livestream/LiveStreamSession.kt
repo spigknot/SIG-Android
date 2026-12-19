@@ -360,6 +360,19 @@ class LiveStreamSession(
     private val contractMutant: Mutant
         get() = if (asw5lLegacyFinal || asw5mRule) Mutant.NONE else variant
 
+    /**
+     * ASW6A §5.1 — variante de teto 28 s (cabe em uma passada de encoder de
+     * 30 s). O default permanece o de produção (32 s); a variante existe só
+     * atrás de [Mutant.ASW6A_CEILING_28], porque o replay das 7 células ASW5I
+     * mostrou regressão conclusiva no Equilibrado.
+     */
+    private val ceiling28Variant: Boolean get() = variant == Mutant.ASW6A_CEILING_28
+    private val ceilingDeferMaxMs: Long get() = if (ceiling28Variant) 28_000L else 32_000L
+    private val catchUpEffectiveMaxMs: Long get() =
+        if (ceiling28Variant) minOf(catchUpMaxWindowMs, 28_000L)
+        else minOf(32_000L, catchUpMaxWindowMs)
+    private val finalEloBaseMs: Long get() = if (ceiling28Variant) 28_000L else 32_000L
+
     /** Ponte: única porta para o contrato (evidência e `PassInput` na mesma função). */
     val bridge = LiveStreamBridge(generation = generation, level = level, mutant = contractMutant)
     val committer: LiveStreamCommitter get() = bridge.committer
@@ -391,6 +404,8 @@ class LiveStreamSession(
     private var inflightReceipt: LiveInflightReceipt = LiveInflightReceipt.absent()
     private var finalPlan: LivePassPlan? = null
     private var finalApplied: Boolean = false
+    /** ASW6A §5.4 — corte real do prefixo confirmado na passada final (recibo). */
+    private var finalCommittedPrefixCut: Int = 0
     private var finalized: Boolean = false
     private var cancelled: Boolean = false
 
@@ -612,7 +627,7 @@ class LiveStreamSession(
         // ASW5L — H/I/bisect reproduzem a agenda como ela era na rodada; o default
         // (NONE) mantem o comportamento ASW5J/K. A candidata catch-up<=16s tambem
         // vale no conjunto H (min com catchUpMaxWindowMs).
-        val catchCeilingMs = if (catchUp) minOf(32_000L, catchUpMaxWindowMs) else 32_000L
+        val catchCeilingMs = if (catchUp) catchUpEffectiveMaxMs else ceilingDeferMaxMs
         if (!asw5mActive && asw5lClampOn && schedWs + catchCeilingMs * 16L <= analysedEnd) {
             // Deixa 1 s de janela além do analisado para o próximo plano não
             // nascer com `we <= analysedEnd` (que não agenda passada nenhuma).
@@ -636,8 +651,8 @@ class LiveStreamSession(
         val plan: LivePassPlan
         if (catchUp) {
             val capRota = route.maxWindowMs
-            val catchTeto = minOf(32_000L, catchUpMaxWindowMs)
-            var catchWinBase = if (asw5lH) minOf(32_000L, catchUpMaxWindowMs, 12000L + committer.state.ceilingDeferEpisode * 2000L)
+            val catchTeto = catchUpEffectiveMaxMs
+            var catchWinBase = if (asw5lH) minOf(catchUpEffectiveMaxMs, 12000L + committer.state.ceilingDeferEpisode * 2000L)
                 else minOf(catchTeto, 12000L + committer.state.ceilingDeferEpisode * 2000L)
             // ASW5I — se a janela de catch-up termina antes do já analisado, usa
             // a janela máxima (32 s; ASW5K candidata: o teto de catch-up) para a
@@ -650,10 +665,10 @@ class LiveStreamSession(
             plan = buildPlan(nowMs, schedWs, blkEnd, Reason.STREAMING, blkEnd, false, 0L,
                 capturedAtSchedule = captured, catchUp = true)
         } else {
-            var capBase = if (committer.state.ceilingDeferEpisode > 0) 32000L else 16000L
+            var capBase = if (committer.state.ceilingDeferEpisode > 0) ceilingDeferMaxMs else 16000L
             // ASW5I — a janela de 16 s não pode terminar antes do já analisado
-            // (senão `we <= analysedEnd` prende a agenda); nesse caso usa 32 s.
-            if (asw5lClampOn && capBase < 32000L && schedWs + capBase * 16L <= analysedEnd) capBase = 32000L
+            // (senão `we <= analysedEnd` prende a agenda); nesse caso usa o teto.
+            if (asw5lClampOn && capBase < ceilingDeferMaxMs && schedWs + capBase * 16L <= analysedEnd) capBase = ceilingDeferMaxMs
             val capRota = route.maxWindowMs
             val capMs = if (capRota != null && capRota > 0L) minOf(capBase, capRota) else capBase
             var we = if (captured - schedWs > capMs * 16L) minOf(captured, schedWs + capMs * 16L) else captured
@@ -727,7 +742,11 @@ class LiveStreamSession(
         // dos elos FINAL_STOP passar de 2,5 s.
         enforceStopBudget(finalAudioEndSample, stepS)
         if (!asw5lLegacyFinal) {
-            val tetoFinalSamples = 32000L * Pcm.SAMPLES_PER_MS + (stepS * 16000.0).toLong()
+            val tetoBaseSamples = finalEloBaseMs * Pcm.SAMPLES_PER_MS + (stepS * 16000.0).toLong()
+            // ASW6A §5.1 — na variante 28 s, o elo final também não passa dos
+            // 30 s do encoder (28 s + cadência pode chegar a 30,5 s no Longo).
+            val tetoFinalSamples = if (!ceiling28Variant) tetoBaseSamples
+                else minOf(tetoBaseSamples, 30_000L * Pcm.SAMPLES_PER_MS)
             val capRotaSamples = route.maxWindowMs?.takeIf { it > 0L }?.times(Pcm.SAMPLES_PER_MS)
             val capSamples = if (capRotaSamples != null) minOf(capRotaSamples, tetoFinalSamples) else tetoFinalSamples
             if (schedWs + capSamples <= analysedEnd) schedWs = analysedEnd
@@ -972,9 +991,19 @@ class LiveStreamSession(
         if (reused) {
             finalApplied = true
             finalPlan = plan
+            finalCommittedPrefixCut = result.committedPrefixCut
         }
         val state = committer.state
         val wsBefore = plan.wsSample
+        if (result.degenerateHold) {
+            // ASW6A §5.3 — espera: não despeja em forced, não altera prevTail e
+            // não marca o áudio como analisado; a próxima passada cobre o trecho.
+            schedWs = maxOf(state.ws, plan.wsSample)
+            val decodeS = decodeSecondsOverride ?: (nowMs - plan.scheduledMs) / 1000.0
+            tdecHatS = Governor.updateHat(tdecHatS, decodeS)
+            recordTrace(plan, decode, result, nowMs, reused, decodeS, decodeStartedAtMs, schedWsAfter = schedWs)
+            return LivePassOutcome(plan, result, applied = true, reusedInflight = reused)
+        }
         // O harness da linha PC fecha o `captured` da ITERAÇÃO EM QUE A PASSADA
         // FOI AGENDADA (val capturado pela closure `after`), não o do fim do
         // decode. O C5 expôs isto: com `capturedSamples()` do completion o
@@ -1016,7 +1045,7 @@ class LiveStreamSession(
             // a origem e a passada de 32 s é decodificada de novo (como na H); depois
             // de R repetições da mesma geometria, separa pelo contrato e avança.
             val winSamples = plan.weSample - plan.wsSample
-            val atCeiling = winSamples >= Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L
+            val atCeiling = winSamples >= ceilingDeferMaxMs * 16L
             val asw5mRepeat = asw5mRule && asw5mRepeatR > 0
             val hold = if (asw5mRepeat) {
                 result.deferred && (!atCeiling || repeatAllowedFor(plan))
@@ -1068,7 +1097,7 @@ class LiveStreamSession(
             analysedEnd = maxOf(analysedEnd, plan.weSample)
             buffer.addAnalysed(plan.wsSample, plan.weSample)
             val winSamples2 = plan.weSample - plan.wsSample
-            val atCeiling2 = winSamples2 >= Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L
+            val atCeiling2 = winSamples2 >= ceilingDeferMaxMs * 16L
             if (asw5mRule && asw5mRepeatR > 0 && result.deferred && atCeiling2) {
                 // ASW5M §2.1(a)(b) — o teto de 32 s deferido volta a ser decodificado
                 // (segura a origem, como na H) enquanto R repetições não se esgotaram;
@@ -1109,6 +1138,7 @@ class LiveStreamSession(
         if (plan.reason == Reason.FINAL_STOP && (reused || plan.weSample >= finalAudioEndSample)) {
             finalApplied = true
             finalPlan = plan
+            finalCommittedPrefixCut = result.committedPrefixCut
         }
         recordTrace(plan, decode, result, nowMs, reused, decodeS, decodeStartedAtMs, schedWsAfter = schedWs)
         return LivePassOutcome(plan, result, applied = true, reusedInflight = reused)
@@ -1548,7 +1578,9 @@ class LiveStreamSession(
         val lost = buffer.lostSamples() + uncoveredSamples +
             (if (sourceFailed) 1L else 0L)
         finalLostSamples = lost
-        val pendingSpool = buffer.spool.bytes
+        // ASW6A §5.4 — o resíduo relevante é o áudio ainda não analisado no
+        // histórico (spool em arquivo), não o contador legado `spool.bytes`.
+        val pendingSpool = buffer.pendingHistorySamples()
         committer.finalize(lostSamples = lost, pendingSpoolSamples = pendingSpool)
         val bound = if (stopRequested) finalAudioEndSample else capturedSamples()
         val gaps = buffer.coverage.gaps(0L, bound).size
@@ -1560,7 +1592,7 @@ class LiveStreamSession(
                 audioEndSample = p.weSample,
                 windowEndSampleExact = p.weSample,
                 padMs = p.padMs,
-                committedPrefixCut = 0,
+                committedPrefixCut = finalCommittedPrefixCut,
                 seq = p.passIndex,
                 reason = p.reason,
                 stopFinalReasonOk = p.reason == Reason.FINAL_STOP,

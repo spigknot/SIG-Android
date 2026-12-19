@@ -67,6 +67,7 @@ class LiveStreamingGovernorThermalTest {
         curva: List<Amostra>,
         perfil: LiveCadenceProfile,
         limiarOverride: Double? = null,
+        legadoThermal: Boolean = false,
     ): Pair<Amostra, LiveCadenceDecision>? {
         for (a in curva) {
             val leitura = LiveThermalReading(
@@ -83,7 +84,9 @@ class LiveStreamingGovernorThermalTest {
                 // Mesmo fora da proteção, o aviso tem de vir antes.
                 continue
             }
-            return a to LiveStreamingGovernor.decide(perfil, rotaR1, leitura, adaptiveStepMs = 1_000L)
+            return a to LiveStreamingGovernor.decide(
+                perfil, rotaR1, leitura, adaptiveStepMs = 1_000L, legacyAtLimitRule = legadoThermal,
+            )
         }
         return null
     }
@@ -113,7 +116,25 @@ class LiveStreamingGovernorThermalTest {
         val (aRapido, dRapido) = primeiraTroca(curva(curvaRapido), LiveCadenceProfile.FAST)!!
         assertEquals("thermal_limite", dRapido.adjustedBy)
         assertTrue("Rápido troca em ${aRapido.tS} s", aRapido.tS in 90.0..110.0)
-        assertEquals("vai ao passo mais lento que a rota comporta", LiveCadenceProfile.LONG.stepMs, dRapido.stepMs)
+        assertEquals(
+            "ASW6A §5.2: o Rápido vai primeiro para G2 (1,75 s)",
+            LiveCadenceProfile.BALANCED.stepMs, dRapido.stepMs,
+        )
+        val (aRapidoLegado, dRapidoLegado) = primeiraTroca(
+            curva(curvaRapido), LiveCadenceProfile.FAST, legadoThermal = true,
+        )!!
+        assertEquals("a regra antiga ia direto a G3", LiveCadenceProfile.LONG.stepMs, dRapidoLegado.stepMs)
+        assertEquals(aRapido.tS, aRapidoLegado.tS, 1e-9)
+        // A curva ASW5B do Rápido chega a 0,9261; aí o sinal de piora escala a G3.
+        val piora = curva(curvaRapido).first { it.headroom >= LIVE_THERMAL_HEADROOM_LONG }
+        assertEquals(
+            "headroom >= 0,92 escala para G3",
+            LiveCadenceProfile.LONG.stepMs,
+            LiveStreamingGovernor.decide(
+                LiveCadenceProfile.FAST, rotaR1,
+                LiveThermalReading(headroom = piora.headroom, thermalStatus = piora.status, source = "headroom"),
+            ).stepMs,
+        )
 
         val (aLongo, dLongo) = primeiraTroca(curva(curvaLongo), LiveCadenceProfile.LONG)!!
         assertEquals("thermal_limite", dLongo.adjustedBy)

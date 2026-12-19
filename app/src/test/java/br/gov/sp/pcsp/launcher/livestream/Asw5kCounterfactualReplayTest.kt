@@ -546,6 +546,8 @@ class Asw5kCounterfactualReplayTest {
                 .put("committed_words", st.committed.size)
                 .put("forced_words", st.forced.size)
                 .put("unresolved", st.unresolvedDropped)
+                .put("k_commit", outcome?.result?.kCommit ?: 0)
+                .put("forced_in_window", st.forcedInWindow.size)
             detail.put(row)
         }
 

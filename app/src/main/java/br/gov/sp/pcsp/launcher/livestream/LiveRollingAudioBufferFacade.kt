@@ -379,6 +379,19 @@ class LiveRollingAudioBuffer(
     /** Perda total contabilizada (spool contábil + spool em arquivo). */
     fun lostSamples(): Long = this.spool.lostSamples + this.historico.lostSamples
 
+    /**
+     * ASW6A §5.4 — amostras ainda PENDENTES (não analisadas) dentro do histórico
+     * em arquivo. O histórico guarda o que saiu do anel; o que já foi coberto
+     * pelo ledger de análise não é pendência. O contador legado `spool.bytes`
+     * não é usado em produção.
+     */
+    fun pendingHistorySamples(): Long {
+        val from = historico.retainedFromSample
+        val to = historico.retainedToSample
+        if (to <= from) return 0L
+        return coverage.gaps(from, to).sumOf { it.last - it.first + 1 }
+    }
+
     /** Libera o arquivo do spool (chamado no fim da sessão). */
     fun closeHistory() = this.historico.close()
 }

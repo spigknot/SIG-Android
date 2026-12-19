@@ -136,6 +136,7 @@ class LiveStreamBridge(
             decodeHadPad = decodeHadPad,
             wordTimes = decode.wordTimes,
             passIndex = passIndex,
+            loopAborted = decode.telemetry?.loopAbortado ?: false,
             mutant = mutant,
         )
         val r = committer.onPass(inp)

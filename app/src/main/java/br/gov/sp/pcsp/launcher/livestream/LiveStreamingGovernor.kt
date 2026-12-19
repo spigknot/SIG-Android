@@ -108,6 +108,16 @@ const val LIVE_THERMAL_HEADROOM_SWAP: Double = 0.85
 const val LIVE_THERMAL_HEADROOM_WARN: Double = 0.80
 
 /**
+ * ASW6A §5.2 — escalonamento do Rápido: em `atLimit` ele vai primeiro para
+ * BALANCED (1,75 s). Só cai para LONG (2,5 s) se um destes sinais de piora
+ * aparecer. A calibração é de um único aparelho (PJA110) e será reavaliada com
+ * as curvas reais das ASW5D/G/H/I.
+ */
+const val LIVE_THERMAL_HEADROOM_LONG: Double = 0.92
+const val LIVE_THERMAL_STATUS_LONG: Int = 2
+const val LIVE_SKIN_LONG_C: Double = 45.5
+
+/**
  * ASW5H §2 — intervalo mínimo entre leituras do `PowerManager.getThermalHeadroom`.
  *
  * ASW5G: o laço ao vivo chamava `thermal()` a cada poll de ~50 ms (a decisão era
@@ -248,6 +258,8 @@ object LiveStreamingGovernor {
         route: LiveRouteCost,
         thermal: LiveThermalReading = LiveThermalReading.unavailable(),
         adaptiveStepMs: Long? = null,
+        /** ASW6A §5.2 — reproduz o comportamento anterior (Rápido direto a LONG). */
+        legacyAtLimitRule: Boolean = false,
     ): LiveCadenceDecision {
         var effective = requested
         var adjustedBy: String? = null
@@ -270,13 +282,22 @@ object LiveStreamingGovernor {
         }
 
         if (thermal.atLimit) {
-            // ASW4B — a proteção do Equilibrado é G2 (1,75 s), o contrato do
-            // perfil "governador G0→G2"; nos demais perfis vai ao passo mais
-            // lento que a rota comporta (contrato da ASW4).
-            val protected = if (requested == LiveCadenceProfile.BALANCED) {
-                if (supported(LiveCadenceProfile.BALANCED, route)) LiveCadenceProfile.BALANCED else null
-            } else {
-                LiveCadenceProfile.entries.lastOrNull { supported(it, route) }
+            // ASW6A §5.2 — o Rápido em proteção vai primeiro a BALANCED; só
+            // escala a LONG com headroom/status/pele piores. Equilibrado e Longo
+            // mantêm o contrato anterior; o parâmetro legado permite ao teste
+            // reproduzir a regra antiga (Rápido direto a LONG).
+            val fastEscalation = !legacyAtLimitRule && (
+                (thermal.headroom != null && thermal.headroom >= LIVE_THERMAL_HEADROOM_LONG) ||
+                    thermal.thermalStatus >= LIVE_THERMAL_STATUS_LONG ||
+                    (thermal.skinC != null && thermal.skinC >= LIVE_SKIN_LONG_C)
+                )
+            val protected = when {
+                requested == LiveCadenceProfile.BALANCED ->
+                    if (supported(LiveCadenceProfile.BALANCED, route)) LiveCadenceProfile.BALANCED else null
+                requested == LiveCadenceProfile.FAST && !legacyAtLimitRule && !fastEscalation ->
+                    if (supported(LiveCadenceProfile.BALANCED, route)) LiveCadenceProfile.BALANCED
+                    else LiveCadenceProfile.entries.lastOrNull { supported(it, route) }
+                else -> LiveCadenceProfile.entries.lastOrNull { supported(it, route) }
             }
             val protectedStep = protected?.stepMs
             if (protectedStep != null && protectedStep > stepMs) {

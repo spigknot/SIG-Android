@@ -135,6 +135,16 @@ enum class Mutant { NONE, ANCHOR_NO_EVIDENCE, VAD_GLOBAL, ANCHOR_AMBIGUOUS_PICK,
     // com orçamento ignorado e repetição ilimitada para os testes da regra.
     ASW5M_R0, ASW5M_R1_BUDGET, ASW5M_R1_NO_BUDGET, ASW5M_R2_BUDGET,
     ASW5M_MUT_UNLIMITED_REPEAT, ASW5M_MUT_BUDGET_IGNORED,
+    // ASW6A §4/§5 — variantes de teste (não alteram o default do produto):
+    // trava `forcedInWindow` limitada ao span (diagnóstico, nunca produto);
+    // passada degenerada no teto tratada como espera (limite 2) e mutantes
+    // que provam o limite e a guarda de silêncio.
+    ASW6A_FORCED_SPAN_ONLY, ASW6A_DEGENERATE_HOLD,
+    ASW6A_MUT_DEGENERATE_UNLIMITED, ASW6A_MUT_SILENCE_MASK,
+    // ASW6A §5.1 — teto de adiamento e elo final em 28 s (cabe em uma passada
+    // de encoder de 30 s). Fica como variante: o replay de 7 células ASW5I
+    // mostrou regressão conclusiva no Equilibrado (ver relatório ASW6A).
+    ASW6A_CEILING_28,
 }
 
 data class CriticalSuspect(val norm: String, val surface: String, val startSample: Long, val endSample: Long, val via: String)
@@ -162,6 +172,8 @@ data class PassInput(
     val wordTimes: List<SegmentTime> = emptyList(),
     val vadGlobalBool: Boolean = false,
     val passIndex: Int = 0,
+    /** ASW6A §5.3 — a passada abortou por loop no decoder (fato do motor). */
+    val loopAborted: Boolean = false,
 )
 
 data class PassResult(
@@ -187,6 +199,10 @@ data class PassResult(
     val bridgePoolSize: Int = -1,
     val bridgeCut: Int = -1,
     val deferred: Boolean = false,
+    /** ASW6A §5.3 — passada degenerada no teto virou espera (nada despejado/alterado). */
+    val degenerateHold: Boolean = false,
+    /** ASW3F §3.2 — prefixo confirmado que o `FINAL_STOP` reemitiu e foi cortado. */
+    val committedPrefixCut: Int = 0,
 )
 
 object Contract {
@@ -697,6 +713,12 @@ class StreamState(var generation: Int = 1) {
     // ASW1U: telemetria de adiamento de teto, fronteira por token e curas de latch
     var ceilingDeferred = 0
     var ceilingDeferEpisode = 0
+    // ASW6A §5.3 — passadas degeneradas no teto: até 2 seguidas viram espera;
+    // esgotado o limite, o caminho normal volta até uma passada não degenerada.
+    var degenerateStreak = 0
+    var degenerateExhausted = false
+    var degenerateHeld = 0
+    var degenerateNormalAfterLimit = 0
     var tokenBoundaryWords = 0
     var bridgeSuspectHealed = 0
     val healedCriticalSuspects = mutableListOf<CriticalSuspect>()
@@ -1767,6 +1789,43 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
         while (st.hypHistory.size > Contract.HYP_HISTORY_MAX) st.hypHistory.removeAt(0)
     }
 
+    // ASW6A §5.3 — passada degenerada no teto: `loop_abortado=true` ou ≤ 2
+    // palavras em janela ≥ 8 s com evidência de fala. Até 2 passadas seguidas
+    // são espera (não despeja nada em forced e não altera prevTail); esgotado o
+    // limite, o caminho normal volta até uma passada não degenerada. A regra só
+    // existe atrás das chaves ASW6A_DEGENERATE_HOLD/MUT_*; o default fica igual.
+    val silenceCoversWindow = Contract.silenceCovers(inp.evidence, ws, we) ||
+        (inp.evidenceAbs != null && Contract.silenceCovers(inp.evidenceAbs, ws, we))
+    val silenceMasked = mutant == Mutant.ASW6A_MUT_SILENCE_MASK && silenceCoversWindow
+    val sparseDegenerate = windowMs >= 8000.0 && raw.isNotEmpty() && raw.size <= 2 &&
+        (mutant == Mutant.ASW6A_MUT_SILENCE_MASK || !silenceCoversWindow)
+    val degenerate = reason == Reason.STREAMING && windowMs >= Contract.HARD_WINDOW_CEILING_MS &&
+        (inp.loopAborted || sparseDegenerate || silenceMasked)
+    if (degenerate && (mutant == Mutant.ASW6A_DEGENERATE_HOLD ||
+        mutant == Mutant.ASW6A_MUT_DEGENERATE_UNLIMITED || mutant == Mutant.ASW6A_MUT_SILENCE_MASK)
+    ) {
+        val unlimited = mutant == Mutant.ASW6A_MUT_DEGENERATE_UNLIMITED
+        val mask = mutant == Mutant.ASW6A_MUT_SILENCE_MASK
+        if (!st.degenerateExhausted || unlimited || mask) {
+            if (st.degenerateStreak < 2 || unlimited || mask) {
+                st.degenerateStreak += 1
+                st.degenerateHeld += 1
+                return PassResult(
+                    partial = false, trim = null, stall = st.stall,
+                    committedText = st.committedText(), forcedText = st.forcedText(),
+                    provisionalText = st.provisionalText(),
+                    pendingDiv = st.pendingDiv.map { it.surface }, level = level,
+                    deferred = true, degenerateHold = true,
+                )
+            }
+            st.degenerateExhausted = true
+            st.degenerateNormalAfterLimit += 1
+        }
+    } else if (!degenerate) {
+        st.degenerateStreak = 0
+        st.degenerateExhausted = false
+    }
+
     fun ceilingOnEmpty(): PassResult {
         if (windowMs >= Contract.HARD_WINDOW_CEILING_MS) st.ceilingBlocked = true
         return PassResult(
@@ -1915,8 +1974,10 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
     // ASW3F SS3.2: no fechamento final, o prefixo ja confirmado e o maior
     // sufixo de committed/forced que o raw reemite; a cauda seguinte e
     // confirmada pelo passe final (guardas continuam valendo).
+    var finalCommittedPrefixCut = 0
     if (reason == Reason.FINAL_STOP && level != "NONE") {
         cut = Contract.finalCommittedPrefixCut(raw, p)
+        finalCommittedPrefixCut = cut
         ratio = 1.0
         cutAmb = false
     }
@@ -2384,7 +2445,17 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
         st.pendingOmissionSuspect = pendingNew.isNotEmpty() && divergent.isNotEmpty() &&
             anchor != null && (astatusRaw == "UNIQUE" || astatusRaw == "AMBIGUOUS") &&
             anchor.currStart < anchor.prevStart
-        if (st.forcedInWindow.isNotEmpty() && !(healedOld || discardOk)) {
+        // ASW6A §4.2 — variante de diagnóstico: a trava só bloqueia palavras
+        // cujo span se sobrepõe ao das forçadas (nunca fala nova posterior).
+        // Default (NONE) continua bloqueando todo k, como antes.
+        val forcedBlocked = st.forcedInWindow.isNotEmpty() && !(healedOld || discardOk) &&
+            (mutant != Mutant.ASW6A_FORCED_SPAN_ONLY ||
+                hCurr.take(k).any { w ->
+                    st.forcedInWindow.any { f ->
+                        Contract.overlapLen(w.approxStartSample, w.approxEndSample, f.approxStartSample, f.approxEndSample) > 0L
+                    }
+                })
+        if (forcedBlocked) {
             if (k > 0) { st.posteriorBlocked += 1; st.diagForcedBlocked += 1 }
             k = 0
         }
@@ -2598,7 +2669,7 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
         pendingDiv = st.pendingDiv.map { it.surface },
         stall = st.stall, level = level, ratio = ratio, cutAmbiguous = cutAmb,
         nonSpeechFiltered = filteredNow, bridgePoolSize = p.size, bridgeCut = cut,
-        deferred = deferredPass,
+        deferred = deferredPass, committedPrefixCut = finalCommittedPrefixCut,
     )
 }
 // ASW1V SS2.1: residuo atribuivel ao loop por regiao registrada:

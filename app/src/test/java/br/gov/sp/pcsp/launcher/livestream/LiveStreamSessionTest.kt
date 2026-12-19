@@ -47,6 +47,7 @@ class LiveStreamSessionTest {
         profile: LiveCadenceProfile = LiveCadenceProfile.BALANCED,
         route: LiveRouteCost = LiveRouteCost(900L, "R1"),
         thermal: () -> LiveThermalReading = { LiveThermalReading.unavailable() },
+        variant: Mutant = Mutant.NONE,
     ): LiveStreamSession {
         val s = LiveStreamSession(
             generation = 1,
@@ -57,6 +58,7 @@ class LiveStreamSessionTest {
             phaseMs = 0L,
             tailPadMs = 300L,
             initialTdecHatS = 0.55,
+            variant = variant,
         )
         s.attach(relogio, thermal)
         return s
@@ -420,6 +422,39 @@ class LiveStreamSessionTest {
         }
         assertTrue("o cenário precisa exercitar janela de 32 s", viu32)
         assertEquals("0 amostras descobertas", 0L, s.uncoveredSamples())
+        val rec = s.finalize()
+        assertNotEquals(JobTerminalState.ERROR, rec.terminal)
+    }
+
+    @Test
+    fun varianteAsw6aCeiling28LimitaJanelaEEloFinalAbaixoDe30s() {
+        // ASW6A §5.1 — a variante de 28 s cabe em uma passada de encoder de 30 s;
+        // o default continua em 32 s (decisão VARIANTE por regressão no replay).
+        val relogio = Relogio(0L)
+        val s = sessao(
+            LiveStreamAgenda.G3, relogio,
+            route = LiveRouteCost(900L, "R1"),
+            variant = Mutant.ASW6A_CEILING_28,
+        )
+        s.committer.state.ceilingDeferEpisode = 10
+        for (i in 0 until 40) s.writePcm16(pcmBytes(40_000)) // 100 s
+        relogio.ms = 100_000L
+        var viu28 = false
+        var guard = 0
+        while (guard++ < 40) {
+            val p = s.onTick() ?: break
+            assertTrue("janela da variante <= 28 s", p.weSample - p.wsSample <= 28L * 16_000L)
+            if (p.weSample - p.wsSample == 28L * 16_000L) viu28 = true
+            s.onPassCompleted(p, decode("segmento"))
+        }
+        assertTrue("a variante precisa exercitar a janela de 28 s", viu28)
+        s.requestStop(100_000L)
+        guard = 0
+        while (!s.isFinalApplied() && guard++ < 20) {
+            val p = s.onTick() ?: break
+            assertTrue("elo final da variante <= 30 s", p.weSample - p.wsSample <= 30L * 16_000L)
+            s.onPassCompleted(p, decode("fim"))
+        }
         val rec = s.finalize()
         assertNotEquals(JobTerminalState.ERROR, rec.terminal)
     }
