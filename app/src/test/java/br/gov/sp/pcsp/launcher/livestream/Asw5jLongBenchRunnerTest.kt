@@ -534,22 +534,37 @@ out.put("terminals", receipt.terminalCount)
                 var i = w
                 while (i < cells.size) {
                     val cell = cells[i]
-                    val o = runCell(
-                        cell, pcm, cli, model, cacheDir, File(workRoot, cell.id), costModel,
-                        costMode, threads, label, thermalMs, stopMs, pcmSha, audioTag,
-                    )
+                    val o: JSONObject = try {
+                        runCell(
+                            cell, pcm, cli, model, cacheDir, File(workRoot, cell.id), costModel,
+                            costMode, threads, label, thermalMs, stopMs, pcmSha, audioTag,
+                        )
+                    } catch (t: Throwable) {
+                        // ASW5J — uma célula que falha não pode matar o worker em
+                        // silêncio (célula some do JSON): registra o erro e segue.
+                        System.err.println("BENCH_ERRO ${cell.id}: $t")
+                        t.printStackTrace()
+                        JSONObject()
+                            .put("label", label).put("cell", cell.id)
+                            .put("profile", cell.profile.wire).put("phase_ms", cell.phaseMs)
+                            .put("error", t.toString())
+                    }
                     synchronized(lock) {
                         results[i] = o
                         val arr = JSONArray()
                         for (k in results.indices) results[k]?.let { arr.put(it) }
                         File(outDir, "bancada-$label-$costMode.json").writeText(arr.toString(1), Charsets.UTF_8)
-                        println("BENCH_CELULA ${o.getString("cell")} term=${o.getJSONObject("counters").getString("terminal")} " +
-                            "passes=${o.getInt("passes")} cli=${o.getInt("cli_decodes")} cache=${o.getInt("cache_hits")} " +
-                            "committed=${o.getJSONObject("counters").getInt("committed_words")} " +
-                            "forced=${o.getJSONObject("counters").getInt("forced_words")} " +
-                            "unresolved=${o.getJSONObject("counters").getInt("unresolved")} " +
-                            "maxwin=${o.getDouble("max_window_s")} " +
-                            "click=${o.getDouble("click_to_terminal_s")}")
+                        if (o.has("error")) {
+                            println("BENCH_CELULA ${o.getString("cell")} ERRO=${o.getString("error")}")
+                        } else {
+                            println("BENCH_CELULA ${o.getString("cell")} term=${o.getJSONObject("counters").getString("terminal")} " +
+                                "passes=${o.getInt("passes")} cli=${o.getInt("cli_decodes")} cache=${o.getInt("cache_hits")} " +
+                                "committed=${o.getJSONObject("counters").getInt("committed_words")} " +
+                                "forced=${o.getJSONObject("counters").getInt("forced_words")} " +
+                                "unresolved=${o.getJSONObject("counters").getInt("unresolved")} " +
+                                "maxwin=${o.getDouble("max_window_s")} " +
+                                "click=${o.getDouble("click_to_terminal_s")}")
+                        }
                     }
                     i += workers
                 }
