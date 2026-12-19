@@ -1,6 +1,19 @@
 package br.gov.sp.pcsp.launcher.livestream
 
 import br.gov.sp.pcsp.launcher.JobTerminalState
+import java.security.MessageDigest
+
+/** ASW5I §2 — SHA-256 hex (minúsculo) de bytes; usado nos digests do recibo. */
+fun sha256Hex(bytes: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+/**
+ * ASW5I §2 — digest canônico dos spans de evidência (VAD/silêncio absoluto):
+ * `kind:start:end;...` em ordem, SHA-256 hex. Replay e produção usam a mesma
+ * serialização para provar que a entrada foi idêntica.
+ */
+fun evidenceDigest(spans: List<Evidence>): String =
+    sha256Hex(spans.joinToString(";") { "${it.kind}:${it.startSample}:${it.endSample}" }.toByteArray(Charsets.UTF_8))
 
 /**
  * ASW4B — `LiveStreamSession`: o **dono da sessão ao vivo** quando a chave de
@@ -137,6 +150,14 @@ data class LiveStreamTrace(
     val truncado: Boolean = false,
     /** ASW5E §2.2 — PCM pedido/entregue/origem/alinhamento da janela. */
     val pcmRead: LivePcmWindowRead? = null,
+    /** ASW5I §2 — digest SHA-256 da evidência VAD de pausa (spans). */
+    val evidenceSha256: String? = null,
+    /** ASW5I §2 — digest SHA-256 da evidência de silêncio absoluto (spans). */
+    val evidenceAbsSha256: String? = null,
+    /** ASW5I §2 — capturado no instante do agendamento (por que a cauda é do tamanho que é). */
+    val capturedAtScheduleSample: Long = -1L,
+    /** ASW5I §2 — início da agenda depois do passo desta passada (scheduler no recibo). */
+    val schedWsAfterSample: Long = -1L,
 ) {
     val wsMs: Long get() = wsSample / 16L
     val weMs: Long get() = weSample / 16L
@@ -189,6 +210,15 @@ data class LiveStreamTrace(
         o.put("pcm_origin", pcmRead?.origin ?: org.json.JSONObject.NULL)
         o.put("pcm_alignment", pcmRead?.alignment ?: org.json.JSONObject.NULL)
         o.put("pcm_audio_completo", pcmRead?.audioCompleto ?: org.json.JSONObject.NULL)
+        // ASW5I §2 — entrada exata do replay: digests do PCM entregue ao motor e
+        // dos spans de evidência (VAD/silêncio absoluto), mais o captured da agenda.
+        o.put("pcm_sha256", pcmRead?.bytes?.let { sha256Hex(it) } ?: org.json.JSONObject.NULL)
+        o.put("evidence_sha256", evidenceSha256 ?: org.json.JSONObject.NULL)
+        o.put("evidence_abs_sha256", evidenceAbsSha256 ?: org.json.JSONObject.NULL)
+        o.put("captured_at_schedule_sample",
+            if (capturedAtScheduleSample >= 0L) capturedAtScheduleSample else org.json.JSONObject.NULL)
+        o.put("sched_ws_after_sample",
+            if (schedWsAfterSample >= 0L) schedWsAfterSample else org.json.JSONObject.NULL)
         o.put("catch_up", catchUp)
         o.put("drain", drain)
         o.put("words_raw", org.json.JSONArray(words))
@@ -435,7 +465,14 @@ class LiveStreamSession(
     /** Próxima passada, se houver. Chamar no instante `t` (o relógio injetado). */
     @Synchronized
     fun onTick(): LivePassPlan? {
-        if (finalized || cancelled || draining) return null
+        if (finalized || cancelled) return null
+        if (draining) {
+            if (!stopRequested || drainPending != null) return null
+            // ASW5I — o clique durante o dreno de EOF preempta o dreno: a final
+            // parte do ponto já drenado e fecha com a mesma garantia de tempo.
+            if (drainWs > schedWs) schedWs = drainWs
+            draining = false
+        }
         val nowMs = clock.nowMs()
         if (stopRequested) {
             if (inFlight != null) return null
@@ -457,6 +494,23 @@ class LiveStreamSession(
         if (lagS > 20.0) catchUp = true
         if (catchUp && lagS < 6.0) catchUp = false
 
+        // ASW5I — a agenda não pode ficar presa atrás do que já foi analisado:
+        // a janela de 16 s (ou catch-up) que termina antes de `analysedEnd` nunca
+        // passaria do já analisado (`we <= analysedEnd`) e o áudio capturado
+        // cresceria sem passada (cauda de 39 s no Longo). No primeiro caso, usa a
+        // janela de 32 s do adiamento para a passada alcançar o áudio novo;
+        // só quando nem 32 s alcançam o início é antecipado para analysedEnd-32 s,
+        // separando/resolvendo apenas o que ficaria fora do teto.
+        val st0 = committer.state
+        if (schedWs + 32000L * 16L <= analysedEnd) {
+            // Deixa 1 s de janela além do analisado para o próximo plano não
+            // nascer com `we <= analysedEnd` (que não agenda passada nenhuma).
+            val limite = analysedEnd - 32000L * 16L + 1000L * 16L
+            separateUnconfirmedBefore(st0, limite, "?", Mutant.NONE, st0.lastEvidenceAbs)
+            resolvePendingUnresolved(st0, limite)
+            schedWs = maxOf(st0.ws, limite)
+        }
+
         val (stepS, decision) = stepDecision()
         val needS = stepS + if (firstTrigger) phaseMs / 1000.0 else 0.0
         if (captured <= analysedEnd || (captured - analysedEnd).toDouble() < needS * 16000.0) {
@@ -469,7 +523,10 @@ class LiveStreamSession(
         val plan: LivePassPlan
         if (catchUp) {
             val capRota = route.maxWindowMs
-            val catchWinBase = minOf(32000L, 12000L + committer.state.ceilingDeferEpisode * 2000L)
+            var catchWinBase = minOf(32000L, 12000L + committer.state.ceilingDeferEpisode * 2000L)
+            // ASW5I — se a janela de catch-up termina antes do já analisado, usa
+            // a janela máxima (32 s) para a passada alcançar o áudio novo.
+            if (schedWs + catchWinBase * 16L <= analysedEnd) catchWinBase = 32000L
             val catchWinMs = if (capRota != null && capRota > 0L) minOf(catchWinBase, capRota) else catchWinBase
             var blkEnd = minOf(schedWs + catchWinMs * 16L, captured)
             if (failedAttemptsAtWs > 0) blkEnd = retryAlternative(schedWs, blkEnd)
@@ -477,7 +534,10 @@ class LiveStreamSession(
             plan = buildPlan(nowMs, schedWs, blkEnd, Reason.STREAMING, blkEnd, false, 0L,
                 capturedAtSchedule = captured, catchUp = true)
         } else {
-            val capBase = if (committer.state.ceilingDeferEpisode > 0) 32000L else 16000L
+            var capBase = if (committer.state.ceilingDeferEpisode > 0) 32000L else 16000L
+            // ASW5I — a janela de 16 s não pode terminar antes do já analisado
+            // (senão `we <= analysedEnd` prende a agenda); nesse caso usa 32 s.
+            if (capBase < 32000L && schedWs + capBase * 16L <= analysedEnd) capBase = 32000L
             val capRota = route.maxWindowMs
             val capMs = if (capRota != null && capRota > 0L) minOf(capBase, capRota) else capBase
             var we = if (captured - schedWs > capMs * 16L) minOf(captured, schedWs + capMs * 16L) else captured
@@ -749,11 +809,15 @@ class LiveStreamSession(
         } else if (plan.catchUp) {
             analysedEnd = maxOf(analysedEnd, plan.weSample)
             buffer.addAnalysed(plan.wsSample, plan.weSample)
-            var desired = if (plan.weSample < capturedNow) plan.weSample - 2000L * 16L else state.ws
+            // ASW5I — o início da próxima janela nunca regride atrás da janela atual
+            // (a fallback `state.ws` reabria a cauda em dezenas de segundos).
+            var desired = maxOf(state.ws, plan.weSample - 2000L * 16L)
             if (result.trim != null) desired = maxOf(desired, result.trim)
             var nw = desired
             val firstUnc = if (level == "NONE") null else earliestUnconfirmedStart(state)
-            if (result.deferred) {
+            // ASW5I — o adiamento do teto só vale abaixo da janela máxima (32 s);
+            // no teto, a agenda separa/resolve de forma honesta e avança.
+            if (result.deferred && (plan.weSample - plan.wsSample) < Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L) {
                 nw = wsBefore
             } else if (firstUnc != null && desired > firstUnc) {
                 if (firstUnc > wsBefore) {
@@ -770,7 +834,8 @@ class LiveStreamSession(
                         Contract.CEILING_DEFER_PRESENCE_MAX else Contract.CEILING_DEFER_MAX
                     nw = when {
                         sepMoved == 0 && nowFirst != null && nowFirst <= desired && presentNow &&
-                            state.ceilingDeferEpisode < deferMax -> {
+                            state.ceilingDeferEpisode < deferMax &&
+                            (plan.weSample - plan.wsSample) < Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L -> {
                             state.ceilingDeferred += 1
                             state.ceilingDeferEpisode += 1
                             wsBefore
@@ -788,7 +853,17 @@ class LiveStreamSession(
         } else {
             analysedEnd = maxOf(analysedEnd, plan.weSample)
             buffer.addAnalysed(plan.wsSample, plan.weSample)
-            schedWs = result.trim ?: state.ws
+            if (result.deferred && (plan.weSample - plan.wsSample) >= Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L) {
+                // ASW5I — adiamento do teto na janela máxima: separa/resolve o que
+                // está até `we` (forced/unresolved honestos) e avança a agenda.
+                separateUnconfirmedBefore(state, plan.weSample, "?", Mutant.NONE, plan.evidenceAbs)
+                resolvePendingUnresolved(state, plan.weSample)
+                schedWs = result.trim ?: maxOf(state.ws, plan.weSample - 2000L * 16L)
+            } else {
+                // ASW5I — sem trim, a próxima janela parte do início atual (nunca de um
+                // `state.ws` antigo): a cauda não volta a crescer para trás.
+                schedWs = result.trim ?: maxOf(state.ws, plan.wsSample)
+            }
         }
         val decodeS = decodeSecondsOverride ?: (nowMs - plan.scheduledMs) / 1000.0
         tdecHatS = Governor.updateHat(tdecHatS, decodeS)
@@ -796,7 +871,7 @@ class LiveStreamSession(
             finalApplied = true
             finalPlan = plan
         }
-        recordTrace(plan, decode, result, nowMs, reused, decodeS, decodeStartedAtMs)
+        recordTrace(plan, decode, result, nowMs, reused, decodeS, decodeStartedAtMs, schedWsAfter = schedWs)
         return LivePassOutcome(plan, result, applied = true, reusedInflight = reused)
     }
 
@@ -809,6 +884,7 @@ class LiveStreamSession(
         decodeS: Double,
         decodeStartedAtMs: Long? = null,
         decodeEndedAtMs: Long? = null,
+        schedWsAfter: Long = -1L,
     ) {
         val st = committer.state
         val reading = lastDecision?.thermal
@@ -862,6 +938,10 @@ class LiveStreamSession(
                 voltasCpuLimiteSemLoop = telem?.voltasCpuLimiteSemLoop ?: 0,
                 truncado = telem?.truncado ?: false,
                 pcmRead = decode.pcmRead,
+                evidenceSha256 = evidenceDigest(plan.evidence),
+                evidenceAbsSha256 = evidenceDigest(plan.evidenceAbs),
+                capturedAtScheduleSample = plan.capturedAtSchedule,
+                schedWsAfterSample = schedWsAfter,
             )
         )
     }
@@ -1010,6 +1090,7 @@ class LiveStreamSession(
     @Synchronized
     fun nextDrainPlan(): LivePassPlan? {
         if (finalized || cancelled || !draining) return null
+        if (stopRequested) return null
         if (drainPending != null) return null
         val total = capturedSamples()
         if (drainWs >= total) return null
@@ -1092,6 +1173,9 @@ class LiveStreamSession(
                     ?: decodeStartedAtMs?.let { maxOf(0L, it - plan.scheduledMs) },
                 inferMs = decode.telemetry?.inferMs
                     ?: decodeStartedAtMs?.let { maxOf(0L, clock.nowMs() - it) },
+                evidenceSha256 = evidenceDigest(plan.evidence),
+                evidenceAbsSha256 = evidenceDigest(plan.evidenceAbs),
+                capturedAtScheduleSample = plan.capturedAtSchedule,
                 voltasCpu = decode.telemetry?.voltasCpu ?: 0,
                 passosCpu = decode.telemetry?.passosCpu ?: 0,
                 passosHtp = decode.telemetry?.passosHtp ?: 0,

@@ -8260,7 +8260,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     eofDrained = true
                     sessao.beginEofDrain()
                     var guard = 0
-                    while (guard++ < 2000) {
+                    // ASW5I — um clique em Parar durante o dreno preempta o dreno:
+                    // o bloco em voo conclui, e o laço externo agenda a FINAL_STOP.
+                    while (guard++ < 2000 && !sessao.isStopRequested()) {
                         val dp = sessao.nextDrainPlan() ?: break
                         val tracesAntes = sessao.traces.size
                         val decodeStart = SystemClock.elapsedRealtime()
@@ -8275,6 +8277,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                         for (i in tracesAntes until sessao.traces.size) registrarReciboPassada(sessao.traces[i])
                         publishLiveStreamText(sessionGeneration, sessao)
                     }
+                    if (sessao.isStopRequested() && !sessao.isFinalApplied()) continue
                     break
                 }
                 Thread.sleep(50)

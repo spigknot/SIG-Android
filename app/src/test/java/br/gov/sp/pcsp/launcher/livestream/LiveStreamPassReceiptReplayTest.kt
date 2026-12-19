@@ -1,6 +1,7 @@
 package br.gov.sp.pcsp.launcher.livestream
 
 import java.io.File
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -10,6 +11,7 @@ import org.json.JSONObject
 import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import sig2.asw1.Contract
 import sig2.asw1.Evidence
 import sig2.asw1.Mutant
 import sig2.asw1.PassInput
@@ -19,8 +21,12 @@ import sig2.asw1.StreamState
 import sig2.asw1.asw1rVadEvidence
 import sig2.asw1.asw1zSilenceAbs
 import sig2.asw1.cancel
+import sig2.asw1.earliestUnconfirmedStart
 import sig2.asw1.finalize
 import sig2.asw1.onPass
+import sig2.asw1.presenceWithoutToken
+import sig2.asw1.resolvePendingUnresolved
+import sig2.asw1.separateUnconfirmedBefore
 
 /**
  * ASW5D §2.3 — **replay dos `live_stream_pass_receipt` no núcleo de referência**
@@ -53,6 +59,13 @@ import sig2.asw1.onPass
 class LiveStreamPassReceiptReplayTest {
 
     private data class Div(val pass: Int, val field: String, val ref: Any?, val app: Any?)
+
+    /** ASW5I §2 — mesma serialização do digest canônico da produção. */
+    private fun sha256Local(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun evidenceDigestLocal(spans: List<Evidence>): String =
+        sha256Local(spans.joinToString(";") { "${it.kind}:${it.startSample}:${it.endSample}" }.toByteArray(Charsets.UTF_8))
 
     private fun unwrapPayload(o: JSONObject): JSONObject {
         // ASW5D: o recibo por passada pode vir como `payload` (string JSON completa) quando
@@ -278,6 +291,11 @@ class LiveStreamPassReceiptReplayTest {
         }
 
         val st = StreamState(generation = gen)
+        // ASW5I — espelho da agenda do app: schedWs/analysedEnd para reproduzir o
+        // avanço de onTick quando a janela daqui terminaria antes do já analisado
+        // (o defeito do Longo: cauda de 39 s antes da final).
+        var schedWsReplay = 0L
+        var analysedEndReplay = 0L
         val camposPass = JSONArray()
         val janelasNaoRetidas = ArrayList<Int>()
         val janelasSemCaptura = ArrayList<Int>()
@@ -331,6 +349,49 @@ class LiveStreamPassReceiptReplayTest {
             } else {
                 ev = emptyList(); evAbs = emptyList()
             }
+            // ASW5I §2 — digests da entrada exata: PCM entregue ao motor
+            // (janela + pad do plano) e spans VAD/silêncio absoluto.
+            val planPad = r.optLong("pad_samples", 0L)
+            if (pcm != null && we > ws && ws >= 0L && we <= pcm.size.toLong()) {
+                val n = (we - ws + planPad).toInt()
+                val bytes = ByteArray(n * 2)
+                var bi = 0
+                for (i in ws.toInt() until we.toInt()) {
+                    val v = pcm[i].toInt()
+                    bytes[bi++] = (v and 0xFF).toByte()
+                    bytes[bi++] = ((v shr 8) and 0xFF).toByte()
+                }
+                val got = sha256Local(bytes)
+                if (r.has("pcm_sha256") && !r.isNull("pcm_sha256") && got != r.optString("pcm_sha256")) {
+                    divs.add(Div(p, "pcm_sha256", got, r.optString("pcm_sha256")))
+                }
+            }
+            if (r.has("evidence_sha256") && !r.isNull("evidence_sha256")) {
+                val got = evidenceDigestLocal(ev)
+                if (got != r.optString("evidence_sha256")) {
+                    divs.add(Div(p, "evidence_sha256", got, r.optString("evidence_sha256")))
+                }
+            }
+            if (r.has("evidence_abs_sha256") && !r.isNull("evidence_abs_sha256")) {
+                val got = evidenceDigestLocal(evAbs)
+                if (got != r.optString("evidence_abs_sha256")) {
+                    divs.add(Div(p, "evidence_abs_sha256", got, r.optString("evidence_abs_sha256")))
+                }
+            }
+            val isDrainPre = r.optBoolean("drain", false)
+            val isCatchPre = r.optBoolean("catch_up", false) && !isDrainPre
+            // ASW5I — espelho do avanço de onTick (cap 16/32 s): se a próxima
+            // janela não passaria do analisado, separa/resolve até analysedEnd.
+            if (!isDrainPre && razao != Reason.FINAL_STOP) run {
+                // ASW5I — espelho do avanço de onTick: só quando nem a janela de
+                // 32 s alcança o já analisado; antecipa para analysedEnd−32 s+1 s.
+                if (schedWsReplay + 32000L * 16L <= analysedEndReplay) {
+                    val limite = analysedEndReplay - 32000L * 16L + 1000L * 16L
+                    separateUnconfirmedBefore(st, limite, "?", Mutant.NONE, st.lastEvidenceAbs)
+                    resolvePendingUnresolved(st, limite)
+                    schedWsReplay = maxOf(st.ws, limite)
+                }
+            }
             val inp = PassInput(
                 generation = gen,
                 wsSample = ws,
@@ -369,9 +430,97 @@ class LiveStreamPassReceiptReplayTest {
             if (res.provisionalText != r.optString("provisional_text", "")) divs.add(Div(p, "provisional_text", res.provisionalText, r.optString("provisional_text", "")))
             if (res.pendingDiv != arrStr(r.optJSONArray("pending_div"))) divs.add(Div(p, "pending_div", res.pendingDiv, arrStr(r.optJSONArray("pending_div"))))
             if (res.level != r.optString("level", res.level)) divs.add(Div(p, "level", res.level, r.optString("level", "")))
-            if (st.committed.size != r.optInt("committed_count", -1)) divs.add(Div(p, "committed_count", st.committed.size, r.optInt("committed_count", -1)))
-            val prov = st.pendingDiv.size + st.prevTail.size
-            if (prov != r.optInt("provisional_count", -1)) divs.add(Div(p, "provisional_count", prov, r.optInt("provisional_count", -1)))
+
+            // ASW5I §2 — o recibo compara `committed_count`/`provisional_count`
+            // com o estado DEPOIS do passo do agendador do app. O replay precisa
+            // aplicar o MESMO passo (separateUnconfirmedBefore no catch-up/dreno);
+            // sem isso a divergência do Longo (passada 45) era só do instrumento.
+            val isDrain = isDrainPre
+            val isCatch = isCatchPre
+            fun conferirContagens() {
+                if (st.committed.size != r.optInt("committed_count", -1)) {
+                    divs.add(Div(p, "committed_count", st.committed.size, r.optInt("committed_count", -1)))
+                }
+                val prov = st.pendingDiv.size + st.prevTail.size
+                if (prov != r.optInt("provisional_count", -1)) {
+                    divs.add(Div(p, "provisional_count", prov, r.optInt("provisional_count", -1)))
+                }
+            }
+            val levelCell = cell.optString("level", "SEGMENT")
+            var nwAgenda: Long? = null
+            if (isDrain) {
+                // completeDrain grava o traço ANTES de atualizar o drainWs/estado.
+                conferirContagens()
+                val nd = maxOf(we - 2000L * 16L, res.trim ?: 0L)
+                val firstUncD = if (levelCell == "NONE") null else earliestUnconfirmedStart(st)
+                if (res.trim == null && firstUncD != null && firstUncD > ws && firstUncD < nd) {
+                    st.schedDeferredAdvances += 1
+                } else if (res.trim == null && levelCell != "NONE") {
+                    separateUnconfirmedBefore(st, nd, "?", Mutant.NONE, evAbs)
+                }
+            } else if (isCatch) {
+                val capturedNow = if (r.has("captured_at_schedule_sample") && !r.isNull("captured_at_schedule_sample")) {
+                    r.optLong("captured_at_schedule_sample")
+                } else {
+                    capturadoNoInstante(r.optLong("scheduled_ms", 0L))
+                }
+                var desired = maxOf(st.ws, we - 2000L * 16L)
+                if (res.trim != null) desired = maxOf(desired, res.trim)
+                var nw = desired
+                val firstUnc = if (levelCell == "NONE") null else earliestUnconfirmedStart(st)
+                if (res.deferred && (we - ws) < Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L) {
+                    nw = ws
+                } else if (firstUnc != null && desired > firstUnc) {
+                    if (firstUnc > ws) {
+                        nw = firstUnc
+                        st.schedDeferredAdvances += 1
+                    } else {
+                        val sepMoved = separateUnconfirmedBefore(st, desired, "?", Mutant.NONE, evAbs)
+                        val nowFirst = earliestUnconfirmedStart(st)
+                        val provNow = st.pendingDiv + st.prevTail
+                        val presentNow = provNow.isNotEmpty() && provNow.any { cw ->
+                            words.any { Contract.wordsAgree(cw.norm, Contract.norm(it)) }
+                        }
+                        val deferMax = if (provNow.any { presenceWithoutToken(st, it) }) {
+                            Contract.CEILING_DEFER_PRESENCE_MAX
+                        } else {
+                            Contract.CEILING_DEFER_MAX
+                        }
+                        nw = when {
+                            sepMoved == 0 && nowFirst != null && nowFirst <= desired && presentNow &&
+                                st.ceilingDeferEpisode < deferMax &&
+                                (we - ws) < Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L -> {
+                                st.ceilingDeferred += 1
+                                st.ceilingDeferEpisode += 1
+                                ws
+                            }
+                            nowFirst == null || nowFirst > desired -> desired
+                            nowFirst > ws -> {
+                                st.schedDeferredAdvances += 1
+                                nowFirst
+                            }
+                            else -> desired
+                        }
+                    }
+                }
+                nwAgenda = nw
+                conferirContagens()
+            } else {
+                if (res.deferred && (we - ws) >= Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L) {
+                    separateUnconfirmedBefore(st, we, "?", Mutant.NONE, evAbs)
+                    resolvePendingUnresolved(st, we)
+                    nwAgenda = res.trim ?: maxOf(st.ws, we - 2000L * 16L)
+                } else {
+                    nwAgenda = res.trim ?: maxOf(st.ws, ws)
+                }
+                conferirContagens()
+            }
+            if (nwAgenda != null && r.has("sched_ws_after_sample") && !r.isNull("sched_ws_after_sample")) {
+                val appNw = r.optLong("sched_ws_after_sample")
+                if (nwAgenda != appNw) divs.add(Div(p, "sched_ws_after_sample", nwAgenda, appNw))
+            }
+            analysedEndReplay = maxOf(analysedEndReplay, we)
+            if (nwAgenda != null) schedWsReplay = nwAgenda
             if (divs.size > antes) {
                 // registra o mínimo (primeira divergência da passada) na saída resumida
                 val d = divs[antes]
@@ -429,28 +578,7 @@ class LiveStreamPassReceiptReplayTest {
         val coberturaCompleta = pedidosNaoCobertos.isEmpty() && janelasSemCaptura.isEmpty() &&
             janelasNaoRetidas.isEmpty()
         var explicado = false
-        val retencaoCorrigida = janelasTruncadasAntigas.isNotEmpty() || falhasAntigas > 0
         if (divs.isNotEmpty()) {
-            val passadasFalhaAntiga = janelasFalhasAntigas.filter { it >= 0 }
-            val primeiraAtingida = listOfNotNull(
-                janelasTruncadasAntigas.minOrNull(),
-                passadasFalhaAntiga.minOrNull(),
-            ).minOrNull() ?: Int.MAX_VALUE
-            val retencaoExplica = retencaoCorrigida && coberturaCompleta &&
-                passesDiv.all { it.pass >= primeiraAtingida }
-            if (retencaoExplica) {
-                explicacoes.add(
-                    "retencao_anel_spool_ASW5F: janelas inteiras e cobertura completa " +
-                        "(0 janelas sem captura); o anel antigo de 30 s truncava " +
-                        "passadas=${janelasTruncadasAntigas.sorted()} e o recibo antigo tem " +
-                        "falhas_fluxo=${falhasFluxo.size} falhas_dreno=${falhasDreno.size} " +
-                        "(amostras=$amostrasFalhasAntigas descobertas=$descobertasAntigas) " +
-                        "que a retenção corrigida não reproduz; as passadas " +
-                        "${passadasFalhaAntiga.distinct().sorted()} não têm recibo antigo — " +
-                        "a divergência contra o recibo antigo é esperada"
-                )
-                explicado = true
-            }
             val finalPass = term?.optInt("final_pass_seq", -1) ?: -1
             val appWords = term?.optInt("committed_words", Int.MIN_VALUE) ?: Int.MIN_VALUE
             val appDrop = term?.optInt("final_prefix_reemit_dropped", Int.MIN_VALUE) ?: Int.MIN_VALUE

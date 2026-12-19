@@ -2,6 +2,7 @@ package br.gov.sp.pcsp.launcher
 
 import android.app.Activity
 import android.content.Intent
+import android.content.SharedPreferences
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -511,6 +512,47 @@ class WhisperLabActivity : Activity() {
     }
 
     /**
+     * ASW5I — ASW5H §3.1: o restore era chamado logo após `ui_final`, antes
+     * do `activity_destroy` da Activity real. Espera o ciclo de vida fechar
+     * (`activity_destroy` + `worker_finished` do MESMO `inst`) para nenhuma
+     * escrita de UI do produto acontecer depois da restauração.
+     *
+     * Devolve `true` se a Activity real já destruiu (condição que impede novas
+     * escritas no `whisper.xml`); se só o worker faltar no prazo, o restore
+     * ainda é seguro — o worker não grava SharedPreferences.
+     */
+    private fun c3WaitQuiescent(expectedInst: Int, timeoutMs: Long): Boolean {
+        val file = c3LogFile()
+        val t0 = SystemClock.elapsedRealtime()
+        val deadline = t0 + timeoutMs
+        var destroyed = false
+        var workerDone = false
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (file.isFile) {
+                val text = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
+                destroyed = Asw5PrefsRestore.destroyed(text, expectedInst)
+                workerDone = Asw5PrefsRestore.workerFinished(text, expectedInst)
+                if (destroyed && workerDone) {
+                    WhisperLabDrive.log(
+                        "c3_quiescent",
+                        "waited_ms" to (SystemClock.elapsedRealtime() - t0),
+                        "activity_destroy" to true, "worker_finished" to true,
+                        "inst_esperado" to expectedInst
+                    )
+                    return true
+                }
+            }
+            Thread.sleep(50)
+        }
+        WhisperLabDrive.log(
+            "c3_quiescent_timeout", "timeout_ms" to timeoutMs,
+            "activity_destroy" to destroyed, "worker_finished" to workerDone,
+            "inst_esperado" to expectedInst
+        )
+        return destroyed
+    }
+
+    /**
      * R15/A2 — SHA-256 do modelo, por STREAM e com cache.
      *
      * `readBytes()` de 1,6 GiB estoura a memória e a main thread; o hash tem de
@@ -672,11 +714,52 @@ class WhisperLabActivity : Activity() {
         return f
     }
 
+    /** ASW5I — lê TODAS as chaves das prefs (snapshot completo, não só 4). */
+    private fun snapshotAsw5Prefs(
+        prefs: Map<String, SharedPreferences>
+    ): Map<String, Map<String, Any?>> {
+        val out = LinkedHashMap<String, Map<String, Any?>>()
+        for ((name, sp) in prefs) {
+            val values = LinkedHashMap<String, Any?>()
+            for ((key, value) in sp.all) values[key] = value
+            out[name] = values
+        }
+        return out
+    }
+
+    /** ASW5I — repõe o valor tipado de uma chave de SharedPreferences. */
+    private fun putPrefValue(editor: SharedPreferences.Editor, key: String, value: Any?) {
+        when (value) {
+            is Boolean -> editor.putBoolean(key, value)
+            is Int -> editor.putInt(key, value)
+            is Long -> editor.putLong(key, value)
+            is Float -> editor.putFloat(key, value)
+            is String -> editor.putString(key, value)
+            is Set<*> -> editor.putStringSet(key, value.map { it.toString() }.toSet())
+            else -> editor.remove(key)
+        }
+    }
+
+    /** ASW5I — hash do arquivo XML das prefs depois do commit (evidência). */
+    private fun asw5PrefsFileSha(name: String): String? {
+        val f = File(File(applicationInfo.dataDir, "shared_prefs"), "$name.xml")
+        if (!f.isFile) return null
+        return runCatching { sha256(f.readBytes()) }.getOrNull()
+    }
+
     /**
      * ASW5 — aplica a chave do caminho novo e o perfil de cadência pelo
      * MESMO SharedPreferences que o produto lê (processo/cache compartilhados),
      * registra antes/depois e devolve o lambda de restauração. Sem extras de
      * prefs, é no-op (cenários antigos ficam idênticos). Só existe no lab.
+     *
+     * ASW5I — ASW5H §3.1: o snapshot/restore passa a cobrir TODAS as chaves
+     * (`whisper` e `model_api_settings`), não só as 4 ajustadas aqui. O
+     * `WhisperActivity` real grava chaves legítimas durante a passada (ex.:
+     * `selected_model` em `refreshSelectors`); a restauração parcial deixava
+     * essas escritas e o hash não voltava ao original. A restauração é emitida
+     * somente depois dos commits e da releitura completa; divergência semântica
+     * gera `asw5_prefs_restore_error`.
      */
     private fun asw5PrefsGuard(): () -> Unit {
         val keyExtra = intent?.getStringExtra("setKey")
@@ -686,19 +769,29 @@ class WhisperLabActivity : Activity() {
         if (keyExtra == null && perfilExtra == null && cppExtra == null && hwExtra == null) return {}
         val wp = getSharedPreferences("whisper", android.content.Context.MODE_PRIVATE)
         val mp = getSharedPreferences("model_api_settings", android.content.Context.MODE_PRIVATE)
+        val prefsByName = linkedMapOf<String, SharedPreferences>(
+            "whisper" to wp,
+            "model_api_settings" to mp,
+        )
+        // Snapshot COMPLETO antes de qualquer escrita do cenário.
+        val antes = snapshotAsw5Prefs(prefsByName)
         val keyPref = br.gov.sp.pcsp.launcher.livestream.LiveStreamingLab.PREF_KEY
         val profPref = br.gov.sp.pcsp.launcher.livestream.LiveCadenceSettings.PREF_PROFILE
         val cppPref = "whisper_engine_cpp"
         val hwPref = "ort_hardware"
-        val keyAntes: Boolean? = if (wp.contains(keyPref)) wp.getBoolean(keyPref, false) else null
-        val perfilAntes: String? = mp.getString(profPref, null)
-        val cppAntes: Boolean? = if (wp.contains(cppPref)) wp.getBoolean(cppPref, false) else null
-        val hwAntes: String? = if (wp.contains(hwPref)) wp.getString(hwPref, null) else null
+        val keyAntes: Boolean? = antes["whisper"]?.get(keyPref) as? Boolean
+        val perfilAntes: String? = antes["model_api_settings"]?.get(profPref) as? String
+        val cppAntes: Boolean? = antes["whisper"]?.get(cppPref) as? Boolean
+        val hwAntes: String? = antes["whisper"]?.get(hwPref) as? String
         WhisperLabDrive.log(
             "asw5_prefs_before", "key" to keyAntes, "profile" to perfilAntes,
             "cpp" to cppAntes, "ort_hardware" to hwAntes,
             "key_present" to wp.contains(keyPref), "profile_present" to mp.contains(profPref),
-            "cpp_present" to wp.contains(cppPref), "ort_hardware_present" to wp.contains(hwPref)
+            "cpp_present" to wp.contains(cppPref), "ort_hardware_present" to wp.contains(hwPref),
+            "whisper_chaves" to (antes["whisper"]?.keys?.sorted()?.joinToString(",") ?: ""),
+            "model_api_chaves" to (antes["model_api_settings"]?.keys?.sorted()?.joinToString(",") ?: ""),
+            "whisper_sha" to asw5PrefsFileSha("whisper"),
+            "model_api_sha" to asw5PrefsFileSha("model_api_settings")
         )
         if (keyExtra != null) {
             val ligada = keyExtra.equals("on", true) || keyExtra.equals("true", true) || keyExtra == "1"
@@ -723,20 +816,43 @@ class WhisperLabActivity : Activity() {
             "cpp_lida" to wp.getBoolean(cppPref, false), "ort_hardware_lido" to wp.getString(hwPref, null)
         )
         return {
-            val we = wp.edit()
-            if (keyAntes == null) we.remove(keyPref) else we.putBoolean(keyPref, keyAntes)
-            if (cppAntes == null) we.remove(cppPref) else we.putBoolean(cppPref, cppAntes)
-            if (hwAntes == null) we.remove(hwPref) else we.putString(hwPref, hwAntes)
-            we.commit()
-            val me = mp.edit()
-            if (perfilAntes == null) me.remove(profPref) else me.putString(profPref, perfilAntes)
-            me.commit()
+            val atual = snapshotAsw5Prefs(prefsByName)
+            val plano = Asw5PrefsRestore.plan(antes, atual)
+            var commitOk = true
+            for ((nome, sp) in prefsByName) {
+                val repor = plano.put[nome]
+                val remover = plano.remove[nome]
+                if (repor.isNullOrEmpty() && remover.isNullOrEmpty()) continue
+                val ed = sp.edit()
+                repor?.forEach { (k, v) -> putPrefValue(ed, k, v) }
+                remover?.forEach { k -> ed.remove(k) }
+                if (!ed.commit()) commitOk = false
+            }
+            val depois = snapshotAsw5Prefs(prefsByName)
+            val divergencias = Asw5PrefsRestore.mismatches(antes, depois)
+            val ok = commitOk && divergencias.isEmpty()
             WhisperLabDrive.log(
                 "asw5_prefs_restored", "key" to keyAntes, "profile" to perfilAntes,
                 "cpp" to cppAntes, "ort_hardware" to hwAntes,
                 "key_lida" to wp.getBoolean(keyPref, false), "profile_lido" to mp.getString(profPref, null),
-                "cpp_lida" to wp.getBoolean(cppPref, false), "ort_hardware_lido" to wp.getString(hwPref, null)
+                "cpp_lida" to wp.getBoolean(cppPref, false), "ort_hardware_lido" to wp.getString(hwPref, null),
+                "ok" to ok,
+                "commit_ok" to commitOk,
+                "diffs" to divergencias.joinToString("; ") { it.render() },
+                "whisper_chaves" to (depois["whisper"]?.keys?.sorted()?.joinToString(",") ?: ""),
+                "model_api_chaves" to (depois["model_api_settings"]?.keys?.sorted()?.joinToString(",") ?: ""),
+                "whisper_sha" to asw5PrefsFileSha("whisper"),
+                "model_api_sha" to asw5PrefsFileSha("model_api_settings")
             )
+            if (!ok) {
+                WhisperLabDrive.log(
+                    "asw5_prefs_restore_error",
+                    "commit_ok" to commitOk,
+                    "diffs" to divergencias.joinToString("; ") { it.render() },
+                    "whisper_lido" to (depois["whisper"]?.toSortedMap()?.toString() ?: ""),
+                    "model_api_lido" to (depois["model_api_settings"]?.toSortedMap()?.toString() ?: "")
+                )
+            }
         }
     }
 
@@ -879,8 +995,10 @@ class WhisperLabActivity : Activity() {
                 val inst = startInst()
                 val waitMs = intent?.getLongExtra("waitMs", 660_000L) ?: 660_000L
                 val restoreAsw5Prefs = asw5PrefsGuard()
+                var launched = false
                 try {
-                    if (c3LaunchReal()) {
+                    launched = c3LaunchReal()
+                    if (launched) {
                         if (stopMode == "inflight_start" || stopMode == "inflight_end") {
                             startInflightController(
                                 stopMode = stopMode,
@@ -894,6 +1012,9 @@ class WhisperLabActivity : Activity() {
                         pass = c3WaitFinal(inst, waitMs, "live-ort")
                     }
                 } finally {
+                    // ASW5I — ASW5H §3.1: espera a Activity REAL destruir (e o
+                    // worker terminar) antes de restaurar o snapshot completo.
+                    if (launched) c3WaitQuiescent(inst, 5_000L)
                     restoreAsw5Prefs()
                 }
                 detail = "inst=$inst pcm=$pcmName stopMode=$stopMode"
@@ -1020,10 +1141,14 @@ class WhisperLabActivity : Activity() {
                 // R7/E3: tempo de espera do FIM do job ajustável (prova de 30+ min).
                 val waitMs = intent?.getLongExtra("waitMs", 660_000L) ?: 660_000L
                 val restoreAsw5Prefs = asw5PrefsGuard()
+                var launched = false
                 try {
-                    if (c3LaunchReal()) pass = c3WaitFinal(inst, waitMs, "live-d2")
+                    launched = c3LaunchReal()
+                    if (launched) pass = c3WaitFinal(inst, waitMs, "live-d2")
                 } finally {
-                    // ASW5 — devolve chave/perfil originais depois do terminal.
+                    // ASW5I — ASW5H §3.1: devolve o snapshot completo depois que
+                    // a Activity real destruiu e o worker do job terminou.
+                    if (launched) c3WaitQuiescent(inst, 5_000L)
                     restoreAsw5Prefs()
                 }
                 detail = "inst=$inst pcm=$pcmName"
