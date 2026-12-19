@@ -45,7 +45,7 @@ class LocalAsrRecreationTest {
                     scenario.onActivity { activity ->
                         val card = activity.findViewById<View>(R.id.models_cards).findViewWithTag<View>("tagarela")
                         assertEquals(label, card.findViewById<TextView>(R.id.item_status).text.toString())
-                        assertEquals(View.VISIBLE, card.findViewById<View>(R.id.item_cancel_download).visibility)
+                        assertEquals(View.VISIBLE, card.findViewById<View>(R.id.item_download).visibility)
                     }
                 }
             }

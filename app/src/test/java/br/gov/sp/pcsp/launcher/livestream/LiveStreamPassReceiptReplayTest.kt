@@ -25,7 +25,6 @@ import sig2.asw1.earliestUnconfirmedStart
 import sig2.asw1.finalize
 import sig2.asw1.onPass
 import sig2.asw1.presenceWithoutToken
-import sig2.asw1.resolvePendingUnresolved
 import sig2.asw1.separateUnconfirmedBefore
 
 /**
@@ -388,7 +387,6 @@ class LiveStreamPassReceiptReplayTest {
                 if (schedWsReplay + 32000L * 16L <= analysedEndReplay) {
                     val limite = analysedEndReplay - 32000L * 16L + 1000L * 16L
                     separateUnconfirmedBefore(st, limite, "?", Mutant.NONE, st.lastEvidenceAbs)
-                    resolvePendingUnresolved(st, limite)
                     schedWsReplay = maxOf(st.ws, limite)
                 }
             }
@@ -508,7 +506,6 @@ class LiveStreamPassReceiptReplayTest {
             } else {
                 if (res.deferred && (we - ws) >= Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L) {
                     separateUnconfirmedBefore(st, we, "?", Mutant.NONE, evAbs)
-                    resolvePendingUnresolved(st, we)
                     nwAgenda = res.trim ?: maxOf(st.ws, we - 2000L * 16L)
                 } else {
                     nwAgenda = res.trim ?: maxOf(st.ws, ws)

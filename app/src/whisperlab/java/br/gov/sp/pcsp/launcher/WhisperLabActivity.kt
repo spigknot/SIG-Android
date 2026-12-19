@@ -981,8 +981,27 @@ class WhisperLabActivity : Activity() {
                 WhisperLabDrive.beamToSet = 1; WhisperLabDrive.bestOfToSet = 1; WhisperLabDrive.vadToSet = false
                 WhisperLabDrive.clickLiveStartMs = intent?.getLongExtra("startMs", 1500L) ?: 1500L
                 val stopMs = intent?.getLongExtra("stopMs", 60_000L) ?: 60_000L
-                WhisperLabDrive.stopAfterOuvindoMs =
-                    if (stopMode == "time" || stopMode == "after_eof" || stopMode == "session_end") stopMs else -1L
+                // ASW5J §3.4 — "time" para X ms após "Ouvindo"; "after_eof" e
+                // "session_end" param no EVENTO de fim do PCM (+ stopMs ms / +0),
+                // nunca por tempo fixo. O clique atrasado é guardado por LabStopGate.
+                when (stopMode) {
+                    "time" -> {
+                        WhisperLabDrive.stopAfterOuvindoMs = stopMs
+                        WhisperLabDrive.stopAfterEofMs = -1L
+                    }
+                    "after_eof" -> {
+                        WhisperLabDrive.stopAfterOuvindoMs = -1L
+                        WhisperLabDrive.stopAfterEofMs = stopMs
+                    }
+                    "session_end" -> {
+                        WhisperLabDrive.stopAfterOuvindoMs = -1L
+                        WhisperLabDrive.stopAfterEofMs = 0L
+                    }
+                    else -> {
+                        WhisperLabDrive.stopAfterOuvindoMs = -1L
+                        WhisperLabDrive.stopAfterEofMs = -1L
+                    }
+                }
                 WhisperLabDrive.stopOnThermalStatus = intent?.getIntExtra("stopThermal", 3) ?: 3
                 WhisperLabDrive.finishOnStatusPrefix = "Ao vivo "
                 WhisperLabDrive.hardFinishMs = intent?.getLongExtra("hardMs", 660_000L) ?: 660_000L
@@ -990,6 +1009,7 @@ class WhisperLabActivity : Activity() {
                 labLog(
                     "s13_live_ort", "pcm" to pcmName, "speed" to WhisperLabDrive.livePcmSpeed,
                     "stop_mode" to stopMode, "stop_ms" to stopMs,
+                    "stop_after_eof_ms" to WhisperLabDrive.stopAfterEofMs,
                     "stop_thermal" to WhisperLabDrive.stopOnThermalStatus, "model_label" to "v3Turbo"
                 )
                 val inst = startInst()

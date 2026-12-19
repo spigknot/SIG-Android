@@ -68,7 +68,9 @@ object WhisperLabSeams {
                         "eof_ms" to String.format(java.util.Locale.US, "%.1f", s.eofReturnMs),
                         "eof_ahead_ms" to String.format(java.util.Locale.US, "%.1f", s.eofAheadOfPlanMs)
                     )
-                }
+                },
+                // ASW5J §3.4 — Parar "depois do EOF": evento de fim do PCM + X ms.
+                onEof = { WhisperLabDrive.onLivePcmEof() }
             )
         }
         val sha = runCatching {

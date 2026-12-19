@@ -499,15 +499,18 @@ class LiveStreamSession(
         // passaria do já analisado (`we <= analysedEnd`) e o áudio capturado
         // cresceria sem passada (cauda de 39 s no Longo). No primeiro caso, usa a
         // janela de 32 s do adiamento para a passada alcançar o áudio novo;
-        // só quando nem 32 s alcançam o início é antecipado para analysedEnd-32 s,
-        // separando/resolvendo apenas o que ficaria fora do teto.
+        // só quando nem 32 s alcançam o início é antecipado para analysedEnd-32 s.
+        // ASW5J — o que fica para trás é SEPARADO pela regra do teto (forced),
+        // nunca descartado como unresolved (a ASW5I resolvia tudo em unresolved e
+        // perdia ~40 % da fala no Rápido/Longo). `resolvePendingUnresolved` saiu
+        // do caminho de teto; o contrato só conta unresolved loop/presença-sem-
+        // token/silêncio absoluto.
         val st0 = committer.state
         if (schedWs + 32000L * 16L <= analysedEnd) {
             // Deixa 1 s de janela além do analisado para o próximo plano não
             // nascer com `we <= analysedEnd` (que não agenda passada nenhuma).
             val limite = analysedEnd - 32000L * 16L + 1000L * 16L
             separateUnconfirmedBefore(st0, limite, "?", Mutant.NONE, st0.lastEvidenceAbs)
-            resolvePendingUnresolved(st0, limite)
             schedWs = maxOf(st0.ws, limite)
         }
 
@@ -566,11 +569,20 @@ class LiveStreamSession(
         // precisaria de mais tempo vira passadas finais encadeadas de até o
         // teto. Cada elo é FINAL_STOP (mesma regra de fechamento/alinhamento do
         // contrato); só o último leva o pad de 300 ms e fecha o estado.
-        val capSamples = route.maxWindowMs?.takeIf { it > 0L }?.times(Pcm.SAMPLES_PER_MS)
-        if (capSamples != null && schedWs + capSamples <= analysedEnd) schedWs = analysedEnd
+        //
+        // ASW5J — o teto da passada final vale para TODAS as rotas: 32 s mais
+        // uma cadência (a rota com teto menor continua limitada por ele). O
+        // que sobrar vira elos FINAL_STOP encadeados (cobertura sem lacuna); o
+        // pendente que não se confirmou em cada elo intermediário é separado
+        // pela regra do teto (forced), nunca descartado como unresolved.
+        val (stepS, _) = stepDecision()
+        val tetoFinalSamples = 32000L * Pcm.SAMPLES_PER_MS + (stepS * 16000.0).toLong()
+        val capRotaSamples = route.maxWindowMs?.takeIf { it > 0L }?.times(Pcm.SAMPLES_PER_MS)
+        val capSamples = if (capRotaSamples != null) minOf(capRotaSamples, tetoFinalSamples) else tetoFinalSamples
+        if (schedWs + capSamples <= analysedEnd) schedWs = analysedEnd
         val remaining = finalAudioEndSample - schedWs
-        val last = capSamples == null || capSamples <= 0L || remaining <= capSamples
-        val we = if (last) finalAudioEndSample else schedWs + capSamples!!
+        val last = remaining <= capSamples
+        val we = if (last) finalAudioEndSample else schedWs + capSamples
         val padSamples = if (last) tailPadMs * Pcm.SAMPLES_PER_MS else 0L
         val plan = buildPlan(
             scheduledMs = nowMs,
@@ -804,6 +816,13 @@ class LiveStreamSession(
         if (finalEloIntermediario) {
             analysedEnd = maxOf(analysedEnd, plan.weSample)
             buffer.addAnalysed(plan.wsSample, plan.weSample)
+            // ASW5J — o que sobrar do elo (pendente que não se confirmou na
+            // janela) é separado pela regra do teto antes do próximo elo: as
+            // palavras elegíveis ficam em forced (texto preservado) e só
+            // loop/presença-sem-token/silêncio saem como unresolved.
+            if (level != "NONE") {
+                separateUnconfirmedBefore(state, plan.weSample, "?", Mutant.NONE, plan.evidenceAbs)
+            }
             schedWs = plan.weSample
             finalPlan = null
         } else if (plan.catchUp) {
@@ -854,10 +873,12 @@ class LiveStreamSession(
             analysedEnd = maxOf(analysedEnd, plan.weSample)
             buffer.addAnalysed(plan.wsSample, plan.weSample)
             if (result.deferred && (plan.weSample - plan.wsSample) >= Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L) {
-                // ASW5I — adiamento do teto na janela máxima: separa/resolve o que
-                // está até `we` (forced/unresolved honestos) e avança a agenda.
+                // ASW5J — adiamento do teto na janela máxima: separa o que está
+                // até `we` pela regra do teto (elegíveis vão para forced; o
+                // contrato só conta unresolved loop/presença-sem-token/silêncio)
+                // e avança a agenda. Nunca resolve pendência como unresolved
+                // (a ASW5I fazia isso e perdia fala).
                 separateUnconfirmedBefore(state, plan.weSample, "?", Mutant.NONE, plan.evidenceAbs)
-                resolvePendingUnresolved(state, plan.weSample)
                 schedWs = result.trim ?: maxOf(state.ws, plan.weSample - 2000L * 16L)
             } else {
                 // ASW5I — sem trim, a próxima janela parte do início atual (nunca de um

@@ -87,6 +87,12 @@ class FilePcmSource(
     private val recoverLagMs: Double = 2_000.0,
     private val onRead: ((PcmReadEvent) -> Unit)? = null,
     private val onStats: ((PcmSourceStats) -> Unit)? = null,
+    /**
+     * ASW5J §3.4 — evento de FIM DO PCM (uma vez, no instante em que a fonte
+     * esgotou o arquivo). O driver do laboratório usa este evento para o Parar
+     * "depois do EOF" (evento + X ms), nunca um tempo fixo.
+     */
+    private val onEof: (() -> Unit)? = null,
 ) : LivePcmSource {
 
     private val data: ByteArray = pcmFile.readBytes()
@@ -99,6 +105,8 @@ class FilePcmSource(
     private var pauseDone = false
     private var pauses = 0
     private var closed = false
+    /** ASW5J §3.4 — o evento de EOF sai uma única vez por fonte. */
+    private var eofNotified = false
 
     private var catchUps = 0
     private var reAnchors = 0
@@ -129,6 +137,12 @@ class FilePcmSource(
             // fica registrado: quanto o EOF chegou ANTES do deadline do áudio todo.
             if (t0Ns > 0 && speed > 0.0) {
                 eofReturnMs = (System.nanoTime() - t0Ns) / 1e6
+            }
+            // ASW5J §3.4 — o evento de fim do PCM sai uma vez, aqui, depois de
+            // todas as amostras entregues; o driver agenda o Parar a partir dele.
+            if (!eofNotified) {
+                eofNotified = true
+                runCatching { onEof?.invoke() }
             }
             return -1
         }
@@ -302,4 +316,17 @@ fun writePcmWav(file: File, pcm: ByteArray, sampleRate: Int = 16000) {
         writeIntLE(pcm.size)
         out.write(pcm)
     }
+}
+
+/**
+ * ASW5J §3.4 — regra pura do driver do laboratório: o clique de Parar só vale
+ * com a sessão ao vivo em curso. Depois do terminal o MESMO botão inicia a
+ * próxima sessão; um clique atrasado (timer de tempo fixo ou de "depois do
+ * EOF") criava um segundo `live_stream_session_start` sem terminal no recibo
+ * (foi o que a ASW5I registrou na célula EOF).
+ */
+object LabStopGate {
+    fun shouldClickLiveStop(statusText: String, alreadyStopping: Boolean): Boolean =
+        !alreadyStopping &&
+            (statusText.startsWith("Ouvindo") || statusText.startsWith("Encerrando"))
 }

@@ -240,6 +240,13 @@ object WhisperLabDrive {
     /** STOP do job ao vivo após o status virar "Ouvindo..." (robusto ao tempo
      * de load). Uma vez por fase "Ouvindo" (2º job re-arma após veredito). */
     @Volatile var stopAfterOuvindoMs = -1L
+    /**
+     * ASW5J §3.4 — STOP "depois do EOF": evento de fim do PCM + este atraso
+     * (ms), nunca um tempo fixo desde o início. -1 = desligado.
+     */
+    @Volatile var stopAfterEofMs = -1L
+    /** ASW5J §3.4 — o Parar do EOF é armado uma única vez por sessão. */
+    @Volatile private var eofStopArmed = false
     /** ASW5 — clique real no Parar quando `currentThermalStatus >=` este valor
      * enquanto o job está "Ouvindo" (-1 = desligado). Só existe no lab. */
     @Volatile var stopOnThermalStatus = -1
@@ -251,6 +258,36 @@ object WhisperLabDrive {
     fun clickLiveStopNow(label: String) {
         val r = realActivity ?: return
         main.post { click(r, R.id.button_live_mic_stop, label) }
+    }
+
+    /**
+     * ASW5J §3.4 — o evento de fim do PCM (fonte injetada) agenda o Parar
+     * "depois do EOF" em [stopAfterEofMs] ms. Guardado pelo [LabStopGate]: se
+     * a sessão já terminou quando o atraso vence, o clique não inicia outra.
+     */
+    fun onLivePcmEof() {
+        val delay = stopAfterEofMs
+        if (delay < 0L) return
+        if (!eofStopArmed) {
+            eofStopArmed = true
+            log("eof_stop_scheduled", "after_ms" to delay, "inst" to currentInstance())
+            main.postDelayed({ clickLiveStopIfRunning("click_live_stop_eof") }, delay)
+        }
+    }
+
+    /** ASW5J §3.4 — clique no Parar apenas com a sessão ao vivo em curso. */
+    private fun clickLiveStopIfRunning(label: String) {
+        val r = realActivity ?: return
+        val a = r.get() ?: return
+        if (a.isDestroyed) return
+        val statusText = runCatching {
+            a.findViewById<TextView>(R.id.status)?.text?.toString().orEmpty()
+        }.getOrDefault("")
+        if (!LabStopGate.shouldClickLiveStop(statusText, alreadyStopping = false)) {
+            log("live_stop_skipped", "label" to label, "status" to statusText.take(80), "inst" to currentInstance())
+            return
+        }
+        click(r, R.id.button_live_mic_stop, label)
     }
 
     // ---- R8/A2+A3: sequência de UI REAL (controles do painel avançado) ----
@@ -307,6 +344,8 @@ object WhisperLabDrive {
         finishOnStatusPrefix = null; finishOnStatusContains = null
         hardFinishMs = -1L
         stopAfterOuvindoMs = -1L
+        stopAfterEofMs = -1L
+        eofStopArmed = false
         stopOnThermalStatus = -1
         beamToSet = null; bestOfToSet = null; vadToSet = null
         threadsToSet = 0
@@ -989,7 +1028,9 @@ object WhisperLabDrive {
                     if (ouvindo && armed) {
                         armed = false
                         log("stop_scheduled", "after_ms" to stopAfterOuvindoMs, "inst" to inst)
-                        main.postDelayed({ click(ref, R.id.button_live_mic_stop, "click_live_stop_ouvindo") }, stopAfterOuvindoMs)
+                        // ASW5J §3.4 — o clique atrasado não pode cair depois do
+                        // terminal (o mesmo botão iniciaria outra sessão).
+                        main.postDelayed({ clickLiveStopIfRunning("click_live_stop_ouvindo") }, stopAfterOuvindoMs)
                     } else if (ended && !armed) {
                         armed = true   // re-arma para o próximo job da mesma instância
                     }

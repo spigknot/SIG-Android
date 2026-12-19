@@ -1112,30 +1112,13 @@ fun repeatQualifies(st: StreamState, w: Word, mutant: Mutant = Mutant.NONE): Boo
 }
 
 /**
- * ASW5I — teto de adiamento da agenda (CEILING_DEFER_WINDOW_MAX_MS): a
- * pendência que termina até [limitSample] e não se confirmou vira `unresolved`
- * honesto e sai do provisório; nunca é promovida a COMMITTED nem despejada em
- * forced[]. Usada pelo agendador (app e harness) quando o adiamento do teto
- * atingiria a janela máxima — a decisão do núcleo não muda.
+ * ASW5J — o teto da agenda usa a separação do contrato ([separateUnconfirmedBefore]):
+ * as palavras elegíveis vão para `forced` (texto preservado); só loop,
+ * presença-sem-token e silêncio absoluto saem como `unresolved`/descartados,
+ * que são os casos que o contrato já define. A ASW5I chamava um helper próprio
+ * que marcava TODA pendência como `unresolved` no teto — e perdia ~40 % da
+ * fala nas sessões Rápido/Longo. Esse helper foi removido.
  */
-fun resolvePendingUnresolved(st: StreamState, limitSample: Long): Int {
-    val seen = mutableSetOf<Triple<String, Long, Long>>()
-    var n = 0
-    for (w in (st.pendingDiv + st.prevTail).sortedWith(compareBy<Word>({ it.approxStartSample }, { it.approxEndSample }))) {
-        if (w.approxEndSample > limitSample) continue
-        if (!seen.add(Triple(w.norm, w.approxStartSample, w.approxEndSample))) continue
-        st.unresolvedDropped += 1
-        st.unresolvedSpansLog.add(w.copy())
-        if (inLoopRegion(st, w)) st.unresolvedLoopHeld += 1
-        n += 1
-    }
-    if (n > 0) {
-        st.pendingDiv = st.pendingDiv.filter { Triple(it.norm, it.approxStartSample, it.approxEndSample) !in seen }
-        st.prevTail = st.prevTail.filter { Triple(it.norm, it.approxStartSample, it.approxEndSample) !in seen }
-    }
-    return n
-}
-
 fun separateUnconfirmedBefore(st: StreamState, limitSample: Long, src: String = "?", mutant: Mutant = Mutant.NONE, absEvidence: List<Evidence>? = null): Int {
     st.lastSepPresenceHeld = 0
     st.lastSepLoopHeld = 0

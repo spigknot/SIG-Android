@@ -114,12 +114,12 @@ class LiveTailInvariantTest {
             if (p in 148..157 && windowMs >= Contract.CEILING_DEFER_WINDOW_MAX_MS) {
                 at32++
                 // ASW5I — no teto de 32 s a agenda NÃO honra mais o adiamento do
-                // núcleo: separa/resolve (forced/unresolved honestos) e avança.
-                // (O vermelho pré-fix: `result.deferred=true` mantinha schedWs em ws
-                // e a passada 157 repetia (ws, we) de 32 s; final de 64 s.)
+                // núcleo: separa (forced; unresolved só no que o contrato define)
+                // e avança. (O vermelho pré-fix: `result.deferred=true` mantinha
+                // schedWs em ws e a passada 157 repetia (ws, we) de 32 s; final
+                // de 64 s.)
                 if (res.deferred) {
                     separateUnconfirmedBefore(st, we, "?", Mutant.NONE, emptyList())
-                    resolvePendingUnresolved(st, we)
                 }
                 val nw = res.trim ?: maxOf(st.ws, we - 2000L * 16L)
                 assertTrue(
@@ -239,5 +239,115 @@ class LiveTailInvariantTest {
             val custo = asw3eTdec("R1", "LONG", 32.0 + cad)
             assertTrue("32 s + cadência ${cad}s -> ${custo}s", custo <= 3.0)
         }
+    }
+
+    /**
+     * ASW5J §3.1 — no teto, a agenda separa as pendências elegíveis em `forced`
+     * (texto preservado); `unresolved` fica só para o que o contrato define
+     * (loop, presença-sem-token, silêncio absoluto). Reproduz o estado que a
+     * ASW5I resolvia em `unresolved`.
+     */
+    @Test
+    fun tetoSeparaPendentesElegiveisEmForcedSemUnresolved() {
+        val st = StreamState(generation = 1)
+        val inp = PassInput(
+            generation = 1, wsSample = 0L, weSample = 20_000L * 16L,
+            words = listOf("ola", "mundo"), segments = emptyList(),
+            reason = Reason.STREAMING, declaredLevel = "SEGMENT",
+            decodeEndSample = 20_000L * 16L, decodeHadPad = false,
+        )
+        onPass(st, inp)
+        val pend = (st.pendingDiv + st.prevTail).map { it.surface }
+        assertTrue("primeira passada deixa pendência ($pend)", pend.isNotEmpty())
+        separateUnconfirmedBefore(st, 20_000L * 16L, "?", Mutant.NONE, emptyList())
+        assertTrue("forced preserva o texto: ${st.forcedText()}", st.forcedText().contains("ola"))
+        assertTrue("forced preserva o texto: ${st.forcedText()}", st.forcedText().contains("mundo"))
+        assertEquals("sem unresolved no caminho de teto", 0, st.unresolvedDropped)
+    }
+
+    /**
+     * Mutante ASW5J: resolver as pendências no teto como `unresolved` (regra da
+     * ASW5I) perde o texto — exatamente o que o teste verde não aceita.
+     */
+    @Test
+    fun mutanteResolverPendenciaNoTetoComoUnresolvedPerdeTexto() {
+        val st = StreamState(generation = 1)
+        val inp = PassInput(
+            generation = 1, wsSample = 0L, weSample = 20_000L * 16L,
+            words = listOf("ola", "mundo"), segments = emptyList(),
+            reason = Reason.STREAMING, declaredLevel = "SEGMENT",
+            decodeEndSample = 20_000L * 16L, decodeHadPad = false,
+        )
+        onPass(st, inp)
+        val antes = st.forcedText()
+        val pend = (st.pendingDiv + st.prevTail)
+        assertTrue("pendências antes do mutante", pend.isNotEmpty())
+        // Regra antiga (ASW5I): tudo que terminou até o limite vira unresolved e sai do provisório.
+        val seen = mutableSetOf<Triple<String, Long, Long>>()
+        for (w in pend.sortedWith(compareBy<Word>({ it.approxStartSample }, { it.approxEndSample }))) {
+            if (!seen.add(Triple(w.norm, w.approxStartSample, w.approxEndSample))) continue
+            st.unresolvedDropped += 1
+            st.unresolvedSpansLog.add(w.copy())
+        }
+        st.pendingDiv = emptyList(); st.prevTail = emptyList()
+        assertTrue("mutante perde o texto em forced (antes='$antes')", st.forcedText().isEmpty())
+        assertTrue("mutante conta unresolved", st.unresolvedDropped > 0)
+    }
+
+    /**
+     * ASW5J §3.2 — a passada final é limitada a 32 s + uma cadência para TODAS
+     * as rotas (aqui sem teto de rota). Com cauda maior, viram elos
+     * `FINAL_STOP` encadeados, cobrindo o áudio sem lacuna até `finalAudioEnd`.
+     */
+    @Test
+    fun passadaFinalLimitadaA32sMaisCadenciaEmTodasAsRotas() {
+        val relogio = Relogio(0L)
+        val s = LiveStreamSession(
+            generation = 1,
+            profile = LiveCadenceProfile.LONG,
+            route = LiveRouteCost(1131L, "R1", null),
+            agenda = LiveStreamAgenda.G3,
+            level = "SEGMENT",
+            tailPadMs = 300L,
+            initialTdecHatS = 0.835,
+        )
+        s.attach(relogio)
+        s.writePcm16(pcmBytes(100 * 16000))
+        var pass = 0
+        while (pass < 2) {
+            val p = s.onTick() ?: break
+            relogio.ms += 1000
+            s.onPassCompleted(p, LiveWindowDecode(), 0.5)
+            pass++
+        }
+        relogio.ms = 100_000
+        val stop = s.requestStop(relogio.ms)
+        assertEquals(100L * 16000L, stop.finalAudioEndSample)
+        val limitSamples = (32_000L + 2_500L) * 16L
+        var guard = 0
+        var finalElos = 0
+        while (guard++ < 50) {
+            val p = s.onTick() ?: break
+            if (p.reason == Reason.FINAL_STOP) {
+                finalElos++
+                val win = p.weSample - p.wsSample
+                assertTrue("elo da final ≤ 32 s + cadência (win=${win / 16.0} s)", win <= limitSamples)
+            }
+            val cost = asw3eTdec("R1", "LONG", (p.weSample - p.wsSample) / 16000.0)
+            relogio.ms += (cost * 1000).toLong()
+            val out = s.onPassCompleted(p, LiveWindowDecode(), cost)
+            assertTrue("passada aplicada", out?.applied == true)
+            if (s.isFinalApplied()) break
+        }
+        assertTrue("final aplicada", s.isFinalApplied())
+        assertTrue("pelo menos um FINAL_STOP", finalElos >= 1)
+        val rec = s.finalize()
+        assertEquals("sem lacuna de cobertura", 0, rec.coverageGap)
+        assertTrue(
+            "terminal honesto",
+            rec.terminal in setOf(JobTerminalState.SUCCESS, JobTerminalState.PARTIAL, JobTerminalState.NO_SPEECH)
+        )
+        val lastFinal = s.traces.lastOrNull { it.reason == Reason.FINAL_STOP }
+        assertEquals("último elo cobre o fim do áudio", 100L * 16000L, lastFinal?.weSample)
     }
 }
