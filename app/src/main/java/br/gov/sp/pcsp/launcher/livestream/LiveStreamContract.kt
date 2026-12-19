@@ -1299,19 +1299,22 @@ fun separateUnconfirmedBefore(st: StreamState, limitSample: Long, src: String = 
         // origem conta UMA vez -- inclusive contra o que esta MESMA chamada ja despejou
         // em forced[]: fica a primeira por ordem de span (o par salvo+forcado do mesmo
         // lote era a duplicata decisiva remanescente no C1 tiny).
+        // ASW6B §1.1(c) — o dedupe do separador vale também no nível NONE
+        // (isNoneLevel): a mesma palavra/span já em committed/forced não pode
+        // ganhar uma nova cópia em forced só porque o nível caiu para NONE.
         val presenceHere = presenceWithoutToken(st, w)
         val b1NoDedupe = presenceHere && isAsw5lB1(mutant) && mutant == Mutant.ASW5L_MUT_B1_NO_DEDUPE
-        if (!isNoneLevel && mutant != Mutant.NO_BATCH_DEDUPE && !b1NoDedupe) {
+        if (mutant != Mutant.NO_BATCH_DEDUPE && !b1NoDedupe) {
             val dupHist = hist.any { sameSavedToken(w, it) || (Contract.spanOverlapBothHalf(w, it) && Contract.isVariantOf(w.norm, it.norm)) }
             val dupBatch = batchAll.any { sameSavedToken(w, it) || (Contract.spanOverlapBothHalf(w, it) && Contract.isVariantOf(w.norm, it.norm)) }
             if (dupHist || dupBatch) {
                 dupSkipped.add(w); st.batchDupSkipped += 1; continue
             }
         }
-        if (!isNoneLevel && !b1NoDedupe && hist.any { Contract.spanOverlapBothHalf(w, it) && Contract.isVariantOf(w.norm, it.norm) }) { dupSkipped.add(w); continue }
+        if (!b1NoDedupe && hist.any { Contract.spanOverlapBothHalf(w, it) && Contract.isVariantOf(w.norm, it.norm) }) { dupSkipped.add(w); continue }
         // ASW1ZB SS2.4: duplicacao no mesmo audio (tolerancia pre-registrada), nos
         // caminhos de separacao por teto/agenda.
-        if (!isNoneLevel && mutant != Mutant.NO_BATCH_DEDUPE && !b1NoDedupe &&
+        if (mutant != Mutant.NO_BATCH_DEDUPE && !b1NoDedupe &&
             spanDuplicateInContext(st, w, batchAll, mutant,
                 ordered.getOrNull(oidx - 1) ?: st.committed.lastOrNull(), ordered.getOrNull(oidx + 1))) {
             dupSkipped.add(w); batchAll.add(w); st.dupSpanDropped += 1
@@ -2503,7 +2506,10 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
     // ASW1T SS2.3: palavra do delta variante de faixa ja contabilizada
     // (committed/forced anteriores ou do proprio lote) nao commita de novo.
     val deltaAll = hCurr.take(k)
-    val dedupeOn = !(level == "NONE" || mutant == Mutant.COMMIT_NO_DEDUPE || mutant == Mutant.BRIDGE_SURFACE_ONLY)
+    // ASW6B §1.1(b) — o dedupe contra committed/forced também vale no nível
+    // efetivo NONE: a FINAL_STOP sem segmentos não pode anexar a COMMITTED uma
+    // palavra que já está em forced no mesmo span.
+    val dedupeOn = !(mutant == Mutant.COMMIT_NO_DEDUPE || mutant == Mutant.BRIDGE_SURFACE_ONLY)
     val histD = st.committed + st.forced
     val addedNow = mutableListOf<Word>()
     val accDelta = mutableListOf<Word>()

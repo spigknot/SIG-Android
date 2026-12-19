@@ -389,6 +389,21 @@ object WhisperOrtRoute {
         // O1-R1 B4 — observa a rota EFETIVA por chunk para o cartão do ao vivo
         // mostrar o efetivo (composição multirrota), nunca o pedido.
         onRotaEfetiva: ((String) -> Unit)? = null,
+    ): (ByteArray, () -> Boolean) -> LiveChunkResult =
+        prepareLiveDecoder(app, selection, onPartialText, onRotaEfetiva, aoVivo = true)
+
+    /**
+     * ASW6B §2.2 — mesmo preparo/decode do ao vivo, com o `aoVivo` escolhido
+     * pelo chamador de laboratório: `true` = teto de 7,5 tok/s + guarda de
+     * loop (caminho vivo); `false` = caminho de arquivo do produto (sem teto
+     * nem guarda). Nada mais difere entre os dois.
+     */
+    internal fun prepareLiveDecoder(
+        app: Context,
+        selection: LiveSelection,
+        onPartialText: ((String) -> Unit)? = null,
+        onRotaEfetiva: ((String) -> Unit)? = null,
+        aoVivo: Boolean = true,
     ): (ByteArray, () -> Boolean) -> LiveChunkResult {
         val nativas = NativeDependencyManager.loadOrtRuntime(app)
         if (nativas.isFailure) {
@@ -430,7 +445,8 @@ object WhisperOrtRoute {
                 threads = selection.threads, isCancelled = cancelled, rota = route, identidadeNpu = identity, snapshotNpu = snapshot,
                 onPartialText = onPartialText,
                 // ASW5F §2.2 — só o caminho ao vivo liga teto + detector de loop.
-                aoVivo = true,
+                // ASW6B §2.2 — o laboratório escolhe o mesmo preparo com aoVivo=false.
+                aoVivo = aoVivo,
             ))) {
                 is WhisperOrtTranscriptionProducer.Outcome.Done -> {
                     val t = result.transcript

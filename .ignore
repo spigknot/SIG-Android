@@ -38,9 +38,6 @@ docs/opencl-hymt2/**
 #     dado de máquina, não prosa; o parecer/relatório em .md ao lado continua
 #     indexado.
 docs/especialista/whisper/npu/revisoes/**/*.json
-# ASW6A: JSON de blocos/replay é bruto de rodada (cache); o relatório, o plano e
-# o manifesto em .md continuam indexados.
-docs/especialista/whisper/testes/evidencias/asw6a-base-arquivo-blocos-20261219/**/*.json
 # 4b. NÃO há padrão por extensão de prosa aqui de propósito: parecer, relatório,
 #     manifesto e decisão são o REGISTRO permanente da rodada (o bruto é que é
 #     cache). Esconder `docs/**/*.txt|json|md` inteiro tiraria da busca justamente

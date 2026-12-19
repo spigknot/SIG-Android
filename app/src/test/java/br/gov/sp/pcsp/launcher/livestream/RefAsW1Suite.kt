@@ -681,13 +681,16 @@ data class SimExpected(val janela: Double, val lag: Double, val conf: Int, val n
 
 val simExpected = mapOf(
     "S-90s-FAST-SEGMENT" to SimExpected(11.1, 1.25, 181, 0, 0.0, "SUCCESS", 0, 88),
-    "S-90s-FAST-NONE" to SimExpected(16.0, 24.15, 102, 98, 27.222, "PARTIAL", 3, 31), // ASW1S v2: NONE mantem comportamento ASW1R (spans ficticios; SS2.5 nao aplica)
+    // ASW6B §1.1(b): o dedupe do contrato passa a valer no nível efetivo NONE;
+    // as 15 confirmações duplicadas deixam de entrar em COMMITTED. `nao` e os
+    // demais campos não mudam (nenhuma palavra-meta perdida).
+    "S-90s-FAST-NONE" to SimExpected(16.0, 24.15, 87, 98, 27.222, "PARTIAL", 3, 31), // ASW1S v2: NONE mantem comportamento ASW1R (spans ficticios; SS2.5 nao aplica)
     "S-90s-SLOW-SEGMENT" to SimExpected(32.0, 14.15, 177, 4, 7.886, "PARTIAL", 0, 16), // ASW1W SS2.2/2.3: teto retem loop/presenca-sem-token e adia ate 32s (antes ASW1T/ASW1V: 16.0/10.05/123/58/18)
-    "S-90s-SLOW-NONE" to SimExpected(16.0, 30.9, 82, 118, 23.926, "PARTIAL", 2, 14), // ASW1S v2: idem (NONE = ASW1R)
+    "S-90s-SLOW-NONE" to SimExpected(16.0, 30.9, 66, 118, 23.926, "PARTIAL", 2, 14), // ASW6B §1.1(b): conf 82->66 (dedupe NONE); ASW1S v2: idem (NONE = ASW1R)
     "S-300s-FAST-SEGMENT" to SimExpected(11.1, 1.25, 607, 0, 0.0, "SUCCESS", 0, 296),
-    "S-300s-FAST-NONE" to SimExpected(16.0, 44.25, 226, 400, 131.714, "PARTIAL", 8, 142), // ASW1S v2: idem
+    "S-300s-FAST-NONE" to SimExpected(16.0, 44.25, 211, 400, 131.714, "PARTIAL", 8, 142), // ASW6B §1.1(b): conf 226->211 (dedupe NONE); ASW1S v2: idem
     "S-300s-SLOW-SEGMENT" to SimExpected(32.0, 160.16, 502, 105, 74.052, "PARTIAL", 1, 41), // ASW1W SS2.2/2.3: idem (antes ASW1T/ASW1V: 16.0/10.05/117/490/56)
-    "S-300s-SLOW-NONE" to SimExpected(16.0, 78.75, 197, 429, 131.592, "PARTIAL", 4, 54), // ASW1S v2: idem
+    "S-300s-SLOW-NONE" to SimExpected(16.0, 78.75, 181, 429, 131.592, "PARTIAL", 4, 54), // ASW6B §1.1(b): conf 197->181 (dedupe NONE); ASW1S v2: idem
 )
 
 val simTraces = mutableListOf<Pair<String, SimResult>>()

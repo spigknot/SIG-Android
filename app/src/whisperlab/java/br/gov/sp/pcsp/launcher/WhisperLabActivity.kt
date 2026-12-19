@@ -1749,6 +1749,50 @@ class WhisperLabActivity : Activity() {
         done(if (pass) "PASS" else "FAIL", "mode" to modeArg, "detail" to detail)
     }
 
+    /**
+     * ASW6B §2.2 — coleta dirigida pelo instrumento de lab: lê o `manifest.json`
+     * e o PCM pinado do sandbox, recorta cada chave, decodifica pelo caminho
+     * pedido (`vivo` = prepareLive/aoVivo=true; `arquivo` = mesmo preparo com
+     * aoVivo=false), grava o JSONL e retoma sem repetir ids já gravados.
+     * Extras: `manifest`, `pcm`, `out`, `restPollMs`, `restMaxMs`, `minRestMs`,
+     * `headroomTol`, `skinMaxC`, `threads`.
+     */
+    private fun scenarioAsw6bColeta() {
+        val base = File(filesDir, "art-lab/asw6b").also { it.mkdirs() }
+        val manifest = File(intent?.getStringExtra("manifest") ?: File(base, "manifest.json").path)
+        val pcm = File(intent?.getStringExtra("pcm") ?: File(base, "LONG-300S.pcm").path)
+        val out = File(intent?.getStringExtra("out") ?: File(base, "coleta-$runId.jsonl").path)
+        out.parentFile?.mkdirs()
+        val opts = Asw6bLabColeta.Opcoes(
+            restPollMs = intent?.getLongExtra("restPollMs", 15_000L) ?: 15_000L,
+            restMaxMs = intent?.getLongExtra("restMaxMs", 600_000L) ?: 600_000L,
+            minRestMs = intent?.getLongExtra("minRestMs", 120_000L) ?: 120_000L,
+            headroomTol = intent?.getDoubleExtra("headroomTol", 0.02) ?: 0.02,
+            skinMaxC = intent?.getDoubleExtra("skinMaxC", 36.0) ?: 36.0,
+            threads = intent?.getIntExtra("threads", WhisperOrtSession.DEFAULT_THREADS)
+                ?: WhisperOrtSession.DEFAULT_THREADS,
+        )
+        labLog(
+            "asw6b_start", "manifest" to manifest.absolutePath, "pcm" to pcm.absolutePath,
+            "out" to out.absolutePath, "run" to runId,
+        )
+        val r = try {
+            Asw6bLabColeta.executar(applicationContext, manifest, pcm, out, opts) { ev, kv ->
+                WhisperLabDrive.log(ev, *kv.entries.map { it.key to it.value }.toTypedArray())
+            }
+        } catch (t: Throwable) {
+            labLog("asw6b_exception", "throwable" to t.toString())
+            done("FAIL", "reason" to "exception", "throwable" to t.toString())
+            return
+        }
+        done(
+            if (r.ok) "PASS" else "FAIL",
+            "decoded" to r.decoded, "skipped" to r.skipped, "remaining" to r.remaining,
+            "blocks" to r.blocksRun, "motivo" to r.motivo, "out" to out.absolutePath,
+            "pcm_sha256" to r.pcmSha256, "thermal_final" to r.thermalFinal,
+        )
+    }
+
     /** Callback de lab com contadores e modos de falha injetáveis. */
     private inner class LabCallback(
         private val tag: String,
@@ -1840,6 +1884,7 @@ class WhisperLabActivity : Activity() {
                 "s15" -> scenarioS15(mode.ifEmpty { "import" })
                 "s15" -> scenarioS15()
                 "r8fa" -> scenarioR8Fa()
+                "asw6b-coleta" -> scenarioAsw6bColeta()
                 else -> labLog("scenario_unknown", "name" to name)
             }
         } catch (t: Throwable) {

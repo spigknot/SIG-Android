@@ -114,10 +114,16 @@ object LivePublicationOrder {
             }
             // Ambíguo: depois da última confirmada que termina antes do início
             // da palavra; nunca no meio de uma sequência contínua.
+            // ASW6B §1.1(a) — uma confirmada que COMEÇA antes da forçada também
+            // precede a inserção, mesmo quando os spans se sobrepõem: publicar a
+            // forçada antes dela invertia a ordem do áudio (COMMITTED a [0,100)
+            // + FORCED x [50,150) publicava x antes de a).
             var safe = 0
             for (i in 0 until size) {
                 val c = committed[i]
-                if (temInfo(c) && c.approxEndSample <= w.approxStartSample) safe = i + 1
+                if (temInfo(c) && (c.approxEndSample <= w.approxStartSample ||
+                        c.approxStartSample < w.approxStartSample)
+                ) safe = i + 1
             }
             var k = safe
             if (k in 1 until size) {
