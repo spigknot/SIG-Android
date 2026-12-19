@@ -295,6 +295,28 @@ class LiveTailInvariantTest {
     }
 
     /**
+     * ASW5K §2.5 — origem do `unresolved`: presença-sem-token (vista em
+     * >=REPEAT_MIN_PASSES hipóteses, sem tempo de token) sai contada na origem
+     * própria, não como loop. Aditivo: não muda a decisão (continua unresolved e
+     * não vira forced).
+     */
+    @Test
+    fun unresolvedDePresencaSemTokenContaOrigemPropria() {
+        val st = StreamState(generation = 1)
+        val w = Word("apoio", "apoio", 1, 1000L, 2000L, false, 500L, 1, false)
+        repeat(Contract.REPEAT_MIN_PASSES) {
+            st.hypHistory.add(HypRecord(0L, 10_000L, listOf(w.copy())))
+        }
+        st.pendingDiv = listOf(w.copy())
+        val movidas = separateUnconfirmedBefore(st, 10_000L, "?", Mutant.NONE, emptyList())
+        assertEquals("presença-sem-token não vira forced", 0, movidas)
+        assertEquals("conta uma vez em unresolved", 1, st.unresolvedDropped)
+        assertEquals("origem presença-sem-token", 1, st.unresolvedPresenceHeld)
+        assertEquals("não é loop", 0, st.unresolvedLoopHeld)
+        assertTrue("texto não é preservado em forced", st.forcedText().isEmpty())
+    }
+
+    /**
      * ASW5J §3.2 — a passada final é limitada a 32 s + uma cadência para TODAS
      * as rotas (aqui sem teto de rota). Com cauda maior, viram elos
      * `FINAL_STOP` encadeados, cobrindo o áudio sem lacuna até `finalAudioEnd`.

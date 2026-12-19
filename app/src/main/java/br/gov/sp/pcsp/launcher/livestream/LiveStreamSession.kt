@@ -287,6 +287,13 @@ class LiveStreamSession(
     /** Estimativa inicial do custo de decode (s) para o governador autopaced. */
     initialTdecHatS: Double = 0.55,
     /**
+     * ASW5K §2.5 — teto da janela de catch-up (ms). O produto usa 32 s
+     * (comportamento ASW5I/ASW5J). A candidata de agenda do ASW5K mede 16 s no
+     * MESMO replay contrafactual; o default só muda se o critério (WER e
+     * duty estimado com custo R1 ≤ +5%) passar.
+     */
+    val catchUpMaxWindowMs: Long = 32_000L,
+    /**
      * ASW5H §2 — intervalo mínimo entre leituras térmicas (segundos de relógio).
      * Default de produção = [LIVE_THERMAL_READ_MIN_INTERVAL_MS]; 0 reproduz o
      * mutante antigo (leitura a cada poll de ~50 ms → headroom NaN).
@@ -506,10 +513,13 @@ class LiveStreamSession(
         // do caminho de teto; o contrato só conta unresolved loop/presença-sem-
         // token/silêncio absoluto.
         val st0 = committer.state
-        if (schedWs + 32000L * 16L <= analysedEnd) {
+        // ASW5K §2.5 — no catch-up o teto deixa de ser fixo em 32 s; o default
+        // (32 000) mantém o comportamento idêntico ao ASW5I/ASW5J.
+        val catchCeilingMs = if (catchUp) minOf(32_000L, catchUpMaxWindowMs) else 32_000L
+        if (schedWs + catchCeilingMs * 16L <= analysedEnd) {
             // Deixa 1 s de janela além do analisado para o próximo plano não
             // nascer com `we <= analysedEnd` (que não agenda passada nenhuma).
-            val limite = analysedEnd - 32000L * 16L + 1000L * 16L
+            val limite = analysedEnd - catchCeilingMs * 16L + 1000L * 16L
             separateUnconfirmedBefore(st0, limite, "?", Mutant.NONE, st0.lastEvidenceAbs)
             schedWs = maxOf(st0.ws, limite)
         }
@@ -526,10 +536,12 @@ class LiveStreamSession(
         val plan: LivePassPlan
         if (catchUp) {
             val capRota = route.maxWindowMs
-            var catchWinBase = minOf(32000L, 12000L + committer.state.ceilingDeferEpisode * 2000L)
+            val catchTeto = minOf(32_000L, catchUpMaxWindowMs)
+            var catchWinBase = minOf(catchTeto, 12000L + committer.state.ceilingDeferEpisode * 2000L)
             // ASW5I — se a janela de catch-up termina antes do já analisado, usa
-            // a janela máxima (32 s) para a passada alcançar o áudio novo.
-            if (schedWs + catchWinBase * 16L <= analysedEnd) catchWinBase = 32000L
+            // a janela máxima (32 s; ASW5K candidata: o teto de catch-up) para a
+            // passada alcançar o áudio novo.
+            if (schedWs + catchWinBase * 16L <= analysedEnd) catchWinBase = catchTeto
             val catchWinMs = if (capRota != null && capRota > 0L) minOf(catchWinBase, capRota) else catchWinBase
             var blkEnd = minOf(schedWs + catchWinMs * 16L, captured)
             if (failedAttemptsAtWs > 0) blkEnd = retryAlternative(schedWs, blkEnd)

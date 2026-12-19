@@ -703,6 +703,10 @@ class StreamState(var generation: Int = 1) {
     var presenceHeldWords = 0
     var presenceDeferred = 0
     var unresolvedLoopHeld = 0
+    // ASW5K §2.5 — origem do unresolved: presenca-sem-token (separacao/fecho) e
+    // retido generico no teto (nao-loop). Aditivo: nao muda decisao.
+    var unresolvedPresenceHeld = 0
+    var unresolvedWithheldCeiling = 0
     // ASW1Z SS3.1/3.2: telemetria das guardas de confirmacao
     var loopGuardHeld = 0
     var loopLegitRepeated = 0
@@ -1205,7 +1209,7 @@ fun separateUnconfirmedBefore(st: StreamState, limitSample: Long, src: String = 
         // sai CONTADA como unresolved. O adiamento estendido (limite 16) ocorre no teto,
         // enquanto a superficie ainda e reemitida (ver onPass/callers).
         if (presenceWithoutToken(st, w)) {
-            counted.add(w); batchAll.add(w); st.unresolvedDropped += 1; st.unresolvedSpansLog.add(w.copy()); continue
+            counted.add(w); batchAll.add(w); st.unresolvedDropped += 1; st.unresolvedPresenceHeld += 1; st.unresolvedSpansLog.add(w.copy()); continue
         }
         if (isNoneLevel || w.hasTokenTime || (w.segWordCount <= Contract.SEP_MAX_SEG_WORDS && w.segDurMs <= Contract.SEGMENT_CEILING_TARGET_MS.toLong() * 16L)) { moved.add(w); batchAll.add(w) }
         else ineligible += 1
@@ -2433,6 +2437,8 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
                         for (w in ca.withheld) {
                             st.unresolvedDropped += 1; st.unresolvedSpansLog.add(w.copy())
                             if (inLoopRegion(st, w)) st.unresolvedLoopHeld += 1
+                            else if (presenceWithoutToken(st, w)) st.unresolvedPresenceHeld += 1
+                            else st.unresolvedWithheldCeiling += 1
                         }
                         val keys = ca.withheld.map { Triple(it.norm, it.approxStartSample, it.approxEndSample) }.toSet()
                         st.prevTail = st.prevTail.filter { Triple(it.norm, it.approxStartSample, it.approxEndSample) !in keys }
