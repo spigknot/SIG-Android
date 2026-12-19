@@ -128,6 +128,13 @@ enum class Mutant { NONE, ANCHOR_NO_EVIDENCE, VAD_GLOBAL, ANCHOR_AMBIGUOUS_PICK,
     ASW5L_BISECT_ADVANCE_2S, ASW5L_BISECT_REPEAT_SEP, ASW5L_BISECT_CLAMP_32, ASW5L_BISECT_SCHEDWS,
     ASW5L_B1, ASW5L_B2, ASW5L_B1_B2,
     ASW5L_MUT_B1_NO_DEDUPE, ASW5L_MUT_B2_SPARE_LOOP,
+    // ASW5M §2 — variantes da repetição limitada por R com orçamento do Parar.
+    // Chave de teste; NENHUMA altera o default do produto (Mutant.NONE).
+    // R0 = sem repetição (default/ASW5I); R1/R2 = R repetições por geometria com
+    // orçamento (BUDGET) ou sem (NO_BUDGET; o revert REPEAT_SEP sem teto); mutantes
+    // com orçamento ignorado e repetição ilimitada para os testes da regra.
+    ASW5M_R0, ASW5M_R1_BUDGET, ASW5M_R1_NO_BUDGET, ASW5M_R2_BUDGET,
+    ASW5M_MUT_UNLIMITED_REPEAT, ASW5M_MUT_BUDGET_IGNORED,
 }
 
 data class CriticalSuspect(val norm: String, val surface: String, val startSample: Long, val endSample: Long, val via: String)
@@ -725,6 +732,14 @@ class StreamState(var generation: Int = 1) {
     var diagPrefixCut = 0
     var diagForcedBlocked = 0
     var diagLoopBlocked = 0
+    // ASW5M §2.1 — contadores da variante (default NONE não os mexe): repetição
+    // segurada (b), bloqueada pelo limite R e orçamento do Parar (c).
+    var repeatHeld = 0
+    var repeatBlockedByR = 0
+    var budgetOverBudget = 0
+    var budgetTrims = 0
+    var budgetSeparatedWords = 0
+    var budgetLastCostMs = 0.0
     // ASW1Z SS3.1/3.2: telemetria das guardas de confirmacao
     var loopGuardHeld = 0
     var loopLegitRepeated = 0

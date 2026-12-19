@@ -332,9 +332,33 @@ class LiveStreamSession(
     private val asw5lClampOn: Boolean get() = !asw5lH && variant != Mutant.ASW5L_BISECT_CLAMP_32
     private val asw5lRepeatHold: Boolean get() = asw5lH || variant == Mutant.ASW5L_BISECT_REPEAT_SEP
     private val asw5lSchedWsOld: Boolean get() = asw5lH || variant == Mutant.ASW5L_BISECT_SCHEDWS
-    /** Variante do contrato: H/I/bisect usam comportamento de contrato da ASW5H (NONE). */
+
+    /**
+     * ASW5M §2 — chave de teste da "repetição limitada com orçamento do Parar".
+     * `NONE` e as variantes ASW5L ficam fora: nada aqui roda no default.
+     */
+    private val asw5mRule: Boolean get() = variant == Mutant.ASW5M_R0 ||
+        variant == Mutant.ASW5M_R1_BUDGET || variant == Mutant.ASW5M_R1_NO_BUDGET ||
+        variant == Mutant.ASW5M_R2_BUDGET || variant == Mutant.ASW5M_MUT_UNLIMITED_REPEAT ||
+        variant == Mutant.ASW5M_MUT_BUDGET_IGNORED
+    /** Orçamento do Parar ligado (o "sem orçamento" e os mutantes o desligam). */
+    private val asw5mBudgetOn: Boolean get() =
+        variant == Mutant.ASW5M_R1_BUDGET || variant == Mutant.ASW5M_R2_BUDGET
+    /** R = repetições permitidas por geometria (0 = sem repetição). */
+    private val asw5mRepeatR: Int
+        get() = when (variant) {
+            Mutant.ASW5M_R0 -> 0
+            Mutant.ASW5M_R1_BUDGET, Mutant.ASW5M_R1_NO_BUDGET, Mutant.ASW5M_MUT_BUDGET_IGNORED -> 1
+            Mutant.ASW5M_R2_BUDGET -> 2
+            Mutant.ASW5M_MUT_UNLIMITED_REPEAT -> Int.MAX_VALUE
+            else -> 0
+        }
+    private val asw5mUnlimited: Boolean get() = variant == Mutant.ASW5M_MUT_UNLIMITED_REPEAT
+    /** Variante ASW5M com repetição (> R=0): liga a regra (a)(b) e desliga o clamp. */
+    private val asw5mActive: Boolean get() = asw5mRule && asw5mRepeatR > 0
+    /** Variante do contrato: H/I/bisect/ASW5M usam o contrato default (NONE). */
     private val contractMutant: Mutant
-        get() = if (asw5lLegacyFinal) Mutant.NONE else variant
+        get() = if (asw5lLegacyFinal || asw5mRule) Mutant.NONE else variant
 
     /** Ponte: única porta para o contrato (evidência e `PassInput` na mesma função). */
     val bridge = LiveStreamBridge(generation = generation, level = level, mutant = contractMutant)
@@ -353,6 +377,12 @@ class LiveStreamSession(
     private var catchUp: Boolean = false
     private var passSeq: Int = 0
     private var traceSeq: Int = 0
+
+    /** ASW5M §2.1(b) — decodes aplicados por geometria `(ws, we)` (limite R). */
+    private val decodedByGeometry = HashMap<Pair<Long, Long>, Int>()
+
+    /** ASW5M §2.1(b) — geometria que o hold do teto quer repetir (autoriza o guarda). */
+    private var repeatTarget: Pair<Long, Long>? = null
 
     private var stopRequested: Boolean = false
     private var stopClickMs: Long = -1L
@@ -489,10 +519,56 @@ class LiveStreamSession(
         return fresh
     }
 
+    /** ASW5M §2.1(b) — conta o decode aplicado desta geometria `(ws, we)`. */
+    private fun countDecodeOfGeometry(ws: Long, we: Long) {
+        val k = ws to we
+        decodedByGeometry[k] = (decodedByGeometry[k] ?: 0) + 1
+    }
+
+    /**
+     * ASW5M §2.1(b) — pode repetir a geometria desta passada? R repetições por
+     * geometria; `decodedByGeometry` já conta a passada que acabou de ser aplicada
+     * (k decodes ⇒ k−1 repetições feitas ⇒ permite outra enquanto k ≤ R).
+     */
+    private fun repeatAllowedFor(plan: LivePassPlan): Boolean {
+        if (asw5mUnlimited) return true
+        val n = decodedByGeometry[plan.wsSample to plan.weSample] ?: 0
+        return n <= asw5mRepeatR
+    }
+
+    /**
+     * ASW5M §2.1(c) — **orçamento do Parar**, a cada agendamento: estima o custo
+     * R1 (modo máximo) dos elos `FINAL_STOP` (até 32 s + cadência) que cobrem
+     * `[schedWs, tailEndSample]`; acima de 2,5 s separa a parte mais antiga da
+     * cauda pelo contrato e avança `schedWs` até voltar ao orçamento. A guarda
+     * `≤ analysedEnd` impede avançar sobre áudio ainda não decodificado. Só roda
+     * nas variantes ASW5M com orçamento ligado; o default NONE não a chama.
+     */
+    private fun enforceStopBudget(tailEndSample: Long, stepS: Double) {
+        if (!(asw5mActive && asw5mBudgetOn)) return
+        val tail = tailEndSample - schedWs
+        if (tail <= 0L) return
+        val capSamples = LiveStopBudget.capSamples(stepS)
+        val st = committer.state
+        val costMs = LiveStopBudget.finalCostMs(tail, capSamples, maxMode = true)
+        st.budgetLastCostMs = costMs
+        if (costMs <= LiveStopBudget.MAX_COST_MS) return
+        st.budgetOverBudget += 1
+        val allowed = LiveStopBudget.allowedTailSamples(capSamples, maxMode = true)
+        val desiredStart = tailEndSample - allowed
+        val newStart = minOf(desiredStart, analysedEnd)
+        if (newStart <= schedWs) return
+        val sep = if (level != "NONE") {
+            separateUnconfirmedBefore(st, newStart, "?", contractMutant, st.lastEvidenceAbs)
+        } else 0
+        schedWs = maxOf(st.ws, newStart)
+        st.budgetTrims += 1
+        st.budgetSeparatedWords += sep
+    }
+
     /** Próxima passada, se houver. Chamar no instante `t` (o relógio injetado). */
     @Synchronized
-    fun onTick(): LivePassPlan? {
-        if (finalized || cancelled) return null
+    fun onTick(): LivePassPlan? {        if (finalized || cancelled) return null
         if (draining) {
             if (!stopRequested || drainPending != null) return null
             // ASW5I — o clique durante o dreno de EOF preempta o dreno: a final
@@ -537,7 +613,7 @@ class LiveStreamSession(
         // (NONE) mantem o comportamento ASW5J/K. A candidata catch-up<=16s tambem
         // vale no conjunto H (min com catchUpMaxWindowMs).
         val catchCeilingMs = if (catchUp) minOf(32_000L, catchUpMaxWindowMs) else 32_000L
-        if (asw5lClampOn && schedWs + catchCeilingMs * 16L <= analysedEnd) {
+        if (!asw5mActive && asw5lClampOn && schedWs + catchCeilingMs * 16L <= analysedEnd) {
             // Deixa 1 s de janela além do analisado para o próximo plano não
             // nascer com `we <= analysedEnd` (que não agenda passada nenhuma).
             val limite = analysedEnd - catchCeilingMs * 16L + 1000L * 16L
@@ -554,6 +630,8 @@ class LiveStreamSession(
         firstTrigger = false
         // Recibo de cadência por passada (perfil/efetivo/motivo/leitura).
         decision?.let { d -> cadence.record(passSeq, d) }
+        // ASW5M §2.1(c) — orçamento do Parar a cada agendamento (variantes ASW5M).
+        enforceStopBudget(captured, stepS)
 
         val plan: LivePassPlan
         if (catchUp) {
@@ -581,10 +659,17 @@ class LiveStreamSession(
             var we = if (captured - schedWs > capMs * 16L) minOf(captured, schedWs + capMs * 16L) else captured
             if (failedAttemptsAtWs > 0) we = retryAlternative(schedWs, we)
             if (we <= schedWs) return null
-            if (we <= analysedEnd && failedAttemptsAtWs <= 0) return null
+            // ASW5M §2.1(a) — a repetição deliberada da geometria de 32 s é o único
+            // caso em que `we == analysedEnd` pode ser agendado (como na H, a
+            // segunda decodificação da mesma janela).
+            val rt = repeatTarget
+            val repeatNow = asw5mRule && asw5mRepeatR > 0 && rt != null &&
+                schedWs == rt.first && we == rt.second
+            if (we <= analysedEnd && failedAttemptsAtWs <= 0 && !repeatNow) return null
             plan = buildPlan(nowMs, schedWs, we, Reason.STREAMING, we, false, 0L, capturedAtSchedule = captured)
         }
         inFlight = plan
+        repeatTarget = null
         return plan
     }
 
@@ -637,6 +722,10 @@ class LiveStreamSession(
         // ASW5L — H/I/bisect usam a final da rodada (teto só da rota; final única
         // cobre o resto, e.g. 64 s); o default mantém o teto 32 s + cadência da ASW5J.
         val (stepS, _) = stepDecision()
+        // ASW5M §2.1(c) — o agendamento da final também respeita o orçamento do
+        // Parar: separa o trecho mais antigo da cauda (forced) se o custo máximo
+        // dos elos FINAL_STOP passar de 2,5 s.
+        enforceStopBudget(finalAudioEndSample, stepS)
         if (!asw5lLegacyFinal) {
             val tetoFinalSamples = 32000L * Pcm.SAMPLES_PER_MS + (stepS * 16000.0).toLong()
             val capRotaSamples = route.maxWindowMs?.takeIf { it > 0L }?.times(Pcm.SAMPLES_PER_MS)
@@ -874,6 +963,8 @@ class LiveStreamSession(
             passIndex = plan.passIndex,
         )
         inFlight = null
+        // ASW5M §2.1(b) — decodes aplicados por geometria (limite R por geometria).
+        if (!reused && plan.reason == Reason.STREAMING) countDecodeOfGeometry(plan.wsSample, plan.weSample)
         // ASW5B §2.4 — a janela foi aplicada: a contagem de retentativas da
         // origem zera (a próxima falha é de outra janela).
         failedAttemptsAtWs = 0
@@ -921,8 +1012,27 @@ class LiveStreamSession(
             val firstUnc = if (level == "NONE") null else earliestUnconfirmedStart(state)
             // ASW5I — o adiamento do teto só vale abaixo da janela máxima (32 s);
             // no teto, a agenda separa/resolve de forma honesta e avança.
-            if (result.deferred && (asw5lRepeatHold || (plan.weSample - plan.wsSample) < Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L)) {
+            // ASW5M §2.1(a)(b) — no teto, com R ainda não esgotado, a agenda segura
+            // a origem e a passada de 32 s é decodificada de novo (como na H); depois
+            // de R repetições da mesma geometria, separa pelo contrato e avança.
+            val winSamples = plan.weSample - plan.wsSample
+            val atCeiling = winSamples >= Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L
+            val asw5mRepeat = asw5mRule && asw5mRepeatR > 0
+            val hold = if (asw5mRepeat) {
+                result.deferred && (!atCeiling || repeatAllowedFor(plan))
+            } else {
+                result.deferred && (asw5lRepeatHold || !atCeiling)
+            }
+            if (hold) {
+                if (asw5mRepeat && atCeiling) {
+                    state.repeatHeld += 1
+                    repeatTarget = plan.wsSample to plan.weSample
+                }
                 nw = wsBefore
+            } else if (asw5mRepeat && result.deferred && atCeiling) {
+                state.repeatBlockedByR += 1
+                separateUnconfirmedBefore(state, plan.weSample, "?", contractMutant, plan.evidenceAbs)
+                nw = result.trim ?: maxOf(state.ws, plan.weSample - 2000L * 16L)
             } else if (firstUnc != null && desired > firstUnc) {
                 if (firstUnc > wsBefore) {
                     nw = firstUnc
@@ -939,7 +1049,7 @@ class LiveStreamSession(
                     nw = when {
                         sepMoved == 0 && nowFirst != null && nowFirst <= desired && presentNow &&
                             state.ceilingDeferEpisode < deferMax &&
-                            (asw5lRepeatHold || (plan.weSample - plan.wsSample) < Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L) -> {
+                            (if (asw5mRule) !atCeiling else (asw5lRepeatHold || !atCeiling)) -> {
                             state.ceilingDeferred += 1
                             state.ceilingDeferEpisode += 1
                             wsBefore
@@ -957,9 +1067,24 @@ class LiveStreamSession(
         } else {
             analysedEnd = maxOf(analysedEnd, plan.weSample)
             buffer.addAnalysed(plan.wsSample, plan.weSample)
-            if (asw5lH) {
+            val winSamples2 = plan.weSample - plan.wsSample
+            val atCeiling2 = winSamples2 >= Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L
+            if (asw5mRule && asw5mRepeatR > 0 && result.deferred && atCeiling2) {
+                // ASW5M §2.1(a)(b) — o teto de 32 s deferido volta a ser decodificado
+                // (segura a origem, como na H) enquanto R repetições não se esgotaram;
+                // depois, separa pelo contrato (forced) e avança como o default.
+                if (repeatAllowedFor(plan)) {
+                    state.repeatHeld += 1
+                    repeatTarget = plan.wsSample to plan.weSample
+                    schedWs = result.trim ?: maxOf(state.ws, plan.wsSample)
+                } else {
+                    state.repeatBlockedByR += 1
+                    separateUnconfirmedBefore(state, plan.weSample, "?", contractMutant, plan.evidenceAbs)
+                    schedWs = result.trim ?: maxOf(state.ws, plan.weSample - 2000L * 16L)
+                }
+            } else if (asw5lH) {
                 schedWs = result.trim ?: state.ws
-            } else if (result.deferred && (plan.weSample - plan.wsSample) >= Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L) {
+            } else if (result.deferred && atCeiling2) {
                 if (variant == Mutant.ASW5L_BISECT_ADVANCE_2S) {
                     // bissecção: reverte só o avanço we-2s/separação no teto da ASW5I.
                     schedWs = result.trim ?: maxOf(state.ws, plan.wsSample)

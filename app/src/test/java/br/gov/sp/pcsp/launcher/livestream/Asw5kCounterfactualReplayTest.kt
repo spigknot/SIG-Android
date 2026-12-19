@@ -161,6 +161,13 @@ class Asw5kCounterfactualReplayTest {
         o.put("unresolved_withheld_ceiling", st.unresolvedWithheldCeiling)
         o.put("presence_forced", st.presenceForced)
         o.put("loop_b2_resolved", st.loopB2Resolved)
+        // ASW5M §2.1 — contadores da variante (repetição/limite/orçamento).
+        o.put("repeat_held", st.repeatHeld)
+        o.put("repeat_blocked_r", st.repeatBlockedByR)
+        o.put("budget_over_budget", st.budgetOverBudget)
+        o.put("budget_trims", st.budgetTrims)
+        o.put("budget_separated_words", st.budgetSeparatedWords)
+        o.put("budget_last_cost_ms", st.budgetLastCostMs)
         o.put("diag_hold_ratio", st.diagHoldRatio)
         o.put("diag_prefix_cut", st.diagPrefixCut)
         o.put("diag_forced_blocked", st.diagForcedBlocked)
@@ -455,6 +462,8 @@ class Asw5kCounterfactualReplayTest {
             "sched_sep_ineligible", "final_prefix_reemit_dropped", "pending_div", "prev_tail",
             "presence_forced", "loop_b2_resolved", "diag_hold_ratio", "diag_prefix_cut",
             "diag_forced_blocked", "diag_loop_blocked",
+            "repeat_held", "repeat_blocked_r", "budget_over_budget", "budget_trims",
+            "budget_separated_words",
         )
 
         var stopIssuedAt = -1L
