@@ -65,6 +65,8 @@ class Asw5kCounterfactualReplayTest {
         val relMs: Long,
         /** Amostras capturadas no instante do agendamento gravado (linha do tempo do aparelho). */
         val captured: Long,
+        /** ASW5L — passada do dreno de EOF (não é post de agenda). */
+        val drain: Boolean,
     )
 
     private data class Lookup(
@@ -157,6 +159,12 @@ class Asw5kCounterfactualReplayTest {
         o.put("unresolved_loop_held", st.unresolvedLoopHeld)
         o.put("unresolved_presence_held", st.unresolvedPresenceHeld)
         o.put("unresolved_withheld_ceiling", st.unresolvedWithheldCeiling)
+        o.put("presence_forced", st.presenceForced)
+        o.put("loop_b2_resolved", st.loopB2Resolved)
+        o.put("diag_hold_ratio", st.diagHoldRatio)
+        o.put("diag_prefix_cut", st.diagPrefixCut)
+        o.put("diag_forced_blocked", st.diagForcedBlocked)
+        o.put("diag_loop_blocked", st.diagLoopBlocked)
         o.put("unresolved_exit", st.unresolvedExit)
         o.put("unresolved_closure_pending", st.unresolvedClosurePending)
         o.put("unresolved_closure_tail", st.unresolvedClosureTail)
@@ -267,6 +275,10 @@ class Asw5kCounterfactualReplayTest {
             }
             val sched = r.optLong("scheduled_ms", 0L)
             val rel = if (startTs > 0L) sched - startTs else sched - firstSched
+            val capturedRule = cell.optString("captured_rule", "receipt")
+            val captured = if (r.has("captured_at_schedule_sample")) r.optLong("captured_at_schedule_sample")
+            else if (capturedRule == "1x-100ms") maxOf(0L, (rel / 100L) * 1600L)
+            else we
             Rec(
                 pass = pass, ws = ws, we = we, pad = pad,
                 words = arrStr(r.optJSONArray("words_raw")),
@@ -277,12 +289,17 @@ class Asw5kCounterfactualReplayTest {
                 headroom = num(r, "headroom"),
                 skinC = num(r, "skin_c"),
                 relMs = rel,
-                captured = if (r.has("captured_at_schedule_sample")) r.optLong("captured_at_schedule_sample") else we,
+                captured = captured,
+                drain = r.optBoolean("drain", false),
             )
         }
-        val byKey = HashMap<String, Rec>()
+        val byKey = HashMap<String, MutableList<Rec>>()
         for (r in recs) {
-            if (r.we > r.ws) byKey["${r.ws}_${r.we}_${r.pad}"] = r
+            if (r.we > r.ws) byKey.getOrPut("${r.ws}_${r.we}_${r.pad}") { mutableListOf() }.add(r)
+        }
+        val byPass = HashMap<Int, Rec>()
+        for (r in recs) {
+            if (r.we > r.ws) byPass[r.pass] = r
         }
         val sortedRecs = recs.sortedBy { it.relMs }
         val byRel = sortedRecs
@@ -293,6 +310,11 @@ class Asw5kCounterfactualReplayTest {
         if (stopMs <= 0L) return JSONObject().put("cell", id).put("error", "STOP_MS_INVALIDO")
         val missingPolicy = cell.optString("missing_policy", "cover")
         val catchUpMaxMs = cell.optLong("catch_up_max_ms", 32_000L)
+        val variantName = cell.optString("variant", "NONE")
+        val variant = try { Mutant.valueOf(variantName) } catch (_: Exception) {
+            return JSONObject().put("cell", id).put("error", "VARIANTE_INVALIDA: $variantName")
+        }
+        val eofDrain = cell.optBoolean("eof_drain", false)
         val pcmBytes = pcmFile.readBytes()
         val pcmSha = sha256(pcmBytes)
         val pcmExpected = cell.optString("pcm_sha256", "")
@@ -315,6 +337,7 @@ class Asw5kCounterfactualReplayTest {
             buffer = LiveRollingAudioBuffer(spoolDir = File(outRoot, "work-$id").also { it.mkdirs() }),
             initialTdecHatS = 1.131,
             catchUpMaxWindowMs = catchUpMaxMs,
+            variant = variant,
         )
         val clock = Clock()
         session.attach(LiveStreamClock { clock.ms }) {
@@ -346,7 +369,7 @@ class Asw5kCounterfactualReplayTest {
         // de uma passada (`scheduled_ms - start`) e o PCM capturado naquele instante
         // (`captured_at_schedule_sample`). O relógio é o relógio do aparelho; o
         // custo de cada decode é o `decode_s` medido no aparelho (R1).
-        val posts = recs.sortedBy { it.relMs }
+        val posts = recs.filter { !it.drain }.sortedBy { it.relMs }
         val termTs = term.optLong("ts", 0L)
         // O clique que encerrou ESTA sessão é o último clique de Parar anterior ao
         // terminal. O clique depois do terminal (ex.: o driver da ASW5I clicou de
@@ -363,7 +386,12 @@ class Asw5kCounterfactualReplayTest {
             ?.takeIf { it > 0L } ?: (sourceOffsetMs + stopMs)
 
         fun lookup(ws: Long, we: Long, pad: Long, pasIndex: Int): Lookup {
-            val exact = byKey["${ws}_${we}_${pad}"]
+            // ASW5L — recibos ASW5H repetem a mesma geometria em passadas
+            // diferentes; casar pela passada (quando alinhada) e, senão, pela
+            // linha do tempo mais próxima evita usar o decode_s de outra passada.
+            val cands = byKey["${ws}_${we}_${pad}"]
+            val exact = byPass[pasIndex]?.takeIf { it.ws == ws && it.we == we && it.pad == pad && it.we > it.ws }
+                ?: cands?.minByOrNull { kotlin.math.abs(it.relMs - clock.ms) }
             if (exact != null) {
                 return Lookup(
                     decode = LiveWindowDecode(
@@ -425,6 +453,8 @@ class Asw5kCounterfactualReplayTest {
             "sched_deferred_advances", "discarded_over_silence", "loop_guard_held", "loop_legit_repeated",
             "presence_held_words", "dup_span_dropped", "batch_dup_skipped", "sched_dup_skipped",
             "sched_sep_ineligible", "final_prefix_reemit_dropped", "pending_div", "prev_tail",
+            "presence_forced", "loop_b2_resolved", "diag_hold_ratio", "diag_prefix_cut",
+            "diag_forced_blocked", "diag_loop_blocked",
         )
 
         var stopIssuedAt = -1L
@@ -440,6 +470,15 @@ class Asw5kCounterfactualReplayTest {
         val seenGeom = HashSet<String>()
         var repeatedGeometry = 0
         val passLog = ArrayList<String>()
+        var prevCommitted: List<Word> = emptyList()
+        var committedRewrites = 0
+        var orderViolations = 0
+        var orderViolationsTol = 0
+        var maxOrderBacktrackMs = 0.0
+        var committedOrderViolations = 0
+        var committedOrderViolationsTol = 0
+        var forcedOrderViolations = 0
+        var forcedPublicationViolations = 0
 
         fun record(plan: LivePassPlan, dec: LiveWindowDecode, look: Lookup, outcome: LivePassOutcome?, preempted: Boolean, startedAt: Long, completedAt: Long) {
             passesCompleted++
@@ -448,6 +487,37 @@ class Asw5kCounterfactualReplayTest {
             val k = "${plan.wsSample}_${plan.weSample}"
             if (!seenGeom.add(k)) repeatedGeometry++
             val st = session.committer.state
+            // ASW5L §3 — verificador: COMMITTED nunca reescrito (prefixo idêntico
+            // passada a passada) e ordem publicada (committed+forced) monotônica
+            // por span; forcadas também na ordem de span.
+            val committedNow = st.committed.toList()
+            if (prevCommitted.isNotEmpty() &&
+                (committedNow.size < prevCommitted.size || committedNow.subList(0, prevCommitted.size) != prevCommitted)
+            ) committedRewrites++
+            prevCommitted = committedNow
+            val pub = session.orderedPublication().tokens
+            for (i in 1 until pub.size) {
+                val back = pub[i - 1].startSample - pub[i].startSample
+                if (back > 0) {
+                    orderViolations++
+                    maxOrderBacktrackMs = maxOf(maxOrderBacktrackMs, back / 16.0)
+                    if (back > Contract.DUP_SPAN_TOL_MS * 16L) orderViolationsTol++
+                }
+            }
+            for (i in 1 until committedNow.size) {
+                val back = committedNow[i - 1].approxStartSample - committedNow[i].approxStartSample
+                if (back > 0) {
+                    committedOrderViolations++
+                    if (back > Contract.DUP_SPAN_TOL_MS * 16L) committedOrderViolationsTol++
+                }
+            }
+            for (i in 1 until st.forced.size) if (st.forced[i].approxStartSample < st.forced[i - 1].approxStartSample) forcedOrderViolations++
+            // inversão de publicação atribuível a forçada (par adjacente com FORCED).
+            for (i in 1 until pub.size) {
+                if ((pub[i - 1].className == LivePublishedToken.FORCED || pub[i].className == LivePublishedToken.FORCED) &&
+                    pub[i].startSample < pub[i - 1].startSample
+                ) forcedPublicationViolations++
+            }
             val row = JSONObject()
                 .put("pass", plan.passIndex)
                 .put("ws_sample", plan.wsSample).put("we_sample", plan.weSample)
@@ -472,6 +542,8 @@ class Asw5kCounterfactualReplayTest {
 
         val wallStart = System.nanoTime()
         var postIdx = 0
+        var drainDone = !eofDrain
+        val audioEndMs = totalSamples / 16L
         while (guard++ < 400_000) {
             val f = inFlight
             if (f != null) {
@@ -504,6 +576,28 @@ class Asw5kCounterfactualReplayTest {
             }
             if (stopIssuedAt < 0) {
                 val nextPost = posts.getOrNull(postIdx)
+                if (!drainDone && stopAtRelMs > audioEndMs && (nextPost == null || nextPost.relMs > stopAtRelMs)) {
+                    // ASW5L — recibo ASW5H Longo: a fonte termina (300 s) antes do
+                    // clique e o app drena o restante em blocos de 12 s; o dreno
+                    // começa em `schedWs` (regra do próprio session).
+                    val at = maxOf(clock.ms, audioEndMs)
+                    clock.ms = at
+                    feedToSamples(stopSamples)
+                    session.beginEofDrain(at)
+                    var dguard = 0
+                    while (dguard++ < 1000) {
+                        val dp = session.nextDrainPlan() ?: break
+                        val look = lookup(dp.wsSample, dp.weSample, dp.padSamples, dp.passIndex)
+                        if (look.detail != null) missing.add(look.detail)
+                        if (look.decode == null) {
+                            missingStopped = true; missingStopGeometry = look.detail; break
+                        }
+                        val result = session.completeDrain(dp, look.decode, decodeStartedAtMs = at)
+                        record(dp, look.decode, look, result?.let { LivePassOutcome(dp, it, applied = true) }, false, at, at)
+                    }
+                    drainDone = true
+                    continue
+                }
                 if (nextPost == null || stopAtRelMs <= nextPost.relMs) {
                     val at = maxOf(clock.ms, stopAtRelMs)
                     clock.ms = at
@@ -579,6 +673,9 @@ class Asw5kCounterfactualReplayTest {
         out.put("stop_policy", "recibo: final_audio_end_s (Parar da sessão gravada)")
         out.put("missing_policy", missingPolicy)
         out.put("catch_up_max_ms", catchUpMaxMs)
+        out.put("variant", variantName)
+        out.put("captured_rule", cell.optString("captured_rule", "receipt"))
+        out.put("eof_drain", eofDrain)
         out.put("route_ms", 1131)
         out.put("clock", "virtual R1: custo por passada = decode_s medido no aparelho (geometria exata); estimado = proporcional à janela coberta")
         out.put("passes_completed", passesCompleted)
@@ -645,13 +742,25 @@ class Asw5kCounterfactualReplayTest {
             .put("inflight_reason", receipt.inflightReason)
             .put("stop_final_reason_ok", receipt.stopFinalReasonOk))
         out.put("bench_wall_s", wallS)
+        out.put("verifier", JSONObject()
+            .put("committed_rewrites", committedRewrites)
+            .put("order_violations", orderViolations)
+            .put("order_violations_tol1000ms", orderViolationsTol)
+            .put("max_order_backtrack_ms", maxOrderBacktrackMs)
+            .put("committed_order_violations", committedOrderViolations)
+            .put("committed_order_violations_tol1000ms", committedOrderViolationsTol)
+            .put("forced_order_violations", forcedOrderViolations)
+            .put("forced_publication_violations", forcedPublicationViolations)
+            .put("terminal", terminal.wire)
+            .put("forced_gt_0", state.forced.isNotEmpty())
+            .put("partial_honest", !state.forced.isNotEmpty() || terminal == JobTerminalState.PARTIAL))
         return out
     }
 
     @Test
     fun rodaReplayContrafactual() {
-        val manifestPath = System.getenv("ASW5K_REPLAY_MANIFEST") ?: return
-        val outPath = System.getenv("ASW5K_REPLAY_OUT") ?: error("ASW5K_REPLAY_OUT ausente")
+        val manifestPath = System.getenv("ASW5L_REPLAY_MANIFEST") ?: System.getenv("ASW5K_REPLAY_MANIFEST") ?: return
+        val outPath = System.getenv("ASW5L_REPLAY_OUT") ?: System.getenv("ASW5K_REPLAY_OUT") ?: error("ASW5L_REPLAY_OUT ausente")
         val manifest = JSONObject(File(manifestPath).readText(Charsets.UTF_8))
         val cells = manifest.optJSONArray("cells") ?: JSONArray()
         val outFile = File(outPath).also { it.parentFile?.mkdirs() }

@@ -294,6 +294,13 @@ class LiveStreamSession(
      */
     val catchUpMaxWindowMs: Long = 32_000L,
     /**
+     * ASW5L §2/§3 — chave de variante de teste (default NONE = produto atual).
+     * ASW5L_ASW5H/ASW5L_ASW5I reproduzem a agenda/final dessas rodadas;
+     * ASW5L_BISECT_* parte da ASW5I e reverte UMA hunk; ASW5L_B1/B2 sao as
+     * candidatas de destino dos retidos no teto (so contrato).
+     */
+    val variant: Mutant = Mutant.NONE,
+    /**
      * ASW5H §2 — intervalo mínimo entre leituras térmicas (segundos de relógio).
      * Default de produção = [LIVE_THERMAL_READ_MIN_INTERVAL_MS]; 0 reproduz o
      * mutante antigo (leitura a cada poll de ~50 ms → headroom NaN).
@@ -316,8 +323,21 @@ class LiveStreamSession(
         this.thermal = thermal
     }
 
+    /** ASW5L §2/§3 — variante de codigo (agenda/final) e mutante do contrato. */
+    private val asw5lH: Boolean get() = variant == Mutant.ASW5L_ASW5H
+    private val asw5lI: Boolean get() = variant == Mutant.ASW5L_ASW5I ||
+        variant == Mutant.ASW5L_BISECT_ADVANCE_2S || variant == Mutant.ASW5L_BISECT_REPEAT_SEP ||
+        variant == Mutant.ASW5L_BISECT_CLAMP_32 || variant == Mutant.ASW5L_BISECT_SCHEDWS
+    private val asw5lLegacyFinal: Boolean get() = asw5lH || asw5lI
+    private val asw5lClampOn: Boolean get() = !asw5lH && variant != Mutant.ASW5L_BISECT_CLAMP_32
+    private val asw5lRepeatHold: Boolean get() = asw5lH || variant == Mutant.ASW5L_BISECT_REPEAT_SEP
+    private val asw5lSchedWsOld: Boolean get() = asw5lH || variant == Mutant.ASW5L_BISECT_SCHEDWS
+    /** Variante do contrato: H/I/bisect usam comportamento de contrato da ASW5H (NONE). */
+    private val contractMutant: Mutant
+        get() = if (asw5lLegacyFinal) Mutant.NONE else variant
+
     /** Ponte: única porta para o contrato (evidência e `PassInput` na mesma função). */
-    val bridge = LiveStreamBridge(generation = generation, level = level)
+    val bridge = LiveStreamBridge(generation = generation, level = level, mutant = contractMutant)
     val committer: LiveStreamCommitter get() = bridge.committer
     val cadence: LiveCadenceLedger get() = bridge.cadence
 
@@ -513,14 +533,16 @@ class LiveStreamSession(
         // do caminho de teto; o contrato só conta unresolved loop/presença-sem-
         // token/silêncio absoluto.
         val st0 = committer.state
-        // ASW5K §2.5 — no catch-up o teto deixa de ser fixo em 32 s; o default
-        // (32 000) mantém o comportamento idêntico ao ASW5I/ASW5J.
+        // ASW5L — H/I/bisect reproduzem a agenda como ela era na rodada; o default
+        // (NONE) mantem o comportamento ASW5J/K. A candidata catch-up<=16s tambem
+        // vale no conjunto H (min com catchUpMaxWindowMs).
         val catchCeilingMs = if (catchUp) minOf(32_000L, catchUpMaxWindowMs) else 32_000L
-        if (schedWs + catchCeilingMs * 16L <= analysedEnd) {
+        if (asw5lClampOn && schedWs + catchCeilingMs * 16L <= analysedEnd) {
             // Deixa 1 s de janela além do analisado para o próximo plano não
             // nascer com `we <= analysedEnd` (que não agenda passada nenhuma).
             val limite = analysedEnd - catchCeilingMs * 16L + 1000L * 16L
-            separateUnconfirmedBefore(st0, limite, "?", Mutant.NONE, st0.lastEvidenceAbs)
+            separateUnconfirmedBefore(st0, limite, "?", contractMutant, st0.lastEvidenceAbs)
+            if (asw5lI) resolvePendingUnresolvedAsW5i(st0, limite)
             schedWs = maxOf(st0.ws, limite)
         }
 
@@ -537,11 +559,12 @@ class LiveStreamSession(
         if (catchUp) {
             val capRota = route.maxWindowMs
             val catchTeto = minOf(32_000L, catchUpMaxWindowMs)
-            var catchWinBase = minOf(catchTeto, 12000L + committer.state.ceilingDeferEpisode * 2000L)
+            var catchWinBase = if (asw5lH) minOf(32_000L, catchUpMaxWindowMs, 12000L + committer.state.ceilingDeferEpisode * 2000L)
+                else minOf(catchTeto, 12000L + committer.state.ceilingDeferEpisode * 2000L)
             // ASW5I — se a janela de catch-up termina antes do já analisado, usa
             // a janela máxima (32 s; ASW5K candidata: o teto de catch-up) para a
             // passada alcançar o áudio novo.
-            if (schedWs + catchWinBase * 16L <= analysedEnd) catchWinBase = catchTeto
+            if (asw5lClampOn && schedWs + catchWinBase * 16L <= analysedEnd) catchWinBase = catchTeto
             val catchWinMs = if (capRota != null && capRota > 0L) minOf(catchWinBase, capRota) else catchWinBase
             var blkEnd = minOf(schedWs + catchWinMs * 16L, captured)
             if (failedAttemptsAtWs > 0) blkEnd = retryAlternative(schedWs, blkEnd)
@@ -552,7 +575,7 @@ class LiveStreamSession(
             var capBase = if (committer.state.ceilingDeferEpisode > 0) 32000L else 16000L
             // ASW5I — a janela de 16 s não pode terminar antes do já analisado
             // (senão `we <= analysedEnd` prende a agenda); nesse caso usa 32 s.
-            if (capBase < 32000L && schedWs + capBase * 16L <= analysedEnd) capBase = 32000L
+            if (asw5lClampOn && capBase < 32000L && schedWs + capBase * 16L <= analysedEnd) capBase = 32000L
             val capRota = route.maxWindowMs
             val capMs = if (capRota != null && capRota > 0L) minOf(capBase, capRota) else capBase
             var we = if (captured - schedWs > capMs * 16L) minOf(captured, schedWs + capMs * 16L) else captured
@@ -563,6 +586,30 @@ class LiveStreamSession(
         }
         inFlight = plan
         return plan
+    }
+
+    /**
+     * ASW5L §2 — helper da ASW5I (`resolvePendingUnresolved`), removido pela
+     * ASW5J. Existe só para as variantes ASW5L_ASW5I/BISECT reproduzirem aquele
+     * código; o default do produto não o chama (o teto usa
+     * [separateUnconfirmedBefore]).
+     */
+    private fun resolvePendingUnresolvedAsW5i(st: StreamState, limitSample: Long): Int {
+        val seen = mutableSetOf<Triple<String, Long, Long>>()
+        var n = 0
+        for (w in (st.pendingDiv + st.prevTail).sortedWith(compareBy<Word>({ it.approxStartSample }, { it.approxEndSample }))) {
+            if (w.approxEndSample > limitSample) continue
+            if (!seen.add(Triple(w.norm, w.approxStartSample, w.approxEndSample))) continue
+            st.unresolvedDropped += 1
+            st.unresolvedSpansLog.add(w.copy())
+            if (inLoopRegion(st, w)) st.unresolvedLoopHeld += 1
+            n += 1
+        }
+        if (n > 0) {
+            st.pendingDiv = st.pendingDiv.filter { Triple(it.norm, it.approxStartSample, it.approxEndSample) !in seen }
+            st.prevTail = st.prevTail.filter { Triple(it.norm, it.approxStartSample, it.approxEndSample) !in seen }
+        }
+        return n
     }
 
     /**
@@ -587,14 +634,37 @@ class LiveStreamSession(
         // que sobrar vira elos FINAL_STOP encadeados (cobertura sem lacuna); o
         // pendente que não se confirmou em cada elo intermediário é separado
         // pela regra do teto (forced), nunca descartado como unresolved.
+        // ASW5L — H/I/bisect usam a final da rodada (teto só da rota; final única
+        // cobre o resto, e.g. 64 s); o default mantém o teto 32 s + cadência da ASW5J.
         val (stepS, _) = stepDecision()
-        val tetoFinalSamples = 32000L * Pcm.SAMPLES_PER_MS + (stepS * 16000.0).toLong()
-        val capRotaSamples = route.maxWindowMs?.takeIf { it > 0L }?.times(Pcm.SAMPLES_PER_MS)
-        val capSamples = if (capRotaSamples != null) minOf(capRotaSamples, tetoFinalSamples) else tetoFinalSamples
-        if (schedWs + capSamples <= analysedEnd) schedWs = analysedEnd
+        if (!asw5lLegacyFinal) {
+            val tetoFinalSamples = 32000L * Pcm.SAMPLES_PER_MS + (stepS * 16000.0).toLong()
+            val capRotaSamples = route.maxWindowMs?.takeIf { it > 0L }?.times(Pcm.SAMPLES_PER_MS)
+            val capSamples = if (capRotaSamples != null) minOf(capRotaSamples, tetoFinalSamples) else tetoFinalSamples
+            if (schedWs + capSamples <= analysedEnd) schedWs = analysedEnd
+            val remaining = finalAudioEndSample - schedWs
+            val last = remaining <= capSamples
+            val we = if (last) finalAudioEndSample else schedWs + capSamples
+            val padSamples = if (last) tailPadMs * Pcm.SAMPLES_PER_MS else 0L
+            val plan = buildPlan(
+                scheduledMs = nowMs,
+                wsSample = schedWs,
+                weSample = we,
+                reason = Reason.FINAL_STOP,
+                decodeEndSample = we,
+                decodeHadPad = last,
+                padSamples = padSamples,
+                capturedAtSchedule = finalAudioEndSample,
+            )
+            if (last) finalPlan = plan else finalPlan = null
+            inFlight = plan
+            return plan
+        }
+        val capSamples = route.maxWindowMs?.takeIf { it > 0L }?.times(Pcm.SAMPLES_PER_MS)
+        if (capSamples != null && schedWs + capSamples <= analysedEnd) schedWs = analysedEnd
         val remaining = finalAudioEndSample - schedWs
-        val last = remaining <= capSamples
-        val we = if (last) finalAudioEndSample else schedWs + capSamples
+        val last = capSamples == null || capSamples <= 0L || remaining <= capSamples
+        val we = if (last) finalAudioEndSample else schedWs + capSamples!!
         val padSamples = if (last) tailPadMs * Pcm.SAMPLES_PER_MS else 0L
         val plan = buildPlan(
             scheduledMs = nowMs,
@@ -832,8 +902,9 @@ class LiveStreamSession(
             // janela) é separado pela regra do teto antes do próximo elo: as
             // palavras elegíveis ficam em forced (texto preservado) e só
             // loop/presença-sem-token/silêncio saem como unresolved.
-            if (level != "NONE") {
-                separateUnconfirmedBefore(state, plan.weSample, "?", Mutant.NONE, plan.evidenceAbs)
+            // ASW5L — H/I/bisect (finais legadas) não separam no elo.
+            if (!asw5lLegacyFinal && level != "NONE") {
+                separateUnconfirmedBefore(state, plan.weSample, "?", contractMutant, plan.evidenceAbs)
             }
             schedWs = plan.weSample
             finalPlan = null
@@ -842,20 +913,22 @@ class LiveStreamSession(
             buffer.addAnalysed(plan.wsSample, plan.weSample)
             // ASW5I — o início da próxima janela nunca regride atrás da janela atual
             // (a fallback `state.ws` reabria a cauda em dezenas de segundos).
-            var desired = maxOf(state.ws, plan.weSample - 2000L * 16L)
+            var desired = if (asw5lSchedWsOld) {
+                if (plan.weSample < capturedNow) plan.weSample - 2000L * 16L else state.ws
+            } else maxOf(state.ws, plan.weSample - 2000L * 16L)
             if (result.trim != null) desired = maxOf(desired, result.trim)
             var nw = desired
             val firstUnc = if (level == "NONE") null else earliestUnconfirmedStart(state)
             // ASW5I — o adiamento do teto só vale abaixo da janela máxima (32 s);
             // no teto, a agenda separa/resolve de forma honesta e avança.
-            if (result.deferred && (plan.weSample - plan.wsSample) < Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L) {
+            if (result.deferred && (asw5lRepeatHold || (plan.weSample - plan.wsSample) < Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L)) {
                 nw = wsBefore
             } else if (firstUnc != null && desired > firstUnc) {
                 if (firstUnc > wsBefore) {
                     nw = firstUnc
                     state.schedDeferredAdvances += 1
                 } else {
-                    val sepMoved = separateUnconfirmedBefore(state, desired, "?", Mutant.NONE, plan.evidenceAbs)
+                    val sepMoved = separateUnconfirmedBefore(state, desired, "?", contractMutant, plan.evidenceAbs)
                     val nowFirst = earliestUnconfirmedStart(state)
                     val provNow = state.pendingDiv + state.prevTail
                     val presentNow = provNow.isNotEmpty() && provNow.any { cw ->
@@ -866,7 +939,7 @@ class LiveStreamSession(
                     nw = when {
                         sepMoved == 0 && nowFirst != null && nowFirst <= desired && presentNow &&
                             state.ceilingDeferEpisode < deferMax &&
-                            (plan.weSample - plan.wsSample) < Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L -> {
+                            (asw5lRepeatHold || (plan.weSample - plan.wsSample) < Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L) -> {
                             state.ceilingDeferred += 1
                             state.ceilingDeferEpisode += 1
                             wsBefore
@@ -884,18 +957,26 @@ class LiveStreamSession(
         } else {
             analysedEnd = maxOf(analysedEnd, plan.weSample)
             buffer.addAnalysed(plan.wsSample, plan.weSample)
-            if (result.deferred && (plan.weSample - plan.wsSample) >= Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L) {
+            if (asw5lH) {
+                schedWs = result.trim ?: state.ws
+            } else if (result.deferred && (plan.weSample - plan.wsSample) >= Contract.CEILING_DEFER_WINDOW_MAX_MS * 16L) {
+                if (variant == Mutant.ASW5L_BISECT_ADVANCE_2S) {
+                    // bissecção: reverte só o avanço we-2s/separação no teto da ASW5I.
+                    schedWs = result.trim ?: maxOf(state.ws, plan.wsSample)
+                } else {
                 // ASW5J — adiamento do teto na janela máxima: separa o que está
                 // até `we` pela regra do teto (elegíveis vão para forced; o
                 // contrato só conta unresolved loop/presença-sem-token/silêncio)
                 // e avança a agenda. Nunca resolve pendência como unresolved
                 // (a ASW5I fazia isso e perdia fala).
-                separateUnconfirmedBefore(state, plan.weSample, "?", Mutant.NONE, plan.evidenceAbs)
+                separateUnconfirmedBefore(state, plan.weSample, "?", contractMutant, plan.evidenceAbs)
+                if (asw5lI) resolvePendingUnresolvedAsW5i(state, plan.weSample)
                 schedWs = result.trim ?: maxOf(state.ws, plan.weSample - 2000L * 16L)
+                }
             } else {
                 // ASW5I — sem trim, a próxima janela parte do início atual (nunca de um
                 // `state.ws` antigo): a cauda não volta a crescer para trás.
-                schedWs = result.trim ?: maxOf(state.ws, plan.wsSample)
+                schedWs = result.trim ?: if (asw5lSchedWsOld) state.ws else maxOf(state.ws, plan.wsSample)
             }
         }
         val decodeS = decodeSecondsOverride ?: (nowMs - plan.scheduledMs) / 1000.0
@@ -1241,7 +1322,7 @@ class LiveStreamSession(
             }
             else -> {
                 if (level != "NONE") {
-                    separateUnconfirmedBefore(st, nd, "?", Mutant.NONE, plan.evidenceAbs)
+                    separateUnconfirmedBefore(st, nd, "?", contractMutant, plan.evidenceAbs)
                 }
                 nd
             }

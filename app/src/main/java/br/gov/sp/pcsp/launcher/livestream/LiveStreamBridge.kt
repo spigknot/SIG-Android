@@ -19,6 +19,8 @@ import br.gov.sp.pcsp.launcher.LiveSegmentTime
 class LiveStreamBridge(
     val generation: Int = 1,
     val level: String = "SEGMENT",
+    /** ASW5L §3 — chave de variante de teste (default NONE = produto). */
+    val mutant: Mutant = Mutant.NONE,
 ) {
     /** Núcleo portado: uma instância por sessão (geração). */
     val committer = LiveStreamCommitter(generation)
@@ -91,6 +93,7 @@ class LiveStreamBridge(
             decodeEndSample = weSample + padSamples,
             decodeHadPad = decodeHadPad,
             passIndex = passIndex,
+            mutant = mutant,
         )
         if (width <= 0L) {
             // Janela inválida é fato observável, não silêncio: devolve sem tocar no estado.
@@ -133,6 +136,7 @@ class LiveStreamBridge(
             decodeHadPad = decodeHadPad,
             wordTimes = decode.wordTimes,
             passIndex = passIndex,
+            mutant = mutant,
         )
         val r = committer.onPass(inp)
         this.passIndex += 1

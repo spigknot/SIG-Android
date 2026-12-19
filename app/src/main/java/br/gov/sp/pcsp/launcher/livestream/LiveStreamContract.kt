@@ -121,7 +121,14 @@ object LoopDiag {
 }
 
 enum class Reason { STREAMING, VAD_PAUSE, FINAL_STOP }
-enum class Mutant { NONE, ANCHOR_NO_EVIDENCE, VAD_GLOBAL, ANCHOR_AMBIGUOUS_PICK, PRETAIL_REPLACE, TRIM_INTERP, CEILING_CONFIRMS_COMMITTED, CONFIRMS_LAST_WORD, CONFIRMS_WITHOUT_AGREEMENT, COMMITTED_REWRITE, BRIDGE_SURFACE_ONLY, REALIGN_SURFACE_ONLY, CRITICAL_SILENT_OMIT, POSITIONAL_FREE_CURE, SEPARATION_ALWAYS, COMMIT_NO_DEDUPE, AGREEMENT_SIMILARITY, CLOSURE_SURFACE_ONLY, NO_BATCH_DEDUPE, LOOP_SAVES_REPEAT, LOOP_GUARD_HYPOTHESIS_ONLY, LOOP_GUARD_REWRITE, LOOP_GUARD_FORCES, SILENCE_GUARD_OVERLAP_ANY, SILENCE_BARRIER_OFF, DEDUPE_OVERLAP_ONLY, EXIT_CEILING_NO_TOKEN, EXIT_CEILING_PRESENCE2, EXIT_CEILING_IN_LOOP, FINAL_PREFIX_TEXT_ONLY }
+enum class Mutant { NONE, ANCHOR_NO_EVIDENCE, VAD_GLOBAL, ANCHOR_AMBIGUOUS_PICK, PRETAIL_REPLACE, TRIM_INTERP, CEILING_CONFIRMS_COMMITTED, CONFIRMS_LAST_WORD, CONFIRMS_WITHOUT_AGREEMENT, COMMITTED_REWRITE, BRIDGE_SURFACE_ONLY, REALIGN_SURFACE_ONLY, CRITICAL_SILENT_OMIT, POSITIONAL_FREE_CURE, SEPARATION_ALWAYS, COMMIT_NO_DEDUPE, AGREEMENT_SIMILARITY, CLOSURE_SURFACE_ONLY, NO_BATCH_DEDUPE, LOOP_SAVES_REPEAT, LOOP_GUARD_HYPOTHESIS_ONLY, LOOP_GUARD_REWRITE, LOOP_GUARD_FORCES, SILENCE_GUARD_OVERLAP_ANY, SILENCE_BARRIER_OFF, DEDUPE_OVERLAP_ONLY, EXIT_CEILING_NO_TOKEN, EXIT_CEILING_PRESENCE2, EXIT_CEILING_IN_LOOP, FINAL_PREFIX_TEXT_ONLY,
+    // ASW5L §2/§3 — variantes de código/política para o replay contrafactual e a
+    // bissecção da ASW5I: NENHUMA altera o default do produto (Mutant.NONE).
+    ASW5L_ASW5H, ASW5L_ASW5I,
+    ASW5L_BISECT_ADVANCE_2S, ASW5L_BISECT_REPEAT_SEP, ASW5L_BISECT_CLAMP_32, ASW5L_BISECT_SCHEDWS,
+    ASW5L_B1, ASW5L_B2, ASW5L_B1_B2,
+    ASW5L_MUT_B1_NO_DEDUPE, ASW5L_MUT_B2_SPARE_LOOP,
+}
 
 data class CriticalSuspect(val norm: String, val surface: String, val startSample: Long, val endSample: Long, val via: String)
 
@@ -707,6 +714,17 @@ class StreamState(var generation: Int = 1) {
     // retido generico no teto (nao-loop). Aditivo: nao muda decisao.
     var unresolvedPresenceHeld = 0
     var unresolvedWithheldCeiling = 0
+    // ASW5L §3 — presenca sem token preservada em forced (B1) e loop resolvido por
+    // hipotese limpa no teto (B2). Aditivos: nao mudam decisao do default.
+    var presenceForced = 0
+    var loopB2Resolved = 0
+    // ASW5L §2.4 — diagnostico por passada do que barrou a confirmacao (LA2):
+    // hold de alinhamento (borda/prefixo), prefixo cortado inteiro, teto forcado
+    // bloqueando posterior e loop limitando k. Aditivos: nao mudam decisao.
+    var diagHoldRatio = 0
+    var diagPrefixCut = 0
+    var diagForcedBlocked = 0
+    var diagLoopBlocked = 0
     // ASW1Z SS3.1/3.2: telemetria das guardas de confirmacao
     var loopGuardHeld = 0
     var loopLegitRepeated = 0
@@ -854,17 +872,25 @@ private fun applyCeilingSeparation(st: StreamState, sep: CeilingAction, hCurr: L
                 processed.add(w); continue
             }
         }
-        if (mutant != Mutant.LOOP_SAVES_REPEAT && inLoopRegion(st, w)) {
+        if (mutant != Mutant.LOOP_SAVES_REPEAT && loopHeldAtCeiling(st, w, mutant)) {
             LoopDiag.emitRegion("region_hold_ceiling", w, st)
             st.lastCeilingLoopHeld += 1; withheld.add(w); break
+        } else if (mutant != Mutant.LOOP_SAVES_REPEAT && isAsw5lB2(mutant) && inLoopRegion(st, w)) {
+            st.loopB2Resolved += 1
         }
-        if (presenceWithoutToken(st, w)) {
+        val presenceHere = presenceWithoutToken(st, w)
+        if (presenceHere && isAsw5lB1(mutant)) {
+            // ASW5L §3 B1 — presenca sem token vai para forced (preservada, na
+            // ordem, nao confirmada); o dedupe de lote/span continua valendo antes.
+            st.lastCeilingPresenceHeld += 0
+        } else if (presenceHere) {
             st.lastCeilingPresenceHeld += 1; withheld.add(w); break
         }
-        val variantOk = mutant == Mutant.SEPARATION_ALWAYS || w.segIndex < 0 ||
+        val b1NoDedupe = presenceHere && isAsw5lB1(mutant) && mutant == Mutant.ASW5L_MUT_B1_NO_DEDUPE
+        val variantOk = mutant == Mutant.SEPARATION_ALWAYS || b1NoDedupe || w.segIndex < 0 ||
             histC.none { Contract.spanOverlapBothHalf(w, it) && Contract.isVariantOf(w.norm, it.norm) }
         if (!variantOk) { processed.add(w); continue }
-        if (mutant != Mutant.NO_BATCH_DEDUPE) {
+        if (mutant != Mutant.NO_BATCH_DEDUPE && !b1NoDedupe) {
             val dupHist = histC.any { sameSavedToken(w, it) || (Contract.spanOverlapBothHalf(w, it) && Contract.isVariantOf(w.norm, it.norm)) }
             val dupBatch = (saved + dumped).any { sameSavedToken(w, it) || (Contract.spanOverlapBothHalf(w, it) && Contract.isVariantOf(w.norm, it.norm)) }
             if (dupHist || dupBatch) {
@@ -874,7 +900,7 @@ private fun applyCeilingSeparation(st: StreamState, sep: CeilingAction, hCurr: L
         // ASW1ZB SS2.4: dedupe de duplicacao no mesmo audio, tambem no teto.
         val prevCtxC = sep.eligible.getOrNull(eidx - 1) ?: st.committed.lastOrNull()
         val nextCtxC = sep.eligible.getOrNull(eidx + 1)
-        if (mutant != Mutant.NO_BATCH_DEDUPE && spanDuplicateInContext(st, w, saved + dumped, mutant, prevCtxC, nextCtxC)) {
+        if (mutant != Mutant.NO_BATCH_DEDUPE && !b1NoDedupe && spanDuplicateInContext(st, w, saved + dumped, mutant, prevCtxC, nextCtxC)) {
             st.dupSpanDropped += 1
             if (st.dupSpanDroppedWords.size < 200) st.dupSpanDroppedWords.add(w.surface)
             processed.add(w); continue
@@ -886,6 +912,7 @@ private fun applyCeilingSeparation(st: StreamState, sep: CeilingAction, hCurr: L
             }
             saved.add(w); st.ceilingSavedByRepeat += 1; processed.add(w); continue
         }
+        if (presenceHere && isAsw5lB1(mutant)) st.presenceForced += 1
         dumped.add(w); processed.add(w)
     }
     for (w in saved) { st.committed.add(w.copy()); st.committedInWindow.add(w.copy()) }
@@ -1103,6 +1130,68 @@ fun inLoopRegion(st: StreamState, w: Word): Boolean {
 fun presenceWithoutToken(st: StreamState, w: Word): Boolean =
     !w.hasTokenTime && hypPresenceCount(st, w) >= Contract.REPEAT_MIN_PASSES
 
+// ASW5L §3 — chaves de variante. Default (NONE) mantem o comportamento atual.
+fun isAsw5lB1(mutant: Mutant): Boolean =
+    mutant == Mutant.ASW5L_B1 || mutant == Mutant.ASW5L_B1_B2 || mutant == Mutant.ASW5L_MUT_B1_NO_DEDUPE
+
+fun isAsw5lB2(mutant: Mutant): Boolean =
+    mutant == Mutant.ASW5L_B2 || mutant == Mutant.ASW5L_B1_B2
+
+/** ASW5L §3 B2 — tokens que formam o padrao de loop dentro de uma hipotese. */
+private fun repeatedLoopTokenOverlaps(rec: HypRecord, w: Word): Boolean {
+    val words = rec.words
+    val norms = words.map { it.norm }
+    var i = 0
+    while (i < norms.size) {
+        var j = i
+        while (j + 1 < norms.size && norms[j + 1] == norms[i]) j++
+        if (j - i + 1 >= 4) {
+            for (k in i..j) {
+                val u = words[k]
+                if (u.norm == w.norm && Contract.overlapLen(u.approxStartSample, u.approxEndSample, w.approxStartSample, w.approxEndSample) > 0) return true
+            }
+        }
+        i = j + 1
+    }
+    val counts = HashMap<Pair<String, String>, Int>()
+    for (k in 0 until norms.size - 1) {
+        val g = norms[k] to norms[k + 1]
+        counts[g] = (counts[g] ?: 0) + 1
+    }
+    for (k in 0 until norms.size - 1) {
+        val g = norms[k] to norms[k + 1]
+        if ((counts[g] ?: 0) >= 3) {
+            for (idx in listOf(k, k + 1)) {
+                val u = words[idx]
+                if (u.norm == w.norm && Contract.overlapLen(u.approxStartSample, u.approxEndSample, w.approxStartSample, w.approxEndSample) > 0) return true
+            }
+        }
+    }
+    return false
+}
+
+/**
+ * ASW5L §3 B2 — no teto, palavra em regiao de loop usa a hipotese mais recente
+ * que cobre o span SEM padrao de loop; so os tokens realmente repetidos do loop
+ * ficam retidos. Sem hipotese limpa, mantem a regra atual (regiao inteira).
+ * ASW5L_MUT_B2_SPARE_LOOP e o mutante obrigatorio que poupa a regiao inteira.
+ */
+fun loopHeldAtCeiling(st: StreamState, w: Word, mutant: Mutant): Boolean {
+    if (!inLoopRegion(st, w)) return false
+    if (mutant == Mutant.ASW5L_MUT_B2_SPARE_LOOP) return false
+    if (!isAsw5lB2(mutant)) return true
+    val clean = st.hypHistory.asReversed().firstOrNull { rec ->
+        rec.wsSample <= w.approxStartSample && rec.weSample >= w.approxEndSample &&
+            Contract.loopPatternSpan(rec.words) == null
+    } ?: return true
+    // a hipotese limpa cobre o span; os tokens repetidos de qualquer hipotese de
+    // loop continuam retidos, o resto volta ao fluxo normal.
+    for (rec in st.hypHistory) {
+        if (Contract.loopPatternSpan(rec.words) != null && repeatedLoopTokenOverlaps(rec, w)) return true
+    }
+    return false
+}
+
 // ASW1W SS2.4: telemetria do limite declarado -- a contraparte do exit existe apenas em
 // hipotese antiga (fora do universo do passe). Nunca confirma; so classifica a perda.
 fun hasHistoryCounterpart(st: StreamState, w: Word): Boolean =
@@ -1173,17 +1262,19 @@ fun separateUnconfirmedBefore(st: StreamState, limitSample: Long, src: String = 
         // origem conta UMA vez -- inclusive contra o que esta MESMA chamada ja despejou
         // em forced[]: fica a primeira por ordem de span (o par salvo+forcado do mesmo
         // lote era a duplicata decisiva remanescente no C1 tiny).
-        if (!isNoneLevel && mutant != Mutant.NO_BATCH_DEDUPE) {
+        val presenceHere = presenceWithoutToken(st, w)
+        val b1NoDedupe = presenceHere && isAsw5lB1(mutant) && mutant == Mutant.ASW5L_MUT_B1_NO_DEDUPE
+        if (!isNoneLevel && mutant != Mutant.NO_BATCH_DEDUPE && !b1NoDedupe) {
             val dupHist = hist.any { sameSavedToken(w, it) || (Contract.spanOverlapBothHalf(w, it) && Contract.isVariantOf(w.norm, it.norm)) }
             val dupBatch = batchAll.any { sameSavedToken(w, it) || (Contract.spanOverlapBothHalf(w, it) && Contract.isVariantOf(w.norm, it.norm)) }
             if (dupHist || dupBatch) {
                 dupSkipped.add(w); st.batchDupSkipped += 1; continue
             }
         }
-        if (!isNoneLevel && hist.any { Contract.spanOverlapBothHalf(w, it) && Contract.isVariantOf(w.norm, it.norm) }) { dupSkipped.add(w); continue }
+        if (!isNoneLevel && !b1NoDedupe && hist.any { Contract.spanOverlapBothHalf(w, it) && Contract.isVariantOf(w.norm, it.norm) }) { dupSkipped.add(w); continue }
         // ASW1ZB SS2.4: duplicacao no mesmo audio (tolerancia pre-registrada), nos
         // caminhos de separacao por teto/agenda.
-        if (!isNoneLevel && mutant != Mutant.NO_BATCH_DEDUPE &&
+        if (!isNoneLevel && mutant != Mutant.NO_BATCH_DEDUPE && !b1NoDedupe &&
             spanDuplicateInContext(st, w, batchAll, mutant,
                 ordered.getOrNull(oidx - 1) ?: st.committed.lastOrNull(), ordered.getOrNull(oidx + 1))) {
             dupSkipped.add(w); batchAll.add(w); st.dupSpanDropped += 1
@@ -1192,9 +1283,11 @@ fun separateUnconfirmedBefore(st: StreamState, limitSample: Long, src: String = 
         }
         // ASW1W SS2.2: regiao de loop nunca confirma por repeticao nem despeja em forced[]:
         // sai CONTADA como unresolved (loop retido/contado, sem despejo silencioso).
-        if (mutant != Mutant.LOOP_SAVES_REPEAT && inLoopRegion(st, w)) {
+        if (mutant != Mutant.LOOP_SAVES_REPEAT && loopHeldAtCeiling(st, w, mutant)) {
             LoopDiag.emitRegion("region_hold_separation", w, st)
             counted.add(w); batchAll.add(w); st.unresolvedDropped += 1; st.unresolvedSpansLog.add(w.copy()); st.unresolvedLoopHeld += 1; continue
+        } else if (mutant != Mutant.LOOP_SAVES_REPEAT && isAsw5lB2(mutant) && inLoopRegion(st, w)) {
+            st.loopB2Resolved += 1
         }
         // ASW1V SS2.4: token valido + presenca em >=REPEAT_MIN_PASSES hipoteses cobrindo
         // o span confirma por acordo local em vez de separar em forced[].
@@ -1206,9 +1299,12 @@ fun separateUnconfirmedBefore(st: StreamState, limitSample: Long, src: String = 
             saved.add(w); batchSaved.add(w); batchAll.add(w); continue
         }
         // ASW1W SS2.3: presenca >=3 SEM token (interpolacao) nunca vira prova nem despejo:
-        // sai CONTADA como unresolved. O adiamento estendido (limite 16) ocorre no teto,
-        // enquanto a superficie ainda e reemitida (ver onPass/callers).
-        if (presenceWithoutToken(st, w)) {
+        // sai CONTADA como unresolved. ASW5L §3 B1: na separacao por teto/agenda a
+        // presenca sem token vai para forced (preservada, em ordem, NAO confirmada).
+        if (presenceHere) {
+            if (isAsw5lB1(mutant)) {
+                moved.add(w); batchAll.add(w); st.presenceForced += 1; continue
+            }
             counted.add(w); batchAll.add(w); st.unresolvedDropped += 1; st.unresolvedPresenceHeld += 1; st.unresolvedSpansLog.add(w.copy()); continue
         }
         if (isNoneLevel || w.hasTokenTime || (w.segWordCount <= Contract.SEP_MAX_SEG_WORDS && w.segDurMs <= Contract.SEGMENT_CEILING_TARGET_MS.toLong() * 16L)) { moved.add(w); batchAll.add(w) }
@@ -1902,6 +1998,7 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
                     forced = false, partial = st.everForced, nonSpeechFiltered = filteredNow, bridgePoolSize = p.size, bridgeCut = cut)
             }
         }
+        st.diagHoldRatio += 1
         val r = ceilingOnEmpty()
         return r.copy(heldShort = true, ratio = ratio, cutAmbiguous = cutAmb, stall = st.stall, nonSpeechFiltered = filteredNow, bridgePoolSize = p.size, bridgeCut = cut)
     }
@@ -1965,6 +2062,8 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
             j++
         }
     }
+    // ASW5L §2.4 — diagnostico: o bruto existe mas o corte de prefixo consumiu tudo.
+    if (raw.isNotEmpty() && hCurr.isEmpty()) st.diagPrefixCut += 1
     var k = 0
     var partial = false
     var deferredPass = false
@@ -2271,7 +2370,7 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
             anchor != null && (astatusRaw == "UNIQUE" || astatusRaw == "AMBIGUOUS") &&
             anchor.currStart < anchor.prevStart
         if (st.forcedInWindow.isNotEmpty() && !(healedOld || discardOk)) {
-            if (k > 0) st.posteriorBlocked += 1
+            if (k > 0) { st.posteriorBlocked += 1; st.diagForcedBlocked += 1 }
             k = 0
         }
         val lp = Contract.loopRegion(hCurr)
@@ -2284,8 +2383,10 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
         if (lp != null && k > lp) {
             k = lp
             st.loopSuspect = true
+            st.diagLoopBlocked += 1
         } else if (lp != null) {
             st.loopSuspect = true
+            if (k == 0) st.diagLoopBlocked += 1
         }
         if (mutant == Mutant.CONFIRMS_LAST_WORD && l > 0 && lp == null) {
             k = hCurr.size
@@ -2434,11 +2535,22 @@ fun onPass(st: StreamState, inp: PassInput): PassResult {
                         st.presenceDeferred += 1
                         deferredPass = true
                     } else {
+                        val forcedNow = ArrayList<Word>()
                         for (w in ca.withheld) {
+                            if (isAsw5lB1(mutant) && !inLoopRegion(st, w) && presenceWithoutToken(st, w)) {
+                                // ASW5L §3 B1 — presenca sem token no teto vai para forced
+                                // (preservada, em ordem, nunca confirmada).
+                                forcedNow.add(w); st.presenceForced += 1
+                                continue
+                            }
                             st.unresolvedDropped += 1; st.unresolvedSpansLog.add(w.copy())
-                            if (inLoopRegion(st, w)) st.unresolvedLoopHeld += 1
+                            if (loopHeldAtCeiling(st, w, mutant)) st.unresolvedLoopHeld += 1
                             else if (presenceWithoutToken(st, w)) st.unresolvedPresenceHeld += 1
                             else st.unresolvedWithheldCeiling += 1
+                        }
+                        if (forcedNow.isNotEmpty()) {
+                            for (w in forcedNow) { st.forced.add(w.copy()); st.forcedInWindow.add(w.copy()) }
+                            st.everForced = true; st.forcedEvents += 1
                         }
                         val keys = ca.withheld.map { Triple(it.norm, it.approxStartSample, it.approxEndSample) }.toSet()
                         st.prevTail = st.prevTail.filter { Triple(it.norm, it.approxStartSample, it.approxEndSample) !in keys }
