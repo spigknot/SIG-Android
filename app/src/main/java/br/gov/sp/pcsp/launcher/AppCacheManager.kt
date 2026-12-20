@@ -20,6 +20,16 @@ object AppCacheManager {
         return cacheRoots(context).sumOf { root -> deleteChildren(root) }
     }
 
+    /**
+     * ASW7A §2.7 — núcleo puro da limpeza por idade, testável sem Android.
+     * Usado pela política existente (`cleanOlderThanOneDay`), inclusive para o
+     * áudio da sessão em `whisper_sessoes/`.
+     */
+    internal fun cleanOlderThanIn(root: File, cutoffMs: Long): Long = deleteOlderThan(root, cutoffMs)
+
+    /** ASW7A §2.7 — núcleo puro do "Limpar cache" (remove todos os filhos do cache). */
+    internal fun clearAllIn(root: File): Long = deleteChildren(root)
+
     fun cacheSize(context: Context): Long {
         return cacheRoots(context).sumOf { root -> root.sizeRecursively() }
     }

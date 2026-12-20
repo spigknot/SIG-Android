@@ -186,6 +186,33 @@
             </LinearLayout>
 
             <LinearLayout
+                android:id="@+id/live_preview_blocks_section"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginHorizontal="20dp"
+                android:layout_marginTop="6dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <CheckBox
+                    android:id="@+id/checkbox_live_preview_blocks"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:buttonTint="#FF5EDAF2"
+                    android:text="Ao vivo como prévia"
+                    android:textColor="#FFFFFFFF"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/live_preview_blocks_help"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="a tela mostra a fala como prévia; o texto final de cada trecho chega na pausa seguinte (ou no teto de 20 s, no Parar e no fim do áudio)"
+                    android:textColor="#FF9EB3BF"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginHorizontal="20dp"

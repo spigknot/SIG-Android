@@ -58,6 +58,12 @@ import br.gov.sp.pcsp.launcher.livestream.LiveStreamTrace
 import br.gov.sp.pcsp.launcher.livestream.LiveThermalAndroid
 import br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode
 import br.gov.sp.pcsp.launcher.livestream.LiveWindowDecoder
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockAgenda
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockClose
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecode
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecodeKind
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRecord
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockState
 import br.gov.sp.pcsp.launcher.livestream.SegmentTime
 import com.arthenica.ffmpegkit.FFmpegSession
 import com.arthenica.ffmpegkit.ReturnCode
@@ -354,6 +360,24 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     /** R03/Frente C — decode ORT já preparado, reutilizado pela prévia sem
      * recarregar modelo e sem trocar hardware (`null` = rota CPP). */
     @Volatile private var liveOrtDecodeForPreview: ((ByteArray, () -> Boolean) -> LiveChunkResult)? = null
+    /** ASW7A §2.1 — checkbox "Ao vivo como prévia" e seção de ajuda. */
+    private lateinit var livePreviewBlocksSection: View
+    private lateinit var checkboxLivePreviewBlocks: CheckBox
+    /** ASW7A — modo desta sessão ao vivo (capturado no início do job). */
+    @Volatile private var livePreviewBlocksMode: Boolean = false
+    /** ASW7A — sessão pura da trilha final (blocos) do job em curso. */
+    @Volatile private var livePreviewBlocksSession: br.gov.sp.pcsp.launcher.PreviewBlockSession? = null
+    /** ASW7A — fim lógico congelado no clique do Parar (`LiveStopResult.finalAudioEndSample`). */
+    @Volatile private var livePreviewBlocksStopEndSample: Long = -1L
+    /** ASW7A — estimativa restante (ms) do bloco em voo no instante do clique. */
+    @Volatile private var livePreviewBlocksStopRemainingMs: Double = 0.0
+    /** ASW7A — bloco em voo: início e estimativa de custo (para a regra do Parar). */
+    @Volatile private var livePreviewBlocksInFlightStartedAtMs: Long = 0L
+    @Volatile private var livePreviewBlocksInFlightEstimateMs: Double = 0.0
+    /** ASW7A — a tela foi editada pelo usuário; não substituir sem aviso. */
+    @Volatile private var livePreviewBlocksUserEdited: Boolean = false
+    /** ASW7A — relógio monotônico do clique em Parar (T1) e fim congelado. */
+    @Volatile private var livePreviewBlocksStopClickAtMs: Long = -1L
     /** R02/Frente C — posição de áudio coberta até o momento (ms, max
      * `uniqueEndSample/16` publicado). Base do `covered_audio_ms`/`lag`. */
     @Volatile private var liveCoveredAudioMs: Long = 0L
@@ -511,6 +535,18 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         buttonShareLiveTranscript = findViewById(R.id.button_share_live_transcript)
         buttonCopyLiveTranscript = findViewById(R.id.button_copy_live_transcript)
         buttonPasteTranscript = findViewById(R.id.button_paste_transcript)
+        livePreviewBlocksSection = findViewById(R.id.live_preview_blocks_section)
+        checkboxLivePreviewBlocks = findViewById(R.id.checkbox_live_preview_blocks)
+        checkboxLivePreviewBlocks.text = WhisperPreviewModeSettings.LABEL
+        findViewById<TextView>(R.id.live_preview_blocks_help).text = WhisperPreviewModeSettings.HELP
+        checkboxLivePreviewBlocks.isChecked = WhisperPreviewModeSettings.enabled(
+            if (selectorPrefs.contains(WhisperPreviewModeSettings.KEY)) {
+                selectorPrefs.getBoolean(WhisperPreviewModeSettings.KEY, WhisperPreviewModeSettings.DEFAULT)
+            } else null
+        )
+        checkboxLivePreviewBlocks.setOnCheckedChangeListener { _, checked ->
+            selectorPrefs.edit().putBoolean(WhisperPreviewModeSettings.KEY, checked).apply()
+        }
 
         buttonEngine = findViewById(R.id.button_engine)
         buttonThreads = findViewById(R.id.button_threads)
@@ -1862,6 +1898,23 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         buttonThreads.text = getString(R.string.whisper_threads_value, WhisperOrtRoute.threadsEfetivos(this))
         buttonVad.text = vadSelection().label
         cppDecodingControls.visibility = if (ort) View.GONE else View.VISIBLE
+        refreshPreviewBlocksSection()
+    }
+
+    /**
+     * ASW7A §2.1 — a checkbox "Ao vivo como prévia" só aparece com um Whisper
+     * LOCAL selecionado como modelo de streaming (o seletor desta tela). A
+     * preferência é relida a cada refresh (default false).
+     */
+    private fun refreshPreviewBlocksSection() {
+        if (!::livePreviewBlocksSection.isInitialized || !::checkboxLivePreviewBlocks.isInitialized) return
+        val show = WhisperPreviewModeSettings.shouldShow(selectedModel?.label)
+        livePreviewBlocksSection.visibility = if (show) View.VISIBLE else View.GONE
+        val stored = if (selectorPrefs.contains(WhisperPreviewModeSettings.KEY)) {
+            selectorPrefs.getBoolean(WhisperPreviewModeSettings.KEY, WhisperPreviewModeSettings.DEFAULT)
+        } else null
+        val checked = WhisperPreviewModeSettings.enabled(stored)
+        if (checkboxLivePreviewBlocks.isChecked != checked) checkboxLivePreviewBlocks.isChecked = checked
     }
 
     /**
@@ -1961,6 +2014,19 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         // view morta nem confirmar entrega. O recibo fica pendente para a próxima
         // Activity recuperar (recuperarEntregasPendentes).
         if (isFinishing || isDestroyed) return
+        // ASW7A §2.8 — o produto não ficava com o status preso em "ORT: lendo
+        // áudio…" depois do worker: o desfecho vira texto final aqui (puro e
+        // testado em `WhisperOrtStatusTextTest`).
+        status.text = when (resultado) {
+            is WhisperOrtRoute.Result.Done ->
+                WhisperOrtStatusText.forDone(resultado.outcome, resultado.text.length)
+            is WhisperOrtRoute.Result.Cancelled ->
+                WhisperOrtStatusText.forCancelled(resultado.partial)
+            is WhisperOrtRoute.Result.Refused ->
+                WhisperOrtStatusText.forRefused(resultado.reason)
+            is WhisperOrtRoute.Result.Failed ->
+                WhisperOrtStatusText.forFailed(resultado.reason)
+        }
         // R12/§3 — resumo do job ORT: sai do PRÓPRIO resultado (identidade do
         // job), nunca da seleção atual; campos ausentes viram "indisponível".
         run {
@@ -4887,6 +4953,11 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         buttonBackend.isEnabled = enabled
         buttonBackend.alpha = if (enabled) 1f else 0.45f
         setDecodingEnabled(enabled)
+        if (::checkboxLivePreviewBlocks.isInitialized) {
+            checkboxLivePreviewBlocks.isEnabled = enabled
+            checkboxLivePreviewBlocks.alpha = if (enabled) 1f else 0.45f
+            refreshPreviewBlocksSection()
+        }
     }
 
     private fun setBusy(busy: Boolean) {
@@ -5007,6 +5078,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             liveStopFoiCancelamento = true
             // ASW4B — o caminho novo cancela pelo contrato (CANCELLED, sem
             // confirmar a cauda); o antigo continua pelo LiveStopRequest.
+            livePreviewBlocksSession?.markCancelled()
             liveStreamSession?.cancel()
             liveStopRequest?.request(liveMicGeneration)
             runCatching { stopLiveMicTranscription() }
@@ -6216,6 +6288,15 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
 
     private fun startLiveMicTranscription(injectedForTest: LivePcmSource?) {
         if (whiteRecordingActive || whiteRecordingFinishing || liveMicActive || liveMicStopping || isBusy || isTranscribing || !microfoneCompativel(aoVivo = true)) return
+        // ASW7A — o modo é por job; nada do job anterior atravessa a preparação.
+        livePreviewBlocksMode = false
+        livePreviewBlocksSession = null
+        livePreviewBlocksStopEndSample = -1L
+        livePreviewBlocksStopRemainingMs = 0.0
+        livePreviewBlocksInFlightStartedAtMs = 0L
+        livePreviewBlocksInFlightEstimateMs = 0.0
+        livePreviewBlocksStopClickAtMs = -1L
+        livePreviewBlocksUserEdited = false
         limparResumo()
         liveResumoPublicado = false
         val start: () -> Unit = checkAudioPermission@{
@@ -6385,9 +6466,17 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     }.getOrDefault(false)
                 }
                 terminalSinkAtual = sinkDoJob
+                val previewBlocksMode = WhisperPreviewModeSettings.shouldShow(model.label) &&
+                    WhisperPreviewModeSettings.enabled(
+                        if (selectorPrefs.contains(WhisperPreviewModeSettings.KEY)) {
+                            selectorPrefs.getBoolean(WhisperPreviewModeSettings.KEY, WhisperPreviewModeSettings.DEFAULT)
+                        } else null
+                    )
+                livePreviewBlocksMode = previewBlocksMode
                 liveMicThread = Thread {
                     runLiveMicLoop(
-                        model, backend, settings, liveSettings, liveGeneration, tokenLive, sinkDoJob, ort, injectedForTest
+                        model, backend, settings, liveSettings, liveGeneration, tokenLive, sinkDoJob, ort, injectedForTest,
+                        previewBlocksMode,
                     )
                 }.also { it.start() }
             }
@@ -6442,15 +6531,35 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         // `finalAudioEndSample` e decide a passada em voo (250 ms). A rota
         // whisper.cpp recebe a preempção cooperativa depois do prazo (a ORT a
         // recebe pela lambda de cancelamento do próprio decode).
-        if (liveStreamLabEnabled) {
+        if (liveStreamLabEnabled || livePreviewBlocksMode) {
             val sessao = liveStreamSession
             if (sessao != null) {
                 val agora = SystemClock.elapsedRealtime()
-                sessao.requestStop(agora)
-                if (liveModeloOrtId == null) {
+                val stopRes = sessao.requestStop(agora)
+                if (livePreviewBlocksMode) {
+                    livePreviewBlocksStopClickAtMs = agora
+                    livePreviewBlocksStopEndSample = stopRes.finalAudioEndSample
+                    val emVoo = livePreviewBlocksInFlightStartedAtMs > 0L
+                    livePreviewBlocksStopRemainingMs = if (emVoo) {
+                        (livePreviewBlocksInFlightEstimateMs -
+                            (agora - livePreviewBlocksInFlightStartedAtMs)).coerceAtLeast(0.0)
+                    } else 0.0
+                    if (liveModeloOrtId == null && !emVoo) {
+                        timerHandler.postDelayed({
+                            val s = liveStreamSession
+                            if (s != null && s.shouldPreempt(SystemClock.elapsedRealtime()) && !s.isFinalApplied() &&
+                                !(livePreviewBlocksMode && livePreviewBlocksInFlightStartedAtMs > 0L)
+                            ) {
+                                runCatching { whisperSession.cancel(liveMicGeneration) }
+                            }
+                        }, 260L)
+                    }
+                } else if (liveModeloOrtId == null) {
                     timerHandler.postDelayed({
                         val s = liveStreamSession
-                        if (s != null && s.shouldPreempt(SystemClock.elapsedRealtime()) && !s.isFinalApplied()) {
+                        if (s != null && s.shouldPreempt(SystemClock.elapsedRealtime()) && !s.isFinalApplied() &&
+                            !(livePreviewBlocksMode && livePreviewBlocksInFlightStartedAtMs > 0L)
+                        ) {
                             runCatching { whisperSession.cancel(liveMicGeneration) }
                         }
                     }, 260L)
@@ -6688,6 +6797,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         sinkDoJob: WhisperJobTerminalSink,
         ort: WhisperOrtRoute.LiveSelection?,
         injectedForTest: LivePcmSource?,
+        previewBlocksMode: Boolean,
     ) {
         // R56/B01-B07 — o ACK só sai com término COMPROVADO e pela INSTÂNCIA do
         // próprio job. Exceção no corpo pode acontecer com o pipeline em voo;
@@ -6696,7 +6806,8 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         var corpoConcluiu = false
         try {
             runLiveMicLoopCorpo(
-                model, backend, settings, liveSettings, geracaoJob, tokenReserva, sinkDoJob, ort, injectedForTest
+                model, backend, settings, liveSettings, geracaoJob, tokenReserva, sinkDoJob, ort, injectedForTest,
+                previewBlocksMode,
             )
             corpoConcluiu = true
         } catch (t: Throwable) {
@@ -6734,6 +6845,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         sinkDoJob: WhisperJobTerminalSink,
         ort: WhisperOrtRoute.LiveSelection?,
         injectedForTest: LivePcmSource?,
+        previewBlocksMode: Boolean = false,
     ) {
         val sampleRate = 16000
         val channelConfig = AudioFormat.CHANNEL_IN_MONO
@@ -7122,7 +7234,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             // sessão nova é dona única da captura e do decode; desligada, o
             // pipeline antigo segue. O branch garante que nunca há dois decoders.
             if (br.gov.sp.pcsp.launcher.livestream.LiveStreamOwnership.contractSessionAllowed(
-                    br.gov.sp.pcsp.launcher.livestream.LiveStreamOwnership.owner(liveStreamLabEnabled)
+                    br.gov.sp.pcsp.launcher.livestream.LiveStreamOwnership.owner(liveStreamLabEnabled || previewBlocksMode)
                 )
             ) {
                 liveLabPathRan = true
@@ -7135,6 +7247,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     ortDecoder = ortDecoder,
                     terminalEmitter = terminalEmitter,
                     jobStartedAtMs = jobStartedAt,
+                    previewBlocksMode = previewBlocksMode,
                 )
                 return
             }
@@ -7953,6 +8066,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         ortDecoder: Result<(ByteArray, () -> Boolean) -> LiveChunkResult>?,
         terminalEmitter: LiveJobTerminalEmitter,
         jobStartedAtMs: Long,
+        previewBlocksMode: Boolean = false,
     ) {
         if (!liveStreamSessionGate.claim()) {
             // Inalcançável no fluxo normal (o worker anterior é aguardado até o
@@ -7992,6 +8106,40 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         livePreviewPolicy = null
         livePreviewRunning = false
         val ortDecode = ortDecoder?.getOrNull()
+        // ASW7A §2 — trilha final em blocos (modo "ao vivo como prévia"). A prévia
+        // continua sendo o contrato ASW-LA2; o texto dos blocos fica em trilha
+        // separada e nunca é publicado no committer/COMMITTED da prévia.
+        val previewBlocks: br.gov.sp.pcsp.launcher.PreviewBlockSession? = if (previewBlocksMode) {
+            runCatching {
+                br.gov.sp.pcsp.launcher.PreviewBlockSession(
+                    cacheDir = cacheDir,
+                    sessionId = "gen${sessionGeneration}-${System.currentTimeMillis()}",
+                )
+            }.getOrElse { t ->
+                Log.w(TAG, "ASW7A: não foi possível abrir a sessão de blocos: ${t.message}")
+                null
+            }
+        } else null
+        livePreviewBlocksSession = previewBlocks
+        livePreviewBlocksStopEndSample = -1L
+        livePreviewBlocksStopRemainingMs = 0.0
+        livePreviewBlocksInFlightStartedAtMs = 0L
+        livePreviewBlocksInFlightEstimateMs = 0.0
+        livePreviewBlocksStopClickAtMs = -1L
+        livePreviewBlocksUserEdited = false
+        // O decoder de bloco é o MESMO motor/rota da sessão no caminho de arquivo
+        // (ORT: `aoVivo=false`; whisper.cpp: mesmo `transcribeAndStatus` da
+        // sessão). Falha aqui é ERROR honesto, sem fallback silencioso.
+        var blockDecoderError: String? = null
+        val ortBlockDecode: ((ByteArray, () -> Boolean) -> LiveChunkResult)? =
+            if (previewBlocks != null && ortDecode != null && ort != null) {
+                runCatching {
+                    WhisperOrtRoute.prepareLiveDecoder(applicationContext, ort, aoVivo = false)
+                }.getOrElse { t ->
+                    blockDecoderError = "prepare do decoder de bloco ORT falhou: ${t.message ?: t.javaClass.simpleName}"
+                    null
+                }
+            } else null
         liveEvent(
             "live_stream_session_start",
             sessionGeneration,
@@ -8048,7 +8196,13 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     }
                     carried = if (total % 2 != 0) data[total - 1].toInt() and 0xFF else -1
                     val even = total - (total % 2)
-                    if (even > 0) runCatching { sessao.writePcm16(data.copyOf(even)) }
+                    if (even > 0) {
+                        val evenBytes = data.copyOf(even)
+                        runCatching { sessao.writePcm16(evenBytes) }
+                        // ASW7A §2.2/§2.7 — o MESMO PCM da captura alimenta o
+                        // segmentador C20-X0 e o WAV incremental da sessão.
+                        previewBlocks?.onCapturePcm(evenBytes)
+                    }
                 }
             } finally {
                 runCatching { source.close() }
@@ -8201,11 +8355,127 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             s.decodeFailures().joinToString(",", "[", "]") { it.toJson().toString() }
 
         var eofDrained = false
+        var previewBlocksStopped = false
+        var previewBlocksEndSample = 0L
+        val previewBlocksOpenFailed = previewBlocksMode && previewBlocks == null
+
+        // ASW7A — decodifica o bloco que já ocupa o motor (agenda.beginDecode
+        // feito pelo chamador) e registra o resultado na trilha final.
+        fun decodePreviewBlockEmVoo(rec: PreviewBlockRecord) {
+            val pb = previewBlocks ?: return
+            val est = br.gov.sp.pcsp.launcher.livestream.PreviewBlockCosts.estimateMs(
+                rec.weSample - rec.wsSample, rec.padSamples,
+            )
+            livePreviewBlocksInFlightEstimateMs = est
+            livePreviewBlocksInFlightStartedAtMs = SystemClock.elapsedRealtime()
+            val t0 = SystemClock.elapsedRealtime()
+            val decode = if (ortBlockDecode != null) {
+                decodeBlockOrt(sessao, rec, ortBlockDecode)
+            } else {
+                decodeBlockViaCpp(sessao, rec, liveSettings, sessionGeneration, tokenReserva)
+            }
+            val wallMs = SystemClock.elapsedRealtime() - t0
+            livePreviewBlocksInFlightStartedAtMs = 0L
+            livePreviewBlocksInFlightEstimateMs = 0.0
+            pb.agenda.endDecode()
+            val after = pb.completeDecode(rec.index, decode)
+            liveEvent(
+                "live_preview_block",
+                sessionGeneration,
+                rec.index,
+                fields = "\"ws\":${rec.wsSample / 16},\"we\":${rec.weSample / 16}," +
+                    "\"close\":\"${rec.close.name}\",\"state\":\"${after.state.name}\"," +
+                    "\"attempts\":${after.attempts},\"decode_s\":${after.decodeS}," +
+                    "\"wall_ms\":$wallMs,\"route\":\"${decode.route ?: "-"}\"," +
+                    "\"loop_abortado\":${after.loopAborted},\"truncado\":${after.truncado}," +
+                    "\"error\":\"${jsonEscape(after.error ?: "")}\""
+            )
+        }
+
+        // ASW7A — se a captura escreveu no buffer da sessão um último pedaço que
+        // o segmentador ainda não recebeu (corrida de milissegundos no clique),
+        // completa o segmentador com o MESMO PCM antes de fechar o bloco aberto.
+        fun completarCapturaDoSegmentador(pb: PreviewBlockSession, endSample: Long) {
+            val consumido = pb.samplesConsumed()
+            if (endSample > consumido) {
+                val leitura = sessao.readWindowPcmDetailed(consumido, endSample, 0L)
+                if (br.gov.sp.pcsp.launcher.livestream.LivePcmWindowGate.usable(leitura)) {
+                    pb.onCapturePcm(leitura.bytes)
+                }
+            }
+        }
+
+        // Decodifica todos os blocos pendentes (Parar/EOF). Cada bloco é UMA
+        // inferência; a única repetição possível é a da retentativa de I/O que
+        // a própria trilha devolve como PENDING após a primeira tentativa.
+        fun drenarBlocosFinais() {
+            val pb = previewBlocks ?: return
+            var guard = 0
+            while (guard++ < 20_000) {
+                val pending = pb.pendingCount()
+                if (pending <= 0) break
+                if (!pb.agenda.beginDecode(PreviewBlockAgenda.OWNER_BLOCK)) {
+                    pb.markError("dois decodes simultâneos (fila final)")
+                    break
+                }
+                val rec = pb.nextPending()
+                if (rec == null) {
+                    pb.agenda.endDecode()
+                    break
+                }
+                decodePreviewBlockEmVoo(rec)
+            }
+            publishPreviewBlocksText(sessionGeneration, pb, sessao)
+        }
+
         try {
             while (!sessao.isFinalized()) {
+                if (previewBlocksMode && (previewBlocksOpenFailed || blockDecoderError != null)) {
+                    previewBlocks?.markError(
+                        blockDecoderError ?: "sessão de blocos não abriu; trilha final indisponível"
+                    )
+                    previewBlocksStopped = true
+                    previewBlocksEndSample = sessao.capturedSamples()
+                    sessao.cancel()
+                    break
+                }
                 if (sourceFailed.get() && !sessao.isStopRequested()) {
+                    if (previewBlocks != null) previewBlocks.markError("falha na fonte")
                     sessao.noteSourceFailure()
                     sessao.requestStop(SystemClock.elapsedRealtime())
+                }
+                if (previewBlocks != null && sessao.isStopRequested() && !previewBlocksStopped) {
+                    previewBlocksStopped = true
+                    val end = livePreviewBlocksStopEndSample.takeIf { it >= 0L } ?: sessao.capturedSamples()
+                    completarCapturaDoSegmentador(previewBlocks, end)
+                    previewBlocksEndSample = end
+                    previewBlocks.onStop(end, livePreviewBlocksStopRemainingMs)
+                    drenarBlocosFinais()
+                    // A trilha final já terminou; o contrato de prévia é encerrado
+                    // sem passada final (não entra no T1 nem no texto final).
+                    sessao.cancel()
+                    break
+                }
+                // Prioridade do bloco fechado sobre a próxima passada de prévia:
+                // a passada é PULADA (não é pedida nem enfileirada).
+                if (previewBlocks != null && previewBlocks.pendingCount() > 0) {
+                    val pendingAgora = previewBlocks.pendingCount()
+                    if (!previewBlocks.agenda.beginDecode(PreviewBlockAgenda.OWNER_BLOCK)) {
+                        previewBlocks.markError("dois decodes simultâneos")
+                        previewBlocksStopped = true
+                        previewBlocksEndSample = sessao.capturedSamples()
+                        sessao.cancel()
+                        break
+                    }
+                    val rec = previewBlocks.nextPending()
+                    if (rec == null) {
+                        previewBlocks.agenda.endDecode()
+                    } else {
+                        previewBlocks.agenda.notePreviewSkipped(rec.index, pendingAgora)
+                        decodePreviewBlockEmVoo(rec)
+                        publishPreviewBlocksText(sessionGeneration, previewBlocks, sessao)
+                    }
+                    continue
                 }
                 val plan = sessao.onTick()
                 if (plan != null) {
@@ -8222,7 +8492,20 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     )
                     val tracesAntes = sessao.traces.size
                     val decodeStart = SystemClock.elapsedRealtime()
-                    val decode = decodificador.decode(plan.wsSample, plan.weSample, plan.level, plan.padSamples)
+                    if (previewBlocks != null &&
+                        !previewBlocks.agenda.beginDecode(PreviewBlockAgenda.OWNER_PREVIEW)
+                    ) {
+                        previewBlocks.markError("dois decodes simultâneos")
+                        previewBlocksStopped = true
+                        previewBlocksEndSample = sessao.capturedSamples()
+                        sessao.cancel()
+                        break
+                    }
+                    val decode = try {
+                        decodificador.decode(plan.wsSample, plan.weSample, plan.level, plan.padSamples)
+                    } finally {
+                        if (previewBlocks != null) previewBlocks.agenda.endDecode()
+                    }
                     val falha = falhaDecode.getAndSet(null)
                     val outcome = if (falha != null) {
                         registrarFalha(falha)
@@ -8239,7 +8522,11 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     for (i in tracesAntes until sessao.traces.size) registrarReciboPassada(sessao.traces[i])
                     if (outcome?.applied == true) {
                         liveDecodeWindowsCount += 1
-                        publishLiveStreamText(sessionGeneration, sessao)
+                        if (previewBlocks != null) {
+                            publishPreviewBlocksText(sessionGeneration, previewBlocks, sessao)
+                        } else {
+                            publishLiveStreamText(sessionGeneration, sessao)
+                        }
                         liveEvent(
                             "live_stream_pass",
                             sessionGeneration,
@@ -8258,6 +8545,16 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 if (sessao.isStopRequested() && sessao.isFinalApplied()) break
                 if (sourceEof.get() && !sessao.isStopRequested() && !eofDrained) {
                     eofDrained = true
+                    if (previewBlocks != null) {
+                        val end = sessao.capturedSamples()
+                        completarCapturaDoSegmentador(previewBlocks, end)
+                        previewBlocksEndSample = end
+                        previewBlocks.onEof(end)
+                        drenarBlocosFinais()
+                        previewBlocksStopped = true
+                        sessao.cancel()
+                        break
+                    }
                     sessao.beginEofDrain()
                     var guard = 0
                     // ASW5I — um clique em Parar durante o dreno preempta o dreno:
@@ -8291,10 +8588,27 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         }
 
         val receipt = sessao.finalize()
-        val terminal = sessao.terminalOrNull() ?: JobTerminalState.ERROR
-        val textoFinal = if (terminal == JobTerminalState.CANCELLED) sessao.committedText() else sessao.finalText()
-        liveStreamFinalText = textoFinal
-        publishLiveStreamText(sessionGeneration, sessao)
+        val terminalPrevioContrato = sessao.terminalOrNull() ?: JobTerminalState.ERROR
+        val terminal: JobTerminalState
+        val textoFinal: String
+        if (previewBlocks != null) {
+            // ASW7A §2.6 — o terminal e o texto do modo prévia são os da TRILHA
+            // FINAL (blocos); o contrato ASW-LA2 é só a prévia visual e não
+            // exporta nada. Cancelamento explícito vence (foi marcado acima).
+            if (!previewBlocksStopped) previewBlocks.markCancelled()
+            if (previewBlocksEndSample <= 0L) previewBlocksEndSample = sessao.capturedSamples()
+            previewBlocks.close()
+            val end = previewBlocksEndSample
+            terminal = previewBlocks.terminal(end)
+            textoFinal = previewBlocks.exportText(end)
+            liveStreamFinalText = textoFinal
+            publishPreviewBlocksTerminal(sessionGeneration, textoFinal)
+        } else {
+            terminal = terminalPrevioContrato
+            textoFinal = if (terminal == JobTerminalState.CANCELLED) sessao.committedText() else sessao.finalText()
+            liveStreamFinalText = textoFinal
+            publishLiveStreamText(sessionGeneration, sessao)
+        }
         if (liveAttemptKey != null && textoFinal.isNotBlank()) {
             runCatching { TranscriptionJobResults.ledger.appendSegment(liveAttemptKey, textoFinal) }
         }
@@ -8326,7 +8640,44 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             geracao = sessionGeneration,
         )
         liveResumoPublicado = true
-        liveRecusaTextoFinal = "Ao vivo — terminal ${terminal.wire} (contrato ASW4B)"
+        liveRecusaTextoFinal = if (previewBlocks != null) {
+            "Ao vivo como prévia — terminal ${terminal.wire} (trilha final em blocos)"
+        } else {
+            "Ao vivo — terminal ${terminal.wire} (contrato ASW4B)"
+        }
+        if (previewBlocks != null) {
+            val pb = previewBlocks
+            val t1Ms = if (livePreviewBlocksStopClickAtMs > 0L) {
+                SystemClock.elapsedRealtime() - livePreviewBlocksStopClickAtMs
+            } else 0L
+            val parcial = pb.track.blocks.count {
+                it.state == PreviewBlockState.PARTIAL || it.state == PreviewBlockState.FAILED
+            }
+            val blocosJson = pb.track.blocks.joinToString(",", "[", "]") { b ->
+                "{" +
+                    "\"i\":${b.index},\"ws\":${b.wsSample},\"we\":${b.weSample}," +
+                    "\"close\":\"${b.close.name}\",\"state\":\"${b.state.name}\"," +
+                    "\"attempts\":${b.attempts},\"pad_samples\":${b.padSamples}," +
+                    "\"decode_s\":${b.decodeS},\"route\":\"${jsonEscape(b.route ?: "")}\"," +
+                    "\"loop_abortado\":${b.loopAborted},\"truncado\":${b.truncado}," +
+                    "\"text_chars\":${b.text.length},\"error\":\"${jsonEscape(b.error ?: "")}\"}"
+            }
+            liveEvent(
+                "live_preview_blocks_terminal",
+                sessionGeneration,
+                fields = "\"terminal\":\"${terminal.wire}\",\"blocos\":${pb.track.blocks.size}," +
+                    "\"parciais\":$parcial,\"t1_ms\":$t1Ms," +
+                    "\"fase_previa\":\"${terminalPrevioContrato.wire}\"," +
+                    "\"fila_max\":${pb.agenda.maxPendingQueue}," +
+                    "\"previas_puladas\":${pb.agenda.skippedPreviewCount}," +
+                    "\"intervalo_max_tela_ms\":${pb.agenda.maxScreenGapMs}," +
+                    "\"overlap_decodes\":${pb.agenda.overlapDetected}," +
+                    "\"audio_error\":\"${jsonEscape(pb.audioErrorOrNull ?: "")}\"," +
+                    "\"texto_chars\":${textoFinal.length}," +
+                    "\"stop_plan_split\":${pb.stopPlan?.split ?: false}," +
+                    "\"blocos_detalhe\":$blocosJson"
+            )
+        }
         // ASW5 — telemetria do recibo por passada (cadência/térmica/Parar).
         // O evento é aditivo: não muda decisão, texto, terminal nem UI.
         val cadenciaJson = sessao.cadence.entries.joinToString(",", "[", "]") { e ->
@@ -8455,6 +8806,197 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             benchmarkMs = benchmark?.first,
             benchmarkSource = benchmark?.second,
         )
+    }
+
+    /**
+     * ASW7A §2.3 — decode de UM bloco da trilha final pelo caminho de arquivo
+     * do ORT (`aoVivo=false`: sem teto de 7,5 tok/s e sem guarda de loop).
+     * Erro de leitura/escrita de arquivo é `IO_FAILED` (a trilha retenta UMA
+     * vez); demais falhas são `FAILED`; loop/truncamento vêm da telemetria.
+     */
+    private fun decodeBlockOrt(
+        sessao: LiveStreamSession,
+        block: PreviewBlockRecord,
+        decoder: (ByteArray, () -> Boolean) -> LiveChunkResult,
+    ): PreviewBlockDecode {
+        val t0 = SystemClock.elapsedRealtime()
+        return try {
+            val pcm = readBlockPcm(sessao, block)
+            when (val r = decoder(pcm) { false }) {
+                is LiveChunkResult.Success -> {
+                    val s = (SystemClock.elapsedRealtime() - t0) / 1000.0
+                    if (r.text.isBlank()) {
+                        PreviewBlockDecode(PreviewBlockDecodeKind.NO_SPEECH, decodeS = s, route = "ORT/arquivo")
+                    } else {
+                        PreviewBlockDecode(
+                            PreviewBlockDecodeKind.SUCCESS, r.text.trim(),
+                            loopAborted = r.telemetry?.loopAbortado ?: false,
+                            truncated = r.telemetry?.truncado ?: false,
+                            decodeS = s, route = "ORT/arquivo",
+                        )
+                    }
+                }
+                is LiveChunkResult.NoSpeech -> PreviewBlockDecode(
+                    PreviewBlockDecodeKind.NO_SPEECH,
+                    decodeS = (SystemClock.elapsedRealtime() - t0) / 1000.0, route = "ORT/arquivo",
+                )
+                is LiveChunkResult.Failed -> PreviewBlockDecode(
+                    PreviewBlockDecodeKind.FAILED, error = r.reason,
+                    decodeS = (SystemClock.elapsedRealtime() - t0) / 1000.0, route = "ORT/arquivo",
+                )
+                is LiveChunkResult.Cancelled -> PreviewBlockDecode(
+                    PreviewBlockDecodeKind.CANCELLED, error = r.reason,
+                    decodeS = (SystemClock.elapsedRealtime() - t0) / 1000.0, route = "ORT/arquivo",
+                )
+            }
+        } catch (io: java.io.IOException) {
+            PreviewBlockDecode(
+                PreviewBlockDecodeKind.IO_FAILED, error = io.message ?: io.javaClass.simpleName,
+                decodeS = (SystemClock.elapsedRealtime() - t0) / 1000.0, route = "ORT/arquivo",
+            )
+        } catch (t: Throwable) {
+            PreviewBlockDecode(
+                PreviewBlockDecodeKind.FAILED, error = "${t.javaClass.simpleName}: ${t.message}",
+                decodeS = (SystemClock.elapsedRealtime() - t0) / 1000.0, route = "ORT/arquivo",
+            )
+        }
+    }
+
+    /**
+     * ASW7A §2.3 — decode de UM bloco pelo whisper.cpp: equivalente de arquivo
+     * declarado = `WhisperSessionController.transcribeAndStatus` sobre o WAV do
+     * bloco, com o MESMO modelo/backend/flash-attention/parâmetros da sessão
+     * (o mesmo caminho que o ao vivo já usa por janela). Sem fallback de rota.
+     */
+    private fun decodeBlockViaCpp(
+        sessao: LiveStreamSession,
+        block: PreviewBlockRecord,
+        liveSettings: LiveJobSettings,
+        generation: Long,
+        tokenReserva: Long,
+    ): PreviewBlockDecode {
+        val t0 = SystemClock.elapsedRealtime()
+        var wav: File? = null
+        return try {
+            val pcm = readBlockPcm(sessao, block)
+            val f = File(cacheDir, "asw7a-block-${generation}-${block.index}-${System.nanoTime()}.wav")
+            wav = f
+            writeWavFile(f, pcm, 16_000)
+            val (rawText, rawStatus) = synchronized(modelLoadLock) {
+                runCatching { WhisperJobService.markWorkerStarted(this@WhisperActivity, tokenReserva) }
+                whisperSession.transcribeAndStatus(
+                    generation, f.absolutePath, liveSettings.language, liveSettings.beamSize,
+                    liveSettings.bestOf, liveSettings.wordTimestamps, liveSettings.vadFilter,
+                    liveSettings.vadModelPath,
+                    object : WhisperNative.Callback {
+                        override fun onSegment(text: String, startMs: Long, endMs: Long) {}
+                        override fun onProgress(progress: Int) {}
+                        override fun onNativeLog(line: String) {}
+                    },
+                )
+            }
+            val s = (SystemClock.elapsedRealtime() - t0) / 1000.0
+            when (val parsed = WhisperResultParser.parse(rawText, rawStatus)) {
+                is WhisperTranscriptResult.Success ->
+                    if (parsed.text.isBlank()) {
+                        PreviewBlockDecode(PreviewBlockDecodeKind.NO_SPEECH, decodeS = s, route = "cpp/arquivo")
+                    } else {
+                        PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, parsed.text.trim(), decodeS = s, route = "cpp/arquivo")
+                    }
+                WhisperTranscriptResult.NoSpeech ->
+                    PreviewBlockDecode(PreviewBlockDecodeKind.NO_SPEECH, decodeS = s, route = "cpp/arquivo")
+                is WhisperTranscriptResult.Cancelled ->
+                    PreviewBlockDecode(PreviewBlockDecodeKind.CANCELLED, error = parsed.message, decodeS = s, route = "cpp/arquivo")
+                is WhisperTranscriptResult.Error ->
+                    PreviewBlockDecode(PreviewBlockDecodeKind.FAILED, error = parsed.message, decodeS = s, route = "cpp/arquivo")
+            }
+        } catch (io: java.io.IOException) {
+            PreviewBlockDecode(
+                PreviewBlockDecodeKind.IO_FAILED, error = io.message ?: io.javaClass.simpleName,
+                decodeS = (SystemClock.elapsedRealtime() - t0) / 1000.0, route = "cpp/arquivo",
+            )
+        } catch (t: Throwable) {
+            PreviewBlockDecode(
+                PreviewBlockDecodeKind.FAILED, error = "${t.javaClass.simpleName}: ${t.message}",
+                decodeS = (SystemClock.elapsedRealtime() - t0) / 1000.0, route = "cpp/arquivo",
+            )
+        } finally {
+            wav?.let { runCatching { it.delete() } }
+        }
+    }
+
+    /** ASW7A — PCM exato do bloco `[ws, we)` + pad só no fechamento do Parar. */
+    private fun readBlockPcm(sessao: LiveStreamSession, block: PreviewBlockRecord): ByteArray {
+        val leitura = sessao.readWindowPcmDetailed(block.wsSample, block.weSample, block.padSamples)
+        if (!br.gov.sp.pcsp.launcher.livestream.LivePcmWindowGate.usable(leitura)) {
+            throw java.io.IOException(
+                "PCM do bloco indisponível: " +
+                    br.gov.sp.pcsp.launcher.livestream.LivePcmWindowGate.failureMessage(leitura)
+            )
+        }
+        return leitura.bytes
+    }
+
+    /**
+     * ASW7A §2.2 — publica na tela a TELA do modo prévia: texto dos blocos
+     * finalizados em estilo normal + prévia do contrato em estilo provisório
+     * (itálico/translúcido do `LiveTranscriptRenderer` legado). Se o usuário
+     * editou a tela, não substitui automaticamente; avisa uma vez.
+     */
+    private fun publishPreviewBlocksText(gen: Long, pb: PreviewBlockSession, sessao: LiveStreamSession) {
+        val finalDisplay = pb.track.displayFinalText()
+        val previewText = sessao.displayText()
+        val composed = PreviewModeDisplay.compose(finalDisplay, previewText)
+        runOnUiThread {
+            if (isDestroyed || !whisperSession.isCurrent(gen)) return@runOnUiThread
+            val tv = liveTranscriptText
+            val current = tv.text?.toString().orEmpty()
+            val last = liveLastPublishedText
+            if (last != null && current != last) {
+                if (!livePreviewBlocksUserEdited) {
+                    livePreviewBlocksUserEdited = true
+                    Toast.makeText(
+                        this,
+                        "Texto editado: a tela não será substituída durante a sessão; a transcrição final segue para a exportação.",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                return@runOnUiThread
+            }
+            val next = LiveTranscriptRenderer.LiveRenderedTranscript(
+                fullText = composed.fullText,
+                committedEndOffset = composed.finalEndOffset,
+                revisableStartOffset = composed.provisionalStartOffset,
+                revisableEndOffset = composed.provisionalEndOffset,
+            )
+            val ok = applyLivePatch(next, forceFullReplace = false)
+            if (ok) {
+                liveLastPublishedText = composed.fullText
+                pb.agenda.noteScreenUpdate()
+                runCatching { liveCoveredAudioMs = sessao.capturedSamples() / 16L }
+            }
+        }
+    }
+
+    /** ASW7A — terminal da trilha final na tela, sem itálico e sem prévia. */
+    private fun publishPreviewBlocksTerminal(gen: Long, text: String) {
+        runOnUiThread {
+            if (isDestroyed || !whisperSession.isCurrent(gen)) return@runOnUiThread
+            if (livePreviewBlocksUserEdited) {
+                Toast.makeText(
+                    this,
+                    "A transcrição final substituiu o texto editado (aviso).",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+            val tv = liveTranscriptText
+            if (tv.text?.toString().orEmpty() != text) {
+                tv.setText(text)
+                if (text.isNotEmpty()) tv.setSelection(text.length)
+            }
+            liveLastPublishedText = text
+            liveLastCommittedEndOffset = text.length
+        }
     }
 
     /** ASW4B — publica COMMITTED + cauda provisória do contrato na tela. */

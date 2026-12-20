@@ -248,6 +248,10 @@ também é bloqueado.
 | `LiveStreamingLab.kt` | ASW4: chave de laboratório do caminho novo do contrato ao vivo (desligada por padrão; caminho antigo intacto). |
 | `LiveStreamSession.kt` | ASW5E §2.1/§2.2 + ASW5F §2.2: dono único da sessão ao vivo — captura no anel de 30 s + spool em arquivo, agenda/governador, suporte opt-in a teto de janela e final encadeada (política de 12 s abandonada; sem teto por padrão), passada final nunca descartada pelo Parar, dreno de EOF, falha PCM tipada com pedido/entregue/origem/alinhamento, recibo por passada com `loop_abortado`/`loop_motivo`/`loop_tokens_descartados`/`voltas_cpu_limite_sem_loop`/`truncado` e terminal tipado; libera o spool no fecho. |
 | `LiveStreamOwnership.kt` | ASW4B: dono único do caminho ao vivo (pipeline antigo × sessão do contrato) e trava de exclusividade do decodificador — com a chave ligada o pipeline antigo não inicia (sem sombra/dois decoders). |
+| `PreviewBlockSegmenter.kt` | ASW7A §2.2: segmentador causal C20-X0 (quadros de 320, p10 de até 600, limiar `min(p10+3,-48)`, 12 quadros, pausa 400 ms, piso 2 s, teto 20 s no quadro de menor energia dos últimos 2 s, partição contígua, contexto 0), streaming em qualquer pedaço. |
+| `PreviewBlockFinalTrack.kt` | ASW7A §2.3/§2.6: trilha final em blocos — uma decodificação por bloco (retentativa só de I/O), loop/truncamento→PARCIAL, terminal honesto (SUCCESS/NO_SPEECH/PARTIAL/CANCELLED/ERROR), exportação/cópia só da trilha final com marcador `[PARCIAL mm:ss-mm:ss]`; nunca passa pelo LocalAgreement/COMMITTED da prévia. |
+| `PreviewBlockStopPolicy.kt` | ASW7A §2.5: estimador `max(R1 máx, 500+53*w)` ms e regra do Parar — se (em voo + último) > 2,5 s, divide o bloco aberto nos quadros de menor energia em partes que cabem; a cauda que não cabe fica PARCIAL marcada (T1 ≤ 3 s). |
+| `PreviewBlockAgenda.kt` | ASW7A §2.4: agenda de um motor — recusa dois decodes simultâneos, conta prévias puladas em favor do bloco, fila máxima e maior intervalo sem atualizar a tela. |
 | `LiveJson.kt` | ASW4: `asw2JsonEscape` do harness da linha PC, usada pelo diagnóstico do núcleo (`LoopDiag`). |
 | `LiveAudioEvidence.kt` | ASW4: evidências de VAD de pausa e silêncio absoluto no app (mesmas fórmulas do harness: quadros 20 ms, dBFS, corrida 240 ms) — entram no `PassInput` como fato do chamador. |
 | `LiveStreamBridge.kt` | ASW4: ponte pura do pipeline ao vivo (texto + `LiveSegmentTime` + PCM do chunk) para o `LiveStreamCommitter`, com recibo de cadência e terminal tipado; usada só com a chave de laboratório ligada. |
@@ -305,7 +309,12 @@ também é bloqueado.
 | `GraniteNarManifest.kt` | Integridade do pacote NAR: parse do manifesto e verificação SHA-256. |
 | `ConversionParallelismSettings.kt` | Paralelismo das conversões. |
 | `NameDatabaseStore.kt` | Banco local de nomes (load/add/remove). |
-| `AppCacheManager.kt` | Limpeza de caches por idade e tamanho. |
+| `AppCacheManager.kt` | Limpeza de caches por idade e tamanho; ASW7A expõe os núcleos puros de limpeza (inclui `whisper_sessoes/`). |
+| `WhisperSessionAudio.kt` | ASW7A §2.7: WAV PCM 16 kHz mono incremental da sessão em `cacheDir/whisper_sessoes/<sessao>/` (nome próprio), fechado no terminal; a varredura do spool não o remove e a retenção segue `AppCacheManager`. |
+| `WhisperPreviewModeSettings.kt` | ASW7A §2.1: chave nova `live_preview_blocks_enabled` (default false), rótulo/texto da checkbox e o predicado de visibilidade (Whisper local selecionado). |
+| `WhisperOrtStatusText.kt` | ASW7A §2.8: texto terminal puro do status do produto ao fim do ORT de arquivo (corrige o status preso em "ORT: lendo áudio…"). |
+| `PreviewModeDisplay.kt` | ASW7A §2.2: composição visual do modo prévia — prefixo final em estilo normal + cauda da prévia em estilo provisório (o texto da prévia nunca é exportado). |
+| `PreviewBlockSession.kt` | ASW7A §2.2-§2.7: sessão pura do modo prévia — captura→segmentador→trilha final, WAV incremental, Parar com a regra do orçamento e EOF sem pad. |
 | `FfmpegRecoveryStore.kt` | Registro persistente de entradas e etapas concluídas das ferramentas FFmpeg. |
 | `FfmpegTaskTracker.kt` | Estado das tarefas FFmpeg (progresso, encoder). |
 
