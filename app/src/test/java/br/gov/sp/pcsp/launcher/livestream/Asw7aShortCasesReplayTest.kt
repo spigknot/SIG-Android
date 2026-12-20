@@ -10,18 +10,20 @@ import java.io.File
 import java.security.MessageDigest
 
 /**
- * ASW7A §3.2 — casos curtos no modo prévia: N1-A, N1-B, F-SILENCIO e
- * F-BAIXA-46, com os PCMs selados. Os blocos C20-X0 são decodificados pelo
- * PROXY whisper.cpp (`whisper-cli` 0a0671fc…; modelo Large V3 Turbo
- * 1fc70f77…), declarado: proxy do R1, não medição da NPU/aparelho.
+ * ASW7A §3.2 + ASW7A2 §2.1/§3 — casos curtos no modo prévia: N1-A, N1-B,
+ * F-SILENCIO e F-BAIXA-46, com os PCMs selados. Os blocos C20-X0 são
+ * decodificados pelo PROXY whisper.cpp (`whisper-cli` 0a0671fc…; modelo Large
+ * V3 Turbo 1fc70f77…), declarado: proxy do R1, não medição da NPU/aparelho.
  *
- * O teste roda o MESMO [PreviewBlockSegmenter] nos PCMs, compara a geometria
- * com a do instrumento de coleta e monta a [PreviewBlockFinalTrack] com um
- * decode por bloco; exige cobertura 100% e terminal coerente (N1-A/B com fala
- * → SUCCESS; F-SILENCIO sem fala → NO_SPEECH).
+ * ASW7A2: vale a **porta de fala por bloco** — F-SILENCIO tem de dar 2 blocos
+ * sem fala, terminal `NO_SPEECH` e **0 decodes**; F-BAIXA-46 tem 3/3 blocos
+ * com fala decodificados; N1-A/N1-B mantêm terminais `SUCCESS` e os textos
+ * dos blocos com fala; as caudas silenciosas (N1-A bloco 6, N1-B bloco 4)
+ * viram `NO_SPEECH` sem decode — os textos alucinados do proxy ("Legenda por
+ * Sônia Ruberti", "Obrigado.") deixam de entrar (objetivo da porta).
  *
- * Entrada por ambiente: ASW7A_SHORT_MANIFEST (manifest do script de coleta),
- * ASW7A_SHORT_OUT (JSON de saída). Sem o manifesto, o teste é pulado no gate.
+ * Entrada por ambiente: ASW7A2_SHORT_MANIFEST (ou ASW7A_SHORT_MANIFEST),
+ * ASW7A2_SHORT_OUT (JSON de saída). Sem o manifesto, o teste é pulado no gate.
  */
 class Asw7aShortCasesReplayTest {
 
@@ -48,8 +50,9 @@ class Asw7aShortCasesReplayTest {
 
     @Test
     fun casosCurtosComProxyWhisperCpp() {
-        val manifestPath = System.getenv("ASW7A_SHORT_MANIFEST")?.trim().orEmpty()
-        assumeTrue("ASW7A_SHORT_MANIFEST não informado", manifestPath.isNotEmpty())
+        val manifestPath = (System.getenv("ASW7A2_SHORT_MANIFEST") ?: System.getenv("ASW7A_SHORT_MANIFEST"))
+            ?.trim().orEmpty()
+        assumeTrue("ASW7A2_SHORT_MANIFEST/ASW7A_SHORT_MANIFEST não informado", manifestPath.isNotEmpty())
         val manifestFile = File(manifestPath)
         assumeTrue("manifesto ausente", manifestFile.isFile)
         val manifest = JSONObject(manifestFile.readText(Charsets.UTF_8))
@@ -121,10 +124,20 @@ class Asw7aShortCasesReplayTest {
             val track = PreviewBlockFinalTrack()
             for (b in got) track.addClosed(b)
             val textos = ArrayList<String>()
+            var decodesRealizados = 0
+            var semFala = 0
             for ((i, d) in decodes.withIndex()) {
                 assertEquals("ws decode $name $i", got[i].wsSample, d.ws)
                 assertEquals("we decode $name $i", got[i].weSample, d.we)
+                if (!got[i].hasSpeech) {
+                    // ASW7A2 §2.1 — bloco sem fala: NO_SPEECH sem decodificar.
+                    semFala++
+                    assertEquals("estado do bloco sem fala $name $i", PreviewBlockState.NO_SPEECH, track.blocks[i].state)
+                    assertTrue("bloco sem fala não decodifica $name $i", runCatching { track.beginDecode(i) }.isFailure)
+                    continue
+                }
                 track.beginDecode(i)
+                decodesRealizados++
                 track.completeDecode(
                     i,
                     PreviewBlockDecode(
@@ -137,25 +150,48 @@ class Asw7aShortCasesReplayTest {
                 )
                 textos.add(d.text)
             }
+            when (name) {
+                "F-SILENCIO" -> {
+                    assertEquals("F-SILENCIO: 2 blocos sem fala", 2, semFala)
+                    assertEquals("F-SILENCIO: 0 decodes", 0, decodesRealizados)
+                }
+                "F-BAIXA-46" -> {
+                    assertEquals("F-BAIXA-46: 3 blocos com fala", 3, got.count { it.hasSpeech })
+                    assertEquals("F-BAIXA-46: 3 decodes", 3, decodesRealizados)
+                }
+                "N1-A" -> {
+                    assertEquals("N1-A: 6 blocos com fala e 1 cauda silenciosa", 6, got.count { it.hasSpeech })
+                    assertEquals(1, semFala)
+                    assertEquals(6, decodesRealizados)
+                }
+                "N1-B" -> {
+                    assertEquals("N1-B: 4 blocos com fala e 1 cauda silenciosa", 4, got.count { it.hasSpeech })
+                    assertEquals(1, semFala)
+                    assertEquals(4, decodesRealizados)
+                }
+            }
             val totalSamples = (pcm.size / 2).toLong()
             val terminal = track.terminal(totalSamples)
-            val anySpeech = decodes.any { it.text.isNotBlank() }
+            val anySpeech = got.any { it.hasSpeech }
             val expectedTerminal = if (anySpeech) JobTerminalState.SUCCESS else JobTerminalState.NO_SPEECH
             assertEquals("terminal de $name", expectedTerminal, terminal)
             if (name == "N1-A" || name == "N1-B") assertEquals(JobTerminalState.SUCCESS, terminal)
             val exported = track.exportText(totalSamples)
             val expectedText = textos.joinToString(" ")
-            assertEquals("texto final de $name = concatenação dos blocos", expectedText, exported)
+            assertEquals("texto final de $name = concatenação dos blocos com fala", expectedText, exported)
             assertTrue("sem parcial em $name", !exported.contains("[PARCIAL"))
 
             outCases.put(
                 JSONObject().put("name", name).put("pcm_sha256", c.getString("pcm_sha256"))
                     .put("samples", totalSamples).put("blocks", got.size)
+                    .put("blocos_com_fala", got.count { it.hasSpeech })
+                    .put("blocos_sem_fala", semFala)
+                    .put("decodes_realizados", decodesRealizados)
                     .put("terminal", terminal.wire).put("text_chars", exported.length)
                     .put("words", decodes.sumOf { it.words.size })
                     .put("text_sha256", sha256(exported.toByteArray(Charsets.UTF_8)))
-                    .put("proxy_texto_em_silencio", name == "F-SILENCIO" && anySpeech)
-                    .put("decodes", org.json.JSONArray(decodes.map { d ->
+                    .put("proxy_texto_em_silencio", name == "F-SILENCIO" && exported.isNotBlank())
+                    .put("decodes", org.json.JSONArray(decodes.filterIndexed { i, _ -> got[i].hasSpeech }.map { d ->
                         JSONObject().put("i", d.i).put("ws", d.ws).put("we", d.we)
                             .put("terminal", d.terminal).put("words", d.words.size)
                             .put("text_chars", d.text.length).put("decode_s", d.decodeS)
@@ -164,12 +200,13 @@ class Asw7aShortCasesReplayTest {
         }
         assertEquals(setOf("N1-A", "N1-B", "F-SILENCIO", "F-BAIXA-46"), seen)
         out.put("cases", outCases)
-        val outPath = System.getenv("ASW7A_SHORT_OUT")?.trim().orEmpty()
+        val outPath = (System.getenv("ASW7A2_SHORT_OUT") ?: System.getenv("ASW7A_SHORT_OUT"))
+            ?.trim().orEmpty()
         if (outPath.isNotEmpty()) {
             val f = File(outPath)
             f.parentFile?.mkdirs()
             f.writeText(out.toString(1), Charsets.UTF_8)
         }
-        println("ASW7A_CURTOS " + outCases.length() + " casos")
+        println("ASW7A2_CURTOS " + outCases.length() + " casos")
     }
 }

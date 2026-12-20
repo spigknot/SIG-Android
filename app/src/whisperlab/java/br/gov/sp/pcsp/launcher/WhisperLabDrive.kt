@@ -1055,7 +1055,9 @@ object WhisperLabDrive {
                         a.findViewById<TextView>(R.id.status)?.text?.toString().orEmpty()
                     }.getOrDefault("")
                     val ouvindo = statusText.startsWith("Ouvindo")
-                    val status = runCatching { pm?.currentThermalStatus ?: -1 }.getOrDefault(-1)
+                    val status = runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) pm?.currentThermalStatus ?: -1 else -1
+                    }.getOrDefault(-1)
                     if (ouvindo && status >= limite) {
                         thermalFired = true
                         log(
@@ -1080,7 +1082,9 @@ object WhisperLabDrive {
             override fun run() {
                 val a = ref.get() ?: return
                 if (a.isDestroyed) return
-                val status = runCatching { pmSample?.currentThermalStatus ?: -1 }.getOrDefault(-1)
+                val status = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) pmSample?.currentThermalStatus ?: -1 else -1
+                }.getOrDefault(-1)
                 val headroom = runCatching {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         pmSample?.getThermalHeadroom(0)

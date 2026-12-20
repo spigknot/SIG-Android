@@ -108,6 +108,25 @@ class WhisperSessionAudioTest {
     }
 
     @Test
+    fun lePcmDoWavDaSessaoParaAConclusao() {
+        val root = tmp()
+        val audio = WhisperSessionAudio.open(root, "sessao-leitura")
+        val b1 = pcm(1000)
+        val b2 = pcm(500)
+        audio.writePcm16(b1)
+        audio.writePcm16(b2)
+        // Antes do close (cabeçalho provisório): os dados começam em 44.
+        assertTrue(
+            "leitura antes do close",
+            audio.readPcm16(100, 400)!!.contentEquals(b1.copyOfRange(200, 800)),
+        )
+        audio.close()
+        assertTrue("leitura depois do close", audio.readPcm16(1000, 1500)!!.contentEquals(b2))
+        assertTrue("além do escrito não inventa zeros", audio.readPcm16(1490, 1501) == null)
+        assertEquals("faixa vazia", 0, audio.readPcm16(1500, 1500)!!.size)
+    }
+
+    @Test
     fun mutanteVarreduraApagandoAudioDaSessaoEDetectado() {
         val root = tmp()
         val audio = WhisperSessionAudio.open(root, "sessao-mutante")

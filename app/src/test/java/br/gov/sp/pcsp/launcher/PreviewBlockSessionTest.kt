@@ -63,7 +63,11 @@ class PreviewBlockSessionTest {
             s.completeDecode(rec.index, PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "b${rec.index}"))
             decodes++
         }
-        assertEquals(s.track.blocks.size, decodes)
+        assertEquals(
+            "estados=${s.track.blocks.joinToString { "${it.index}:${it.state}:${it.attempts}" }} " +
+                "pend=${s.track.pendingCount()}",
+            s.track.blocks.size, decodes,
+        )
         assertEquals(JobTerminalState.SUCCESS, s.terminal(totalSamples.toLong()))
         assertEquals("b0 b1", s.exportText(totalSamples.toLong()))
         for (b in s.track.blocks) assertEquals(0L, b.padSamples)
@@ -74,7 +78,7 @@ class PreviewBlockSessionTest {
     }
 
     @Test
-    fun pararComCustoAcimaDoOrcamentoDivideEMarcaACaudaParcial() {
+    fun pararComCustoAcimaDoOrcamentoMarcaCaudaET2Conclui() {
         val s = PreviewBlockSession(tmp(), "parar")
         val total = 19 * 16_000
         // 19 s (abaixo do teto): bloco aberto; quadro 100 com zero é o menor.
@@ -83,21 +87,44 @@ class PreviewBlockSessionTest {
         assertEquals(0, s.pendingCount())
         val plan = s.onStop(total.toLong(), inFlightRemainingMs = 1_550.0)
         assertNotNull(plan)
-        assertTrue(plan!!.split)
+        assertTrue(
+            "split=${plan!!.split} whole=${plan.wholeEstimateMs} voo=${plan.inFlightRemainingMs} parts=${plan.parts.size}",
+            plan.split,
+        )
         assertTrue(plan.skippedParts.isNotEmpty())
         assertEquals(PreviewBlockClose.STOP, s.track.blocks.last().close)
+        // T1: terminal PARTIAL com a cauda marcada e conclusão (T2) devida.
+        assertEquals(JobTerminalState.PARTIAL, s.terminal(total.toLong()))
+        assertTrue("conclusão pendente no T1", s.conclusionPending())
+        assertTrue("marca no texto do T1", s.exportText(total.toLong()).contains("[PARCIAL"))
+        assertTrue("fatia CONCLUDING presente", s.track.deferredCount() > 0)
+        // T2: decodifica a cauda toda — as marcas somem e o terminal real resolve.
         var guard = 0
         while (guard++ < 100) {
             val rec = s.nextPending() ?: break
-            val r = s.completeDecode(rec.index, PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "pacote-${rec.index}"))
-            assertEquals(1, r.attempts)
+            s.completeDecode(rec.index, PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "pacote-${rec.index}"))
         }
-        assertEquals(JobTerminalState.PARTIAL, s.terminal(total.toLong()))
-        val exportado = s.exportText(total.toLong())
-        assertTrue(exportado.contains("[PARCIAL"))
-        assertTrue("a cauda não decodificada não virou texto", exportado.contains("PARCIAL"))
+        assertTrue("conclusão fechou", !s.conclusionPending())
+        assertEquals(JobTerminalState.SUCCESS, s.terminal(total.toLong()))
+        assertTrue("marcas substituídas", !s.exportText(total.toLong()).contains("[PARCIAL"))
         s.close()
         assertTrue(s.audio.file.isFile)
+    }
+
+    @Test
+    fun pararComBlocoAbertoSemFalaFechaNoSpeechSemDecode() {
+        val s = PreviewBlockSession(tmp(), "parar-silencio")
+        val total = 4 * 16_000
+        val bytes = ByteArray(total * 2) // silêncio digital (RMS zero = -90 dBFS)
+        assertTrue(s.onCapturePcm(bytes))
+        val plan = s.onStop(total.toLong(), inFlightRemainingMs = 0.0)
+        assertNotNull(plan)
+        assertTrue("sem fala não há plano de decode", plan!!.parts.isEmpty())
+        assertEquals(0, s.track.unresolvedCount())
+        assertEquals(JobTerminalState.NO_SPEECH, s.terminal(total.toLong()))
+        assertEquals("", s.exportText(total.toLong()))
+        assertTrue("0 decodes", s.nextPending() == null)
+        s.close()
     }
 
     @Test

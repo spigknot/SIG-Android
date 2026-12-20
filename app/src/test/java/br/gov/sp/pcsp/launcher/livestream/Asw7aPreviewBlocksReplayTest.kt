@@ -174,6 +174,8 @@ class Asw7aPreviewBlocksReplayTest {
         }
         got += seg.finish()
         assertEquals("36 blocos segmentados", 36, got.size)
+        // ASW7A2 §2.1 — a porta de fala não pode retirar nenhum dos 36 blocos.
+        assertTrue("36/36 blocos com fala (LONG-300S)", got.all { it.hasSpeech })
         assertEquals(
             "geometrias idênticas ao banco ASW6B5",
             arquivo.map { it.ws to it.we },

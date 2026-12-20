@@ -28,6 +28,14 @@ import kotlin.math.min
  * uma vez, produz a MESMA segmentação: a `LONG-300S.pcm` resultam as 36
  * geometrias da ASW6A/C20-X0 (prova em `Asw7aPreviewBlocksReplayTest`).
  *
+ * ASW7A2 §2.1 — **porta de fala por bloco** (não muda a geometria): quadro de
+ * fala = `dBFS > -48,0 dBFS` (o piso absoluto do limiar adaptativo do
+ * segmentador, que é `min(p10+3, -48)`; o `+6 dB` literal reprova a fala
+ * baixa do F-BAIXA-46 e o limiar sem o piso aprova o ruído de -50 dBFS do
+ * F-SILENCIO — ver `PREREGISTRO-ASW7A2.md` §2). O bloco tem fala quando há
+ * corrida contígua de ≥ 12 quadros de fala (240 ms) inteiramente dentro de
+ * `[ws, we)`; `hasSpeech=false` ⇒ o bloco vira `NO_SPEECH` sem decode.
+ *
  * Sem Android, sem I/O e sem relógio: a classe é pura e determinística.
  */
 class PreviewBlockSegmenter(
@@ -42,6 +50,8 @@ class PreviewBlockSegmenter(
 
     /** Ring de dBFS por índice absoluto de quadro (mantém >20 s para o corte do Parar). */
     private val ring = DoubleArray(lookbackFrames)
+    /** Ring do quadro-de-fala (ASW7A2 §2.1) por índice absoluto de quadro. */
+    private val speechRing = BooleanArray(lookbackFrames)
     private var frameCount: Long = 0L
     private var carry: Int = -1
     private var partial = ShortArray(0)
@@ -78,6 +88,7 @@ class PreviewBlockSegmenter(
         pauseStart = -1L
         closed = ArrayList()
         nextIndex = 0
+        java.util.Arrays.fill(speechRing, false)
     }
 
     /**
@@ -176,8 +187,17 @@ class PreviewBlockSegmenter(
         ring[ringIndex(i)] = db
         frameCount = i + 1
 
+        val p10 = p10Of(i)
+        val thr = minOf(p10 + 3.0, -48.0)
+        // ASW7A2 §2.1 — quadro de fala: acima do piso absoluto de -48 dBFS (o
+        // teto do limiar adaptativo do segmentador; o adaptativo é
+        // min(p10+3, -48) ≤ -48, então "acima do piso" já implica acima do
+        // limiar, e um ambiente alto (p10 > -51) não eleva a barra acima do
+        // próprio limiar usado pela pausa).
+        speechRing[ringIndex(i)] = db > SPEECH_FLOOR_DBFS
+
         val now = (i + 1) * frameSamples
-        val flag = pauseConfirmed(i, db)
+        val flag = pauseConfirmed(i, db, p10, thr)
         if (!flag) {
             pauseStart = -1L
         } else if (pauseStart < 0L) {
@@ -214,19 +234,8 @@ class PreviewBlockSegmenter(
         }
     }
 
-    private fun pauseConfirmed(i: Long, currentDb: Double): Boolean {
+    private fun pauseConfirmed(i: Long, currentDb: Double, p10: Double, thr: Double): Boolean {
         if (i < probeFrames - 1) return false
-        // Percentil 10 dos últimos até 600 quadros (incluindo i).
-        val n = minOf(i + 1, p10Frames.toLong()).toInt()
-        val sorted = DoubleArray(n)
-        var j = 0
-        while (j < n) {
-            sorted[j] = ring[ringIndex(i - j)]
-            j++
-        }
-        java.util.Arrays.sort(sorted)
-        val p10 = sorted[(0.10 * n).toInt()]
-        val thr = min(p10 + 3.0, -48.0)
         if (currentDb > thr) return false
         var k = i - (probeFrames - 1)
         while (k <= i) {
@@ -236,9 +245,50 @@ class PreviewBlockSegmenter(
         return true
     }
 
+    /** Percentil 10 dos últimos até 600 quadros (incluindo `i`). */
+    private fun p10Of(i: Long): Double {
+        val n = minOf(i + 1, p10Frames.toLong()).toInt()
+        val sorted = DoubleArray(n)
+        var j = 0
+        while (j < n) {
+            sorted[j] = ring[ringIndex(i - j)]
+            j++
+        }
+        java.util.Arrays.sort(sorted)
+        return sorted[(0.10 * n).toInt()]
+    }
+
+    /**
+     * ASW7A2 §2.1 — o bloco `[ws, we)` tem fala? Só quadros completos dentro
+     * do bloco contam; exige ≥ [SPEECH_RUN_FRAMES] quadros-de-fala contíguos.
+     */
+    internal fun blockHasSpeech(ws: Long, we: Long): Boolean {
+        val limitWe = minOf(we, frameCount * frameSamples.toLong())
+        var k = ceilDiv(maxOf(ws, 0L), frameSamples.toLong())
+        var run = 0
+        while ((k + 1) * frameSamples <= limitWe) {
+            if (k >= frameCount - lookbackFrames) {
+                if (speechRing[ringIndex(k)]) {
+                    run++
+                    if (run >= SPEECH_RUN_FRAMES) return true
+                } else {
+                    run = 0
+                }
+            } else {
+                run = 0
+            }
+            k++
+        }
+        return false
+    }
+
+    /** Quadro-de-fala já decidido para o quadro `k` (para prova/telemetria). */
+    fun isSpeechFrame(k: Long): Boolean =
+        k in (frameCount - lookbackFrames) until frameCount && speechRing[ringIndex(k)]
+
     private fun emit(ws: Long, we: Long, kind: PreviewBlockClose) {
         if (we <= ws) return
-        closed.add(PreviewBlockWindow(nextIndex++, ws, we, kind))
+        closed.add(PreviewBlockWindow(nextIndex++, ws, we, kind, hasSpeech = blockHasSpeech(ws, we)))
     }
 
     private fun ringIndex(frame: Long): Int {
@@ -258,6 +308,10 @@ class PreviewBlockSegmenter(
         const val CEILING_LOOKBACK_MS: Long = 2_000L
         /** Ring de dBFS suficiente para um bloco de 20 s (e o corte do Parar). */
         const val LOOKBACK_MS: Long = 24_000L
+        /** ASW7A2 §2.1 — corrida mínima de quadros-de-fala para o bloco ter fala (240 ms). */
+        const val SPEECH_RUN_FRAMES: Int = 12
+        /** ASW7A2 §2.1 — piso absoluto do quadro-de-fala (dBFS), o mesmo teto do limiar adaptativo. */
+        const val SPEECH_FLOOR_DBFS: Double = -48.0
     }
 }
 
@@ -270,6 +324,8 @@ data class PreviewBlockWindow(
     val wsSample: Long,
     val weSample: Long,
     val close: PreviewBlockClose,
+    /** ASW7A2 §2.1 — resultado da porta de fala do bloco (default true para fixtures antigas). */
+    val hasSpeech: Boolean = true,
 ) {
     val samples: Long get() = weSample - wsSample
     val durationMs: Long get() = samples * 1000L / 16_000L

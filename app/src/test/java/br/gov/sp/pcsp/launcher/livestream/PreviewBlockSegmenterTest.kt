@@ -1,5 +1,6 @@
 package br.gov.sp.pcsp.launcher.livestream
 
+import br.gov.sp.pcsp.launcher.JobTerminalState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -177,6 +178,62 @@ class PreviewBlockSegmenterTest {
         val cut = s.minEnergyCut(0L, total.toLong(), 7 * 16_000L)
         assertNotNull(cut)
         assertEquals(200 * 320L, cut)
+    }
+
+    @Test
+    fun silencioDigitalNaoTemFalaELowSpeechDe200Tem() {
+        val zeros = ByteArray(4 * 16_000 * 2)
+        val s = PreviewBlockSegmenter()
+        val blocks = s.feed(zeros) + s.finish()
+        assertTrue("há bloco no silêncio", blocks.isNotEmpty())
+        assertTrue("nenhum bloco de silêncio digital tem fala", blocks.none { it.hasSpeech })
+        val real = PreviewBlockFinalTrack()
+        for (b in blocks) real.addClosed(b)
+        val total = 4L * 16_000L
+        assertEquals("0 decodes no silêncio", 0, real.pendingCount())
+        assertEquals(JobTerminalState.NO_SPEECH, real.terminal(total))
+        assertEquals("", real.exportText(total))
+
+        // 12 quadros (240 ms) de amplitude 200 (≈ -44,3 dBFS > piso -48) = fala.
+        fun frames(hiCount: Int, total: Int): ByteArray {
+            val out = ByteArray(total * 320 * 2)
+            for (f in 0 until total) {
+                val v = if (f < hiCount) 200 else 0
+                for (i in 0 until 320) {
+                    val idx = (f * 320 + i) * 2
+                    out[idx] = (v and 0xFF).toByte()
+                    out[idx + 1] = ((v shr 8) and 0xFF).toByte()
+                }
+            }
+            return out
+        }
+        val s12 = PreviewBlockSegmenter()
+        s12.feed(frames(12, 200))
+        assertTrue("240 ms contíguos = fala", s12.blockHasSpeech(0, 12 * 320))
+        val s11 = PreviewBlockSegmenter()
+        s11.feed(frames(11, 200))
+        assertTrue("220 ms (< 240 ms) não é fala", !s11.blockHasSpeech(0, 11 * 320))
+        val s11gap11 = PreviewBlockSegmenter()
+        s11gap11.feed(frames(11, 200) + frames(0, 1) + frames(11, 100))
+        assertTrue("11 + 11 quadros separados não é 240 ms contíguos", !s11gap11.blockHasSpeech(0, 23 * 320))
+    }
+
+    @Test
+    fun mutantePortaDeFalaDesligadaFalhaNoSilencio() {
+        val s = PreviewBlockSegmenter()
+        val blocks = s.feed(ByteArray(4 * 16_000 * 2)) + s.finish()
+        assertTrue(blocks.isNotEmpty() && blocks.none { it.hasSpeech })
+        // Mutante obrigatório: porta desligada = todo bloco com hasSpeech=true.
+        val mutante = PreviewBlockFinalTrack()
+        for (b in blocks) mutante.addClosed(b.copy(hasSpeech = true))
+        assertTrue("mutante cria blocos para decodificar", mutante.pendingCount() > 0)
+        assertTrue(
+            "a asserção de 0 decodes no F-SILENCIO falharia com o mutante",
+            runCatching { assertEquals(0, mutante.pendingCount()) }.isFailure,
+        )
+        val real = PreviewBlockFinalTrack()
+        for (b in blocks) real.addClosed(b)
+        assertEquals(0, real.pendingCount())
     }
 
     companion object {

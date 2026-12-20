@@ -17,8 +17,16 @@ package br.gov.sp.pcsp.launcher
  * da tela é só visual; [PreviewBlockFinalTrack.exportText] usa só a trilha final.
  *
  * Seam puro, sem Android, determinístico.
+ *
+ * ASW7A2 §2.4 — quando o Parar deixou pendências/fatias e a conclusão (T2) está
+ * em curso, [compose] recebe `inConclusion = true` e devolve o aviso
+ * [CONCLUSION_NOTICE] ("texto final em conclusão") junto do texto com os
+ * trechos marcados e a prévia restante; a conclusão substitui as marcas.
  */
 object PreviewModeDisplay {
+
+    /** Aviso exibido enquanto a conclusão pós-terminal (T2) está em curso. */
+    const val CONCLUSION_NOTICE: String = "texto final em conclusão"
 
     data class Composed(
         val fullText: String,
@@ -28,13 +36,15 @@ object PreviewModeDisplay {
         val finalEndOffset: Int,
         val provisionalStartOffset: Int,
         val provisionalEndOffset: Int,
+        /** Aviso de "texto final em conclusão" (ASW7A2 §2.4), ou `null`. */
+        val notice: String? = null,
     ) {
         val hasProvisional: Boolean get() = provisionalEndOffset > provisionalStartOffset
     }
 
     private val MARKER = Regex("\\[PARCIAL [^\\]]*\\]")
 
-    fun compose(finalText: String, previewText: String): Composed {
+    fun compose(finalText: String, previewText: String, inConclusion: Boolean = false): Composed {
         val f = finalText.trim().replace(Regex("\\s+"), " ")
         val p = previewText.trim().replace(Regex("\\s+"), " ")
         val spoken = MARKER.replace(f, " ").trim().replace(Regex("\\s+"), " ")
@@ -57,6 +67,7 @@ object PreviewModeDisplay {
             finalEndOffset = finalEnd,
             provisionalStartOffset = provStart.coerceIn(0, full.length),
             provisionalEndOffset = full.length,
+            notice = if (inConclusion) CONCLUSION_NOTICE else null,
         )
     }
 }

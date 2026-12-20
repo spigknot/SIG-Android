@@ -3,7 +3,7 @@ package br.gov.sp.pcsp.launcher.livestream
 import br.gov.sp.pcsp.launcher.JobTerminalState
 
 /**
- * ASW7A §2.3/§2.6 — **trilha final** do modo "ao vivo como prévia".
+ * ASW7A §2.3/§2.6 + ASW7A2 §2.1/§2.4 — **trilha final** do modo "ao vivo como prévia".
  *
  * Cada bloco fechado pelo [PreviewBlockSegmenter] é decodificado UMA vez pelo
  * caminho de arquivo da rota da sessão (ORT `aoVivo=false` / whisper.cpp) e o
@@ -19,11 +19,23 @@ import br.gov.sp.pcsp.launcher.JobTerminalState
  *   disponível e marca o trecho);
  * - sucesso com texto: `SUCCESS`; sem texto: `NO_SPEECH` (trecho válido, não é
  *   parcial);
+ * - ASW7A2 §2.1: bloco sem fala (`hasSpeech=false` da porta do segmentador)
+ *   entra direto como `NO_SPEECH` **sem decodificar** (`attempts=0`,
+ *   `decodeS=0`), não entra no texto final e não ocupa o motor;
+ * - ASW7A2 §2.4 (conclusão depois do terminal): no Parar, fatias cortadas pelo
+ *   orçamento entram `CONCLUDING` (marcadas, decodificáveis depois) e
+ *   pendências da fila continuam `PENDING`; enquanto houver aberto com o Parar
+ *   pedido o terminal é `PARTIAL` (nunca `ERROR`); a conclusão decodifica os
+ *   abertos a partir do áudio da sessão e substitui as marcas; o terminal real
+ *   sai uma única vez em [takeFinalComplete];
  * - terminal honesto (`SUCCESS`/`NO_SPEECH`/`PARTIAL`/`CANCELLED`/`ERROR`):
  *   `SUCCESS` exige todos os blocos resolvidos, partição contígua `[0, fim]`,
  *   sem parcial/falha e sem truncamento/loop; `NO_SPEECH` exige nenhum bloco
- *   com fala; `PARTIAL` cobre bloco parcial/falho ou lacuna de cobertura;
- *   `CANCELLED`/`ERROR` vêm do contrato da sessão;
+ *   com fala; `PARTIAL` cobre bloco parcial/falho, lacuna de cobertura ou
+ *   aberto com Parar pedido; `CANCELLED`/`ERROR` vêm do contrato da sessão;
+ * - fatias por turno (ASW7A2 §2.3 — guarda de atraso): `beginDecode(index,
+ *   upToSample)` decodifica só um prefixo `[decodedUntil, upTo)` e acumula o
+ *   texto; o bloco só fica `done` quando cobre `weSample`. Nada é descartado;
  * - exportação/cópia/fulltext usam só esta trilha; cada trecho parcial sai
  *   com marcador `[PARCIAL mm:ss-mm:ss]` (texto entre parênteses quando houver).
  *
@@ -38,6 +50,9 @@ class PreviewBlockFinalTrack(
     private var endSample: Long = 0L
     private var terminalCache: JobTerminalState? = null
     private var exportCache: String? = null
+    private var stopRequested = false
+    private var stopTailStart: Int = -1
+    private var finalCompleteEmitted = false
 
     /** Todos os blocos em ordem de fechamento. */
     val blocks: List<PreviewBlockRecord> get() = list
@@ -48,12 +63,36 @@ class PreviewBlockFinalTrack(
     val isCancelled: Boolean get() = cancelled
     val error: String? get() = sessionError
 
-    fun indexOfFirstInFlight(): Int = list.indexOfFirst { it.state == PreviewBlockState.IN_FLIGHT }
+    /** O Parar foi pedido (o terminal com aberto passa a ser `PARTIAL`, não `ERROR`). */
+    val isStopRequested: Boolean get() = stopRequested
 
+    /** Há aberto (pendente/em voo/concluindo) que a conclusão precisa decodificar. */
+    fun conclusionPending(): Boolean = stopRequested && list.any { isOpen(it.state) }
+
+    /** Nº de blocos abertos (qualquer tipo) ainda sem desfecho final. */
+    fun unresolvedCount(): Int = list.count { isOpen(it.state) }
+
+    /** Blocos `PENDING` (fila normal de decodificação). */
     fun pendingCount(): Int = list.count { it.state == PreviewBlockState.PENDING }
+
+    /** Blocos `CONCLUDING` (fatias cortadas no Parar, marcadas e ainda não decodificadas). */
+    fun deferredCount(): Int = list.count { it.state == PreviewBlockState.CONCLUDING }
 
     fun inFlightOrPendingCount(): Int = list.count {
         it.state == PreviewBlockState.PENDING || it.state == PreviewBlockState.IN_FLIGHT
+    }
+
+    /** Fim do áudio já resolvido (blocos concluídos; inclui o prefixo de um bloco em fatias). */
+    fun resolvedAudioEndSample(): Long {
+        var end = 0L
+        for (b in list) {
+            when (b.state) {
+                PreviewBlockState.PENDING, PreviewBlockState.CONCLUDING -> return end
+                PreviewBlockState.IN_FLIGHT -> return maxOf(end, b.decodedUntilSample)
+                else -> end = b.weSample
+            }
+        }
+        return end
     }
 
     /** Registra um bloco fechado pelo segmentador; recusa sobreposição/duplicata. */
@@ -77,6 +116,10 @@ class PreviewBlockFinalTrack(
             // fechados por pausa/teto/corte do Parar não recebem zeros (o banco
             // `arquivo` da ASW6B5 foi decodificado com pad=0).
             padSamples = if (window.close == PreviewBlockClose.STOP) padSamplesLast else 0L,
+            // ASW7A2 §2.1 — bloco sem fala não precisa do motor: já entra
+            // resolvido como NO_SPEECH (não entra no texto final, não custa NPU).
+            state = if (window.hasSpeech) PreviewBlockState.PENDING else PreviewBlockState.NO_SPEECH,
+            done = !window.hasSpeech,
         )
         list.add(rec)
         endSample = window.weSample
@@ -86,8 +129,27 @@ class PreviewBlockFinalTrack(
 
     /**
      * Bloco que fecha no Parar/EOF mas foi deliberadamente NÃO decodificado
-     * (orçamento do Parar esgotado): entra como `PARTIAL` marcado, nunca como
+     * (orçamento do Parar esgotado): entra como `CONCLUDING` — marcado no texto
+     * e decodificável na conclusão depois do terminal (ASW7A2 §2.4). Nunca é
      * prévia e nunca some da trilha.
+     */
+    fun addDeferred(window: PreviewBlockWindow, motivo: String): PreviewBlockRecord {
+        val rec = addClosed(window)
+        val updated = rec.copy(
+            state = PreviewBlockState.CONCLUDING,
+            error = motivo,
+            done = false,
+            deferred = true,
+        )
+        list[rec.index] = updated
+        invalidate()
+        return updated
+    }
+
+    /**
+     * Bloco que fecha sem fala e foi deliberadamente NÃO decodificado (algum
+     * chamador que quer marcar parcial de forma explícita). Mantém o contrato
+     * antigo de `PARTIAL` marcado e terminal `PARTIAL`.
      */
     fun addUnprocessed(window: PreviewBlockWindow, motivo: String): PreviewBlockRecord {
         val rec = addClosed(window)
@@ -97,60 +159,195 @@ class PreviewBlockFinalTrack(
         return updated
     }
 
-    /** Marca o bloco para decodificação. Só o primeiro `PENDING` pode iniciar. */
-    fun beginDecode(index: Int): PreviewBlockRecord {
+    /** Marca o Parar pedido: aberto passa a terminar `PARTIAL` e a conclusão é devida. */
+    fun markStopRequested() {
+        stopRequested = true
+        invalidate()
+    }
+
+    /** Marca o início da cauda de blocos produzida pelo plano do Parar (decodificável no T1). */
+    fun markStopTailStart(index: Int = list.size) {
+        stopTailStart = index
+        invalidate()
+    }
+
+    /**
+     * ASW7A2 §2.4 — primeiro `PENDING` da cauda do plano do Parar (o bloco
+     * aberto fechado no clique), para o T1 decodificar a cauda mesmo com fila
+     * anterior pendente (que fica para a conclusão).
+     */
+    fun firstStopTailPending(): PreviewBlockRecord? {
+        if (!stopRequested || stopTailStart !in list.indices) return null
+        return (stopTailStart until list.size)
+            .firstOrNull { list[it].state == PreviewBlockState.PENDING }
+            ?.let { list[it] }
+    }
+
+    /**
+     * Marca o bloco `index` para decodificação. Só o primeiro `PENDING` (ou o
+     * primeiro `CONCLUDING` da fila de conclusão) pode iniciar, na ordem.
+     */
+    fun beginDecode(index: Int): PreviewBlockRecord = startDecode(index, null)
+
+    /**
+     * ASW7A2 §2.3 — inicia um turno de bloco limitado a `upToSample` (guarda de
+     * atraso em rota forçada): o prefixo `[decodedUntil, upTo)` é decodificado e
+     * o texto é acumulado; o bloco continua `PENDING` até cobrir `weSample`.
+     */
+    fun beginDecodeUpTo(index: Int, upToSample: Long): PreviewBlockRecord =
+        startDecode(index, upToSample.coerceIn(list[index].wsSample, list[index].weSample))
+
+    private fun startDecode(index: Int, upToSample: Long?): PreviewBlockRecord {
         require(index in list.indices) { "bloco inexistente: $index" }
         val rec = list[index]
-        val firstPending = list.firstOrNull { it.state == PreviewBlockState.PENDING }
-            ?: error("sem bloco pendente")
+        val firstPending = list.firstOrNull {
+            it.state == PreviewBlockState.PENDING || it.state == PreviewBlockState.CONCLUDING
+        } ?: error("sem bloco pendente")
         require(firstPending.index == index) { "bloco $index fora de ordem (pendente: ${firstPending.index})" }
-        val next = rec.copy(state = PreviewBlockState.IN_FLIGHT, attempts = rec.attempts + 1)
+        val end = (upToSample ?: rec.weSample).coerceIn(rec.wsSample, rec.weSample)
+        require(end > rec.decodedUntilSample) {
+            "turno vazio no bloco $index: decodedUntil=${rec.decodedUntilSample}, upTo=$end"
+        }
+        val next = rec.copy(
+            state = PreviewBlockState.IN_FLIGHT,
+            attempts = rec.attempts + 1,
+            inFlightEndSample = end,
+        )
         list[index] = next
         invalidate()
         return next
     }
 
     /**
-     * Conclui a decodificação em voo. `IO_FAILED` na primeira tentativa volta o
-     * bloco a `PENDING` para a ÚNICA retentativa; qualquer outra falha encerra o
-     * bloco como `FAILED`; loop/truncamento em `SUCCESS` vira `PARTIAL`.
+     * ASW7A2 §2.4 — T1 do Parar: decodifica a **cauda** do plano do Parar (o
+     * bloco aberto fechado no clique) mesmo que haja fila anterior pendente; a
+     * fila anterior fica para a conclusão (T2). Só o primeiro `PENDING` da
+     * cauda pode iniciar.
+     */
+    fun beginStopTailDecode(index: Int): PreviewBlockRecord {
+        require(stopRequested) { "cauda do Parar sem Parar pedido" }
+        require(index in list.indices) { "bloco inexistente: $index" }
+        require(stopTailStart in 0..index) { "bloco $index fora da cauda do Parar (início=$stopTailStart)" }
+        require(list[index].state == PreviewBlockState.PENDING) {
+            "bloco $index da cauda não está PENDING (estado=${list[index].state})"
+        }
+        val firstTailPending = (stopTailStart until list.size)
+            .firstOrNull { list[it].state == PreviewBlockState.PENDING }
+        require(firstTailPending == index) {
+            "bloco $index fora de ordem na cauda (pendente: $firstTailPending)"
+        }
+        return startDecode(index, null)
+    }
+
+    /**
+     * Conclui a decodificação em voo (ou um turno de fatia). `IO_FAILED` na
+     * primeira tentativa volta o bloco ao estado anterior para a ÚNICA
+     * retentativa; qualquer outra falha encerra o bloco como `FAILED`;
+     * loop/truncamento vira `PARTIAL` com o texto acumulado.
      */
     fun completeDecode(index: Int, decode: PreviewBlockDecode): PreviewBlockRecord {
         require(index in list.indices) { "bloco inexistente: $index" }
         val rec = list[index]
         require(rec.state == PreviewBlockState.IN_FLIGHT) { "bloco $index não está em voo (estado=${rec.state})" }
-        val base = rec.copy(decodeS = decode.decodeS, route = decode.route)
+        val from = rec.decodedUntilSample
+        val upTo = rec.inFlightEndSample.takeIf { it > from && it <= rec.weSample } ?: rec.weSample
+        val base = rec.copy(
+            decodeS = rec.decodeS + decode.decodeS,
+            route = decode.route ?: rec.route,
+            inFlightEndSample = 0L,
+        )
+        val pieceText = cleanText(decode.text)
+        val accumulated = when {
+            pieceText.isEmpty() -> rec.text
+            rec.text.isBlank() -> pieceText
+            else -> "${rec.text} $pieceText"
+        }
+        fun continueOrFinish(state: PreviewBlockState, text: String): PreviewBlockRecord =
+            if (upTo < rec.weSample) {
+                val back = if (rec.deferred) PreviewBlockState.CONCLUDING else PreviewBlockState.PENDING
+                base.copy(state = back, text = text, decodedUntilSample = upTo, done = false)
+            } else {
+                base.copy(
+                    state = state,
+                    text = text,
+                    decodedUntilSample = rec.weSample,
+                    done = true,
+                    deferred = false,
+                )
+            }
         val updated = when (decode.kind) {
             PreviewBlockDecodeKind.SUCCESS -> {
                 if (decode.loopAborted || decode.truncated) {
                     base.copy(
                         state = PreviewBlockState.PARTIAL,
-                        text = cleanText(decode.text),
+                        text = accumulated,
+                        decodedUntilSample = upTo,
                         loopAborted = decode.loopAborted,
                         truncado = decode.truncated,
                         error = decode.error,
                         done = true,
+                        deferred = false,
                     )
                 } else {
-                    base.copy(state = PreviewBlockState.SUCCESS, text = cleanText(decode.text), done = true)
+                    continueOrFinish(PreviewBlockState.SUCCESS, accumulated)
                 }
             }
-            PreviewBlockDecodeKind.NO_SPEECH -> base.copy(
-                state = PreviewBlockState.NO_SPEECH, text = "", done = true,
-                loopAborted = decode.loopAborted, truncado = decode.truncated,
-            )
-            PreviewBlockDecodeKind.IO_FAILED -> {
-                if (rec.attempts <= 1) {
-                    base.copy(state = PreviewBlockState.PENDING, error = decode.error ?: "falha de I/O")
+            PreviewBlockDecodeKind.NO_SPEECH -> {
+                val finalState = if (accumulated.isBlank()) PreviewBlockState.NO_SPEECH
+                else PreviewBlockState.SUCCESS
+                if (upTo < rec.weSample) {
+                    val back = if (rec.deferred) PreviewBlockState.CONCLUDING else PreviewBlockState.PENDING
+                    base.copy(
+                        state = back,
+                        text = accumulated,
+                        decodedUntilSample = upTo,
+                        done = false,
+                        loopAborted = decode.loopAborted,
+                        truncado = decode.truncated,
+                    )
                 } else {
-                    base.copy(state = PreviewBlockState.FAILED, error = decode.error ?: "falha de I/O", done = true)
+                    base.copy(
+                        state = finalState,
+                        text = accumulated,
+                        decodedUntilSample = rec.weSample,
+                        done = true,
+                        deferred = false,
+                        loopAborted = decode.loopAborted,
+                        truncado = decode.truncated,
+                    )
+                }
+            }
+            PreviewBlockDecodeKind.IO_FAILED -> {
+                if (!rec.ioRetried) {
+                    val back = if (rec.deferred) PreviewBlockState.CONCLUDING else PreviewBlockState.PENDING
+                    base.copy(
+                        state = back,
+                        error = decode.error ?: "falha de I/O",
+                        ioRetried = true,
+                    )
+                } else {
+                    base.copy(
+                        state = PreviewBlockState.FAILED,
+                        text = accumulated,
+                        error = decode.error ?: "falha de I/O",
+                        done = true,
+                        deferred = false,
+                    )
                 }
             }
             PreviewBlockDecodeKind.FAILED -> base.copy(
-                state = PreviewBlockState.FAILED, error = decode.error ?: "falha no decode", done = true,
+                state = PreviewBlockState.FAILED,
+                text = accumulated,
+                error = decode.error ?: "falha no decode",
+                done = true,
+                deferred = false,
             )
             PreviewBlockDecodeKind.CANCELLED -> base.copy(
-                state = PreviewBlockState.CANCELLED, error = decode.error ?: "cancelado", done = true,
+                state = PreviewBlockState.CANCELLED,
+                text = accumulated,
+                error = decode.error ?: "cancelado",
+                done = true,
+                deferred = false,
             )
         }
         list[index] = updated
@@ -162,6 +359,29 @@ class PreviewBlockFinalTrack(
     fun markSession(cancelled: Boolean = false, error: String? = null) {
         if (cancelled) this.cancelled = true
         if (error != null) this.sessionError = error
+        invalidate()
+    }
+
+    /**
+     * ASW7A2 §2.4 — interrompe a conclusão (cancelamento/erro/saída da tela):
+     * os abertos viram `CANCELLED` com o motivo, a sessão fica cancelada e o
+     * terminal é `CANCELLED` (honesto); as marcas que restaram ficam visíveis.
+     */
+    fun abortConclusion(reason: String, cancelled: Boolean = true) {
+        if (cancelled) this.cancelled = true
+        else if (reason.isNotBlank()) this.sessionError = reason
+        for (i in list.indices) {
+            val b = list[i]
+            if (isOpen(b.state)) {
+                list[i] = b.copy(
+                    state = PreviewBlockState.CANCELLED,
+                    error = reason.ifBlank { "conclusão interrompida" },
+                    done = true,
+                    inFlightEndSample = 0L,
+                    deferred = false,
+                )
+            }
+        }
         invalidate()
     }
 
@@ -179,8 +399,10 @@ class PreviewBlockFinalTrack(
     private fun computeTerminal(end: Long): JobTerminalState {
         if (cancelled) return JobTerminalState.CANCELLED
         if (sessionError != null) return JobTerminalState.ERROR
-        if (list.any { it.state == PreviewBlockState.PENDING || it.state == PreviewBlockState.IN_FLIGHT }) {
-            return JobTerminalState.ERROR
+        if (list.any { isOpen(it.state) }) {
+            // ASW7A2 §2.4 — aberto com Parar pedido = PARTIAL com os trechos
+            // marcados e conclusão devida (T1); sem Parar pedido, é erro.
+            return if (stopRequested) JobTerminalState.PARTIAL else JobTerminalState.ERROR
         }
         if (list.any { it.state == PreviewBlockState.CANCELLED }) return JobTerminalState.CANCELLED
         val partial = list.any {
@@ -194,6 +416,19 @@ class PreviewBlockFinalTrack(
             hasSpeech -> JobTerminalState.SUCCESS
             else -> JobTerminalState.NO_SPEECH
         }
+    }
+
+    /**
+     * ASW7A2 §2.4 — evento único `preview_final_completo`: só é devido quando
+     * não há mais aberto (a conclusão terminou, foi interrompida ou não havia
+     * nada a concluir). A primeira chamada devolve `true` e consome o direito;
+     * as seguintes devolvem `false`.
+     */
+    fun takeFinalComplete(): Boolean {
+        if (finalCompleteEmitted) return false
+        if (list.any { isOpen(it.state) }) return false
+        finalCompleteEmitted = true
+        return true
     }
 
     /** `true` se os blocos particionam `[0, end]` sem lacuna nem sobreposição. */
@@ -226,24 +461,34 @@ class PreviewBlockFinalTrack(
      * Texto para a TELA durante a sessão: só o prefixo de blocos já resolvidos
      * (SUCCESS/NO_SPEECH/PARTIAL/FAILED/CANCELLED) até o primeiro bloco ainda
      * pendente/em voo. O trecho restante é mostrado pela prévia (estilo
-     * provisório) — nunca uma prévia exportada como final.
+     * provisório) — nunca uma prévia exportada como final. Com o Parar pedido
+     * (em conclusão), os abertos saem marcados.
      */
     fun displayFinalText(): String {
         val out = StringBuilder()
         for (b in list) {
-            if (b.state == PreviewBlockState.PENDING || b.state == PreviewBlockState.IN_FLIGHT) break
-            appendPiece(out, pieceFor(b))
+            when {
+                b.state == PreviewBlockState.PENDING || b.state == PreviewBlockState.IN_FLIGHT -> {
+                    if (stopRequested || b.decodedUntilSample > b.wsSample) {
+                        appendPiece(out, pieceFor(b))
+                    } else {
+                        break
+                    }
+                }
+                else -> appendPiece(out, pieceFor(b))
+            }
         }
         return out.toString()
     }
 
     private fun pieceFor(b: PreviewBlockRecord): String = when (b.state) {
         PreviewBlockState.SUCCESS, PreviewBlockState.NO_SPEECH -> b.text
-        PreviewBlockState.PARTIAL, PreviewBlockState.FAILED, PreviewBlockState.CANCELLED -> {
-            val m = marker(b.wsSample, b.weSample)
+        PreviewBlockState.PARTIAL, PreviewBlockState.FAILED, PreviewBlockState.CANCELLED,
+        PreviewBlockState.CONCLUDING, PreviewBlockState.PENDING, PreviewBlockState.IN_FLIGHT -> {
+            val from = if (b.done) b.wsSample else maxOf(b.wsSample, b.decodedUntilSample)
+            val m = marker(from, b.weSample)
             if (b.text.isBlank()) m else "${b.text} $m"
         }
-        PreviewBlockState.PENDING, PreviewBlockState.IN_FLIGHT -> marker(b.wsSample, b.weSample)
     }
 
     private fun appendPiece(out: StringBuilder, piece: String) {
@@ -255,6 +500,10 @@ class PreviewBlockFinalTrack(
     /** Texto final exato (sem marcadores), usado na comparação byte a byte. */
     fun finalTextWithoutMarkers(): String =
         list.joinToString(" ") { it.text.trim() }.trim().replace(Regex("\\s+"), " ")
+
+    private fun isOpen(state: PreviewBlockState): Boolean =
+        state == PreviewBlockState.PENDING || state == PreviewBlockState.IN_FLIGHT ||
+            state == PreviewBlockState.CONCLUDING
 
     private fun marker(ws: Long, we: Long): String = "[PARCIAL ${clock(ws)}-${clock(we)}]"
 
@@ -277,7 +526,7 @@ class PreviewBlockFinalTrack(
 }
 
 /** Estado de um bloco da trilha final. */
-enum class PreviewBlockState { PENDING, IN_FLIGHT, SUCCESS, NO_SPEECH, PARTIAL, FAILED, CANCELLED }
+enum class PreviewBlockState { PENDING, IN_FLIGHT, SUCCESS, NO_SPEECH, PARTIAL, FAILED, CANCELLED, CONCLUDING }
 
 /** Registro imutável de um bloco da trilha final. */
 data class PreviewBlockRecord(
@@ -295,6 +544,14 @@ data class PreviewBlockRecord(
     val truncado: Boolean = false,
     val error: String? = null,
     val done: Boolean = false,
+    /** Fim já decodificado (fatias/turnos da ASW7A2 §2.3); nasce em `wsSample`. */
+    val decodedUntilSample: Long = wsSample,
+    /** Bloco fatia do Parar marcado (`CONCLUDING`) que a conclusão decodifica. */
+    val deferred: Boolean = false,
+    /** Fim do turno em voo (0 fora de voo). */
+    val inFlightEndSample: Long = 0L,
+    /** A única retentativa de I/O já foi usada. */
+    val ioRetried: Boolean = false,
 ) {
     val durationMs: Long get() = (weSample - wsSample) * 1000L / 16_000L
     /** Janela decodificada: bloco + pad de zeros do Parar/EOF. */

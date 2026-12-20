@@ -30,6 +30,42 @@ class WhisperSessionAudio private constructor(
     val path: String get() = file.absolutePath
     val bytesWritten: Long get() = pcmBytes
 
+    /**
+     * ASW7A2 §2.4 — lê PCM16LE de `[fromSample, toSample)` direto do WAV da
+     * sessão (usado pela conclusão depois do terminal, quando o buffer/spool
+     * do contrato já não é a fonte). Devolve `null` se o trecho ainda não foi
+     * escrito (nunca inventa zeros). O cabeçalho provisório não afeta os dados
+     * (começam em [HEADER_BYTES]).
+     */
+    @Synchronized
+    fun readPcm16(fromSample: Long, toSample: Long): ByteArray? {
+        require(fromSample >= 0L && toSample >= fromSample) { "faixa inválida: $fromSample..$toSample" }
+        val samples = toSample - fromSample
+        if (samples == 0L) return ByteArray(0)
+        val offset = HEADER_BYTES + fromSample * 2L
+        val length = samples * 2L
+        if (offset + length > HEADER_BYTES + pcmBytes) return null
+        return runCatching {
+            val reader = file.inputStream()
+            reader.use { input ->
+                var skipped = 0L
+                while (skipped < offset) {
+                    val s = input.skip(offset - skipped)
+                    if (s <= 0L) return@use null
+                    skipped += s
+                }
+                val out = ByteArray(length.toInt())
+                var read = 0
+                while (read < out.size) {
+                    val r = input.read(out, read, out.size - read)
+                    if (r < 0) return@use null
+                    read += r
+                }
+                out
+            }
+        }.getOrNull()
+    }
+
     /** Consome PCM16LE (bytes ímpares ficam para o próximo pedaço). */
     @Synchronized
     fun writePcm16(bytes: ByteArray, length: Int = bytes.size) {

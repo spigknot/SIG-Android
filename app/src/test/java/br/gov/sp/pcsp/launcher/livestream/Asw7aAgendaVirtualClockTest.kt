@@ -243,11 +243,41 @@ class Asw7aAgendaVirtualClockTest {
         }
         fun blockAt(sample: Long): Block? = blocks.firstOrNull { it.ws <= sample && sample < it.we }
 
+        /**
+         * ASW7A2 §2.4 — T2 virtual: T1 + custo dos pendentes da fila no clique
+         * (blocos fechados ainda NÃO iniciados, exceto o bloco aberto que o
+         * plano do Parar já cobre) + custo das partes que o plano do Parar não
+         * decodificou no T1 (fatias `CONCLUDING`, que a conclusão decodifica).
+         * Um bloco EM VOO no clique já entra no T1 pelo termo
+         * `inFlightRemain` — não é contado de novo. Custo de bloco = medido no
+         * banco; custo de parte de corte = estimador.
+         */
+        fun t2Ms(
+            clickMs: Long,
+            openBlockIndex: Int,
+            baseT1Ms: Double,
+            plan: PreviewStopPlan?,
+        ): Double {
+            val skipped = plan?.skippedParts?.sumOf { PreviewBlockCosts.estimateMs(it.weSample - it.wsSample, 0L) } ?: 0.0
+            var pending = 0.0
+            for (ev in withBlocks.blockEvents) {
+                val i = ev[0].toInt()
+                if (i == openBlockIndex) continue
+                val closeAt = blocks[i].closeAtMs
+                if (closeAt > clickMs) continue
+                val start = ev[1]
+                // Só blocos ainda NÃO iniciados no clique; em voo já está no T1.
+                if (start > clickMs) pending += ev[3].toDouble()
+            }
+            return baseT1Ms + skipped + pending
+        }
+
         // Clique 1 — fim normal: 300 s, bloco aberto = último bloco [ws35, 300 s]
         val last = blocks.last()
         val normalEndWe = 4_800_000L
         val normalPlan = stopPlanFor(last.ws, normalEndWe, 0.0)
         val normalT1 = partCostMs(normalPlan)
+        val normalT2 = t2Ms(300_000L, last.i, normalT1, normalPlan)
 
         // Clique 2 — bloco em voo: decodificação do bloco mais caro (19,82 s) em
         // voo; clica 100 ms depois do INÍCIO REAL do decode (evento da agenda);
@@ -264,6 +294,7 @@ class Asw7aAgendaVirtualClockTest {
         val open2We = openB2?.let { minOf(captured2, it.we) } ?: captured2
         val plan2 = if (open2We > open2Ws) stopPlanFor(open2Ws, open2We, inFlightRemain2) else null
         val t1Case2 = inFlightRemain2 + (plan2?.let { partCostMs(it) } ?: 0.0)
+        val t2Case2 = t2Ms(click2Ms, openB2?.i ?: -1, t1Case2, plan2)
 
         // Clique 3 — no meio de um bloco longo, sem bloco em voo: procura para
         // trás, a partir de 500 ms antes do fechamento, um instante que não
@@ -279,12 +310,15 @@ class Asw7aAgendaVirtualClockTest {
         val open3We = minOf(captured3, longOpenWindow.we)
         val plan3 = stopPlanFor(open3Ws, open3We, 0.0)
         val t1Case3 = partCostMs(plan3)
+        val t2Case3 = t2Ms(click3Ms, longOpenWindow.i, t1Case3, plan3)
 
         // Pior caso pré-registrado: 1,55 s em voo + último bloco de ~20 s, que
         // dispara o corte por orçamento.
         val worstOpen = blocks.maxByOrNull { it.we - it.ws }!!
         val worstPlan = stopPlanFor(worstOpen.ws, worstOpen.we, 1_550.0)
         val worstT1 = 1_550.0 + partCostMs(worstPlan)
+        // Pior caso declarado sem fila anterior: T2 = T1 + fatias não decodificadas no T1.
+        val worstT2 = t2Ms(300_000L, worstOpen.i, worstT1, worstPlan)
 
         fun previewTimeline(s: Sim): org.json.JSONArray {
             val arr = org.json.JSONArray()
@@ -321,24 +355,24 @@ class Asw7aAgendaVirtualClockTest {
                     JSONObject()
                         .put("tipo", "fim_normal").put("click_ms", 300_000)
                         .put("em_voo_ms", 0).put("aberto_ms", normalEndWe - last.ws)
-                        .put("split", normalPlan.split).put("t1_ms", normalT1)
+                        .put("split", normalPlan.split).put("t1_ms", normalT1).put("t2_ms", normalT2)
                 ).put(
                     JSONObject()
                         .put("tipo", "bloco_em_voo").put("click_ms", click2Ms)
                         .put("bloco_em_voo", longBlock.i).put("em_voo_ms", inFlightRemain2)
                         .put("aberto_ms", open2We - open2Ws)
-                        .put("split", plan2?.split ?: false).put("t1_ms", t1Case2)
+                        .put("split", plan2?.split ?: false).put("t1_ms", t1Case2).put("t2_ms", t2Case2)
                 ).put(
                     JSONObject()
                         .put("tipo", "bloco_longo").put("click_ms", click3Ms)
                         .put("bloco_aberto", longOpenWindow.i)
                         .put("aberto_ms", open3We - open3Ws)
-                        .put("split", plan3.split).put("t1_ms", t1Case3)
+                        .put("split", plan3.split).put("t1_ms", t1Case3).put("t2_ms", t2Case3)
                 ).put(
                     JSONObject()
                         .put("tipo", "pior_caso_em_voo_mais_ultimo")
                         .put("em_voo_ms", 1_550.0).put("aberto_ms", worstOpen.we - worstOpen.ws)
-                        .put("split", worstPlan.split).put("t1_ms", worstT1)
+                        .put("split", worstPlan.split).put("t1_ms", worstT1).put("t2_ms", worstT2)
                 )
             )
             .put(
@@ -367,11 +401,20 @@ class Asw7aAgendaVirtualClockTest {
             "puladas=${withBlocks.skipped} fila_max=${withBlocks.maxPending} " +
             "max_gap_ms=${maxGap(withBlocks.updates)} extra_max_ms=$extraMax " +
             "t1_fim=${Math.round(normalT1)} t1_voo=${Math.round(t1Case2)} t1_longo=${Math.round(t1Case3)} " +
-            "t1_pior=${Math.round(worstT1)}")
+            "t1_pior=${Math.round(worstT1)} " +
+            "ASW7A2_T2_fim=${Math.round(normalT2)} t2_voo=${Math.round(t2Case2)} " +
+            "t2_longo=${Math.round(t2Case3)} t2_pior=${Math.round(worstT2)}")
         assertTrue("T1 do pior caso ≤ 3 s", worstT1 <= 3_000.0)
         assertTrue("T1 fim normal ≤ 3 s", normalT1 <= 3_000.0)
         assertTrue("T1 bloco em voo ≤ 3 s", t1Case2 <= 3_000.0)
         assertTrue("T1 bloco longo ≤ 3 s", t1Case3 <= 3_000.0)
+        // ASW7A2 §2.4 — T2 virtual (clique → texto final completo): T2 ≥ T1;
+        // a conclusão inclui as fatias não decodificadas e a fila do clique.
+        assertTrue("T2 fim normal ≥ T1", normalT2 >= normalT1 - 1e-6)
+        assertTrue("T2 bloco em voo ≥ T1", t2Case2 >= t1Case2 - 1e-6)
+        assertTrue("T2 bloco longo ≥ T1", t2Case3 >= t1Case3 - 1e-6)
+        assertTrue("T2 pior caso ≥ T1", worstT2 >= worstT1 - 1e-6)
+        assertTrue("pior caso tem fatia cortada para concluir", worstPlan.skippedParts.isNotEmpty())
         assertEquals("36 blocos decodificados uma vez", 36, withBlocks.blockEvents.size)
         val ordenados = withBlocks.blockEvents.sortedBy { it[1] }
         for (i in 1 until ordenados.size) {

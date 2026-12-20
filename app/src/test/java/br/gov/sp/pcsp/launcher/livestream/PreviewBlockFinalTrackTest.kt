@@ -173,6 +173,97 @@ class PreviewBlockFinalTrackTest {
     }
 
     @Test
+    fun blocoSemFalaEntraNoSpeechSemDecode() {
+        val t = PreviewBlockFinalTrack()
+        t.addClosed(block(0, 0, 16_000).copy(hasSpeech = false))
+        t.addClosed(block(1, 16_000, 32_000))
+        assertEquals(PreviewBlockState.NO_SPEECH, t.blocks[0].state)
+        assertTrue("bloco sem fala não pode ser decodificado", runCatching { t.beginDecode(0) }.isFailure)
+        assertEquals(0, t.blocks[0].attempts)
+        t.beginDecode(1)
+        t.completeDecode(1, ok("fala"))
+        assertEquals(JobTerminalState.SUCCESS, t.terminal(32_000))
+        assertEquals("fala", t.exportText(32_000))
+        assertFalse(t.exportText(32_000).contains("[PARCIAL"))
+    }
+
+    @Test
+    fun pararComFilaPendenteTerminaPartialAteConcluir() {
+        val t = PreviewBlockFinalTrack()
+        t.addClosed(block(0, 0, 16_000))
+        t.addClosed(block(1, 16_000, 32_000))
+        t.markStopRequested()
+        assertEquals(JobTerminalState.PARTIAL, t.terminal(32_000))
+        assertTrue(t.conclusionPending())
+        assertTrue("T1 mostra trecho marcado", t.displayFinalText().contains("[PARCIAL"))
+        assertFalse("evento final ainda não é devido", t.takeFinalComplete())
+        t.beginDecode(0); t.completeDecode(0, ok("um"))
+        assertEquals(JobTerminalState.PARTIAL, t.terminal(32_000))
+        assertTrue(t.conclusionPending())
+        t.beginDecode(1); t.completeDecode(1, ok("dois"))
+        assertFalse(t.conclusionPending())
+        assertEquals(JobTerminalState.SUCCESS, t.terminal(32_000))
+        assertTrue("evento único emitido", t.takeFinalComplete())
+        assertFalse("segunda vez não emite", t.takeFinalComplete())
+        assertEquals("um dois", t.exportText(32_000))
+    }
+
+    @Test
+    fun fatiaAdiadaDoPararConcluiSubstituiMarcaENaoFicaPartialParaSempre() {
+        val t = PreviewBlockFinalTrack()
+        t.addClosed(block(0, 0, 16_000))
+        t.markStopRequested()
+        t.addDeferred(block(1, 16_000, 48_000, PreviewBlockClose.STOP), "orçamento")
+        assertEquals(PreviewBlockState.CONCLUDING, t.blocks[1].state)
+        assertEquals(JobTerminalState.PARTIAL, t.terminal(48_000))
+        val marcado = t.exportText(48_000)
+        assertTrue("T1 marca a fatia", marcado.contains("[PARCIAL 00:01-00:03]"))
+        t.beginDecode(0); t.completeDecode(0, ok("zero"))
+        t.beginDecode(1)
+        val done = t.completeDecode(1, ok("um dois"))
+        assertEquals(PreviewBlockState.SUCCESS, done.state)
+        assertEquals(JobTerminalState.SUCCESS, t.terminal(48_000))
+        val finalText = t.exportText(48_000)
+        assertEquals("zero um dois", finalText)
+        assertFalse("marca substituída", finalText.contains("PARCIAL"))
+        assertTrue(t.takeFinalComplete())
+    }
+
+    @Test
+    fun interrupcaoDaConclusaoTerminaCanceladaComMarcasVisiveis() {
+        val t = PreviewBlockFinalTrack()
+        t.addClosed(block(0, 0, 16_000))
+        t.markStopRequested()
+        t.addDeferred(block(1, 16_000, 32_000, PreviewBlockClose.STOP), "orçamento")
+        t.abortConclusion("saída da tela")
+        assertEquals(JobTerminalState.CANCELLED, t.terminal(32_000))
+        assertEquals(0, t.unresolvedCount())
+        assertEquals(PreviewBlockState.CANCELLED, t.blocks[1].state)
+        assertTrue("marca visível depois da interrupção", t.exportText(32_000).contains("[PARCIAL"))
+        assertTrue(t.takeFinalComplete())
+    }
+
+    @Test
+    fun turnoFatiadoAcumulaTextoEPreservaMarcadorRestante() {
+        val t = PreviewBlockFinalTrack()
+        t.addClosed(block(0, 0, 32_000))
+        val r = t.beginDecodeUpTo(0, 16_000)
+        assertEquals(PreviewBlockState.IN_FLIGHT, r.state)
+        assertEquals(16_000L, r.inFlightEndSample)
+        val p = t.completeDecode(0, ok("primeiro"))
+        assertEquals(PreviewBlockState.PENDING, p.state)
+        assertFalse(p.done)
+        assertEquals(16_000L, p.decodedUntilSample)
+        assertTrue(t.exportText(32_000).contains("primeiro [PARCIAL 00:01-00:02]"))
+        assertEquals("sem Parar pedido, aberto no terminal é ERROR", JobTerminalState.ERROR, t.terminal(32_000))
+        t.beginDecodeUpTo(0, 32_000)
+        val f = t.completeDecode(0, ok("segundo"))
+        assertEquals(PreviewBlockState.SUCCESS, f.state)
+        assertEquals("primeiro segundo", f.text)
+        assertEquals(JobTerminalState.SUCCESS, t.terminal(32_000))
+    }
+
+    @Test
     fun blocoNoLocalAgreementMutante() {
         // Mutante obrigatório: texto de bloco entrando no LocalAgreement/
         // COMMITTED da prévia. Simula um acordo de prévia que passou a conter o
