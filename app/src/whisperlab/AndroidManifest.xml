@@ -1,4 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Manifesto do flavor `whisperlab` (SOMENTE debug).
+
+  Registra o `WhisperLabFixtureProvider` (declaração trazida do commit
+  e0eb04f86, branch whisper/o1-wip — achado T01 de 2026-11-24) e a ponte
+  ASW5 do laboratório.
+
+  Achado da T01 (2026-11-24): a classe `WhisperLabFixtureProvider` existia em
+  `app/src/whisperlab/java/...` desde a R6/D3, e o seam
+  `WhisperLabSeams.injectedMediaUri()` monta
+  `content://br.gov.sp.pcsp.whisperlab.fixtures/<fixture>` — mas NENHUM
+  AndroidManifest.xml declarava o provider. Resultado: no aparelho a rota de
+  arquivo do lab morria em
+  `Erro: No content provider: content://br.gov.sp.pcsp.whisperlab.fixtures/...`
+  (célula `m-tiny-cpu`, evidência `evidencias/T01/celulas/m-tiny-cpu/`).
+
+  Escopo deliberadamente mínimo: nenhuma permissão nova, nenhum componente de
+  produção, `exported="false"`, sem `grantUriPermissions` — só o próprio app
+  (e a instrumentação, que roda no processo dele) alcança o provider. O
+  provider é read-only (openFile MODE_READ_ONLY; insert/update/delete lançam).
+-->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
         <!-- ASW5: a ponte de laboratório (s13/live-ort) precisa ser alcançável
@@ -6,5 +27,10 @@
         <activity
             android:name="br.gov.sp.pcsp.launcher.WhisperLabActivity"
             android:exported="true" />
+        <provider
+            android:name="br.gov.sp.pcsp.launcher.WhisperLabFixtureProvider"
+            android:authorities="br.gov.sp.pcsp.whisperlab.fixtures"
+            android:exported="false"
+            android:grantUriPermissions="false" />
     </application>
 </manifest>
