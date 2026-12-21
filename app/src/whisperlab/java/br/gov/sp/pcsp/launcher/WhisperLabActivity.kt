@@ -222,7 +222,7 @@ class WhisperLabActivity : Activity() {
             labLog("asknotif_pedido", "ok" to true)
         }
 
-        scenario = intent?.getStringExtra("scenario") ?: "s1"
+        scenario = intent?.getStringExtra("scenario").orEmpty()
         runId = intent?.getStringExtra("run") ?: "r0"
         phase = intent?.getIntExtra("phase", 1) ?: 1
         mode = intent?.getStringExtra("mode") ?: ""
@@ -261,7 +261,12 @@ class WhisperLabActivity : Activity() {
             "pid" to android.os.Process.myPid(), "destroyed" to isDestroyed
         )
         mainHandler.postDelayed(hbRunnable, HB_MS)
-        worker.execute { runScenario(scenario) }
+        // ASW7D §4.4 — tela sem cenário NÃO inicia sessão (não há default s1).
+        if (LabScenarioGate.deveExecutar(scenario)) {
+            worker.execute { runScenario(scenario) }
+        } else {
+            labLog("lab_idle_no_scenario")
+        }
     }
 
     override fun onDestroy() {
@@ -324,6 +329,10 @@ class WhisperLabActivity : Activity() {
                 Log.i(TAG, "teardown: sem writer para fechar")
             }
         }, "lab-writer-close").start()
+        // ASW7D §4.4 — limpa o driver estático depois de cada cenário: um
+        // `active=true`/extras antigos não podem rearmar uma sessão não
+        // intencional na próxima abertura da tela.
+        runCatching { WhisperLabDrive.reset() }
     }
 
     private fun startWriter() {
@@ -965,6 +974,25 @@ class WhisperLabActivity : Activity() {
             // export do fulltext (corrida export×terminal-publish).
             WhisperLabDrive.terminalFinalWaitMs = intent?.getLongExtra("termWaitMs", 15_000L) ?: 15_000L
             WhisperLabDrive.scenario = "s13-$modeArg"
+            // ADENDO ASW7D-01 §2.6 — o "Streaming emulado" agora nasce marcado
+            // (default true). Nos cenários de lab a preferência é EXPLÍCITA:
+            // o controle (P3) grava false; as células de prévia gravam true pelo
+            // extra `preview`. Sem o extra, o cenário mantém o comportamento
+            // anterior das células de lab (false explícito).
+            if (modeArg == "live-ort") {
+                val preview = LabScenarioGate.preferenciaStreamingEmulado(
+                    intent?.getBooleanExtra("preview", false),
+                )
+                getSharedPreferences(WhisperPreviewModeSettings.PREF_NAME, MODE_PRIVATE)
+                    .edit().putBoolean(WhisperPreviewModeSettings.KEY, preview).commit()
+                WhisperLabDrive.log(
+                    "s13_preview_pref", "enabled" to preview, "explicit" to true,
+                )
+                WhisperLabDrive.blocoIoFalhaIndex =
+                    intent?.getIntExtra("blocoIoFalha", -1) ?: -1
+                WhisperLabDrive.blocoIoFalhaVezes =
+                    intent?.getIntExtra("blocoIoVezes", 0) ?: 0
+            }
         }
 
         when (modeArg) {
@@ -1003,7 +1031,12 @@ class WhisperLabActivity : Activity() {
                     }
                 }
                 WhisperLabDrive.stopOnThermalStatus = intent?.getIntExtra("stopThermal", 3) ?: 3
-                WhisperLabDrive.finishOnStatusPrefix = "Ao vivo "
+                // ASW7D §4.3 — o fim natural do lab é por EVENTO do recibo
+                // (`preview_final_completo` ou `live_stream_terminal`), não pelo
+                // prefixo do status (que não muda no EOF natural).
+                WhisperLabDrive.finishOnStatusPrefix = null
+                WhisperLabDrive.finishOnLogEvent =
+                    "preview_final_completo|live_stream_terminal"
                 WhisperLabDrive.hardFinishMs = intent?.getLongExtra("hardMs", 660_000L) ?: 660_000L
                 WhisperLabDrive.dumpEveryMs = 2000
                 labLog(
@@ -1763,6 +1796,16 @@ class WhisperLabActivity : Activity() {
         val pcm = File(intent?.getStringExtra("pcm") ?: File(base, "LONG-300S.pcm").path)
         val out = File(intent?.getStringExtra("out") ?: File(base, "coleta-$runId.jsonl").path)
         out.parentFile?.mkdirs()
+        val (selecao, erroSelecao) = Asw6bLabColeta.selecaoDeExtras(
+            intent?.getStringExtra("model"),
+            intent?.getStringExtra("route"),
+            intent?.getStringExtra("hardware"),
+        )
+        if (selecao == null) {
+            labLog("asw6b_selecao_invalida", "motivo" to (erroSelecao ?: "selecao_invalida"))
+            done("FAIL", "reason" to (erroSelecao ?: "selecao_invalida"))
+            return
+        }
         val opts = Asw6bLabColeta.Opcoes(
             restPollMs = intent?.getLongExtra("restPollMs", 15_000L) ?: 15_000L,
             restMaxMs = intent?.getLongExtra("restMaxMs", 600_000L) ?: 600_000L,
@@ -1771,6 +1814,13 @@ class WhisperLabActivity : Activity() {
             skinMaxC = intent?.getDoubleExtra("skinMaxC", 36.0) ?: 36.0,
             threads = intent?.getIntExtra("threads", WhisperOrtSession.DEFAULT_THREADS)
                 ?: WhisperOrtSession.DEFAULT_THREADS,
+            model = selecao.model,
+            route = selecao.route,
+            hardware = selecao.hardware,
+        )
+        labLog(
+            "asw6b_selecao", "model" to selecao.model, "route" to selecao.route,
+            "hardware" to selecao.hardware.name,
         )
         labLog(
             "asw6b_start", "manifest" to manifest.absolutePath, "pcm" to pcm.absolutePath,
@@ -1790,6 +1840,51 @@ class WhisperLabActivity : Activity() {
             "decoded" to r.decoded, "skipped" to r.skipped, "remaining" to r.remaining,
             "blocks" to r.blocksRun, "motivo" to r.motivo, "out" to out.absolutePath,
             "pcm_sha256" to r.pcmSha256, "thermal_final" to r.thermalFinal,
+        )
+    }
+
+    /**
+     * ASW7D §4.5 — cenário de lab que cria uma sessão de áudio real do modo
+     * prévia em `cache/whisper_sessoes/`, chama o MESMO `AppCacheManager.clearAll`
+     * do botão "Limpar cache" e prova que o WAV e a pasta da sessão sumiram.
+     */
+    private fun scenarioAsw7dClearCache() {
+        val sessao = "asw7d-clear-$runId"
+        val audio = try {
+            WhisperSessionAudio.open(cacheDir, sessao)
+        } catch (t: Throwable) {
+            done("FAIL", "reason" to "open_falhou", "throwable" to t.toString())
+            return
+        }
+        try {
+            // PCM16LE mono 16 kHz: 0,5 s de um tom baixo (não é silêncio digital).
+            val pcm = ByteArray(16_000) { i ->
+                val v = if ((i / 2) % 2 == 0) 1_000 else -1_000
+                if (i % 2 == 0) (v and 0xFF).toByte() else ((v shr 8) and 0xFF).toByte()
+            }
+            audio.writePcm16(pcm)
+        } finally {
+            audio.close()
+        }
+        val wav = audio.file
+        val dir = audio.directory
+        val wavBefore = wav.isFile
+        val bytesBefore = wav.length()
+        labLog(
+            "asw7d_clear_cache_pre", "sessao" to sessao, "wav" to wav.absolutePath,
+            "wav_antes" to wavBefore, "bytes" to bytesBefore, "dir" to dir.absolutePath,
+        )
+        val removidos = AppCacheManager.clearAll(applicationContext)
+        val wavSumiu = !wav.exists()
+        val dirSumiu = !dir.exists()
+        val ok = wavBefore && bytesBefore > 44L && wavSumiu && dirSumiu
+        labLog(
+            "asw7d_clear_cache_done", "removidos_bytes" to removidos,
+            "wav_sumiu" to wavSumiu, "dir_sumiu" to dirSumiu, "ok" to ok,
+        )
+        done(
+            if (ok) "PASS" else "FAIL",
+            "removidos_bytes" to removidos, "wav_sumiu" to wavSumiu, "dir_sumiu" to dirSumiu,
         )
     }
 
@@ -1885,6 +1980,9 @@ class WhisperLabActivity : Activity() {
                 "s15" -> scenarioS15()
                 "r8fa" -> scenarioR8Fa()
                 "asw6b-coleta" -> scenarioAsw6bColeta()
+                // ASW7D §4.5 — prova que "Limpar cache" remove o WAV de
+                // `cache/whisper_sessoes/` criado pelo modo "Streaming emulado".
+                "asw7d-clear-cache" -> scenarioAsw7dClearCache()
                 else -> labLog("scenario_unknown", "name" to name)
             }
         } catch (t: Throwable) {

@@ -235,6 +235,16 @@ object WhisperLabDrive {
     @Volatile var finishOnStatusPrefix: String? = null
     /** Encerra (com dump final) quando o status CONTIVER este texto. */
     @Volatile var finishOnStatusContains: String? = null
+    /**
+     * ASW7D §4.3 — fim do lab por EVENTO do recibo, não pelo prefixo do
+     * status. Lista separada por `|` (`preview_final_completo|live_stream_terminal`);
+     * o watcher procura o evento no log da sessão (maior `mono`).
+     */
+    @Volatile var finishOnLogEvent: String? = null
+    /** ASW7D §4.2 — seam de falha de I/O só do bloco (lab). */
+    @Volatile var blocoIoFalhaIndex: Int = -1
+    @Volatile var blocoIoFalhaVezes: Int = 0
+    private val blocoIoFalhasFeitas = HashMap<Int, Int>()
     /** Teto absoluto: encerra de qualquer forma (dump final). */
     @Volatile var hardFinishMs = -1L
     /** STOP do job ao vivo após o status virar "Ouvindo..." (robusto ao tempo
@@ -258,6 +268,20 @@ object WhisperLabDrive {
     fun clickLiveStopNow(label: String) {
         val r = realActivity ?: return
         main.post { click(r, R.id.button_live_mic_stop, label) }
+    }
+
+    /**
+     * ASW7D §4.2 — consome uma tentativa de leitura do bloco `index`. Devolve
+     * `true` enquanto o número de falhas configurado para ESTE bloco não foi
+     * atingido; o next bloco não herda a falha. Não toca no spool da fonte.
+     */
+    @Synchronized
+    fun falharLeituraBloco(index: Int): Boolean {
+        if (blocoIoFalhaIndex != index || blocoIoFalhaVezes <= 0) return false
+        val feitas = blocoIoFalhasFeitas[index] ?: 0
+        if (feitas >= blocoIoFalhaVezes) return false
+        blocoIoFalhasFeitas[index] = feitas + 1
+        return true
     }
 
     /**
@@ -342,6 +366,10 @@ object WhisperLabDrive {
         clickBackMs = -1L; forceFinishMs = -1L
         dumpEveryMs = 1000L
         finishOnStatusPrefix = null; finishOnStatusContains = null
+        finishOnLogEvent = null
+        blocoIoFalhaIndex = -1
+        blocoIoFalhaVezes = 0
+        synchronized(blocoIoFalhasFeitas) { blocoIoFalhasFeitas.clear() }
         hardFinishMs = -1L
         stopAfterOuvindoMs = -1L
         stopAfterEofMs = -1L
@@ -1099,8 +1127,8 @@ object WhisperLabDrive {
         }
         main.postDelayed(thermalSample, 1000L)
 
-        if (finishOnStatusPrefix != null || finishOnStatusContains != null || hardFinishMs >= 0L ||
-            secondJobStartAfterFirstVerdictMs >= 0L
+        if (finishOnStatusPrefix != null || finishOnStatusContains != null || finishOnLogEvent != null ||
+            hardFinishMs >= 0L || secondJobStartAfterFirstVerdictMs >= 0L
         ) {
             val startedAt = SystemClock.elapsedRealtime()
             var phase = 0
@@ -1139,6 +1167,9 @@ object WhisperLabDrive {
                         }
                         phase == 2 && atVerdict -> finishWithDump("second_verdict")
                         hardFinishMs >= 0L && SystemClock.elapsedRealtime() - startedAt >= hardFinishMs -> finishWithDump("hard_cap")
+                        finishOnLogEvent != null && finishOnLogEvent!!.split('|').any { ev ->
+                            ev.isNotBlank() && ultimaLinhaEvento(ev.trim(), startedAt) != null
+                        } -> finishWithDump("event_verdict")
                         else -> main.postDelayed(this, 500L)
                     }
                 }

@@ -18,6 +18,9 @@ object WhisperLabSeams {
     /** true somente no flavor de laboratório. */
     fun isLab(): Boolean = false
 
+    /** ASW7D §4.2 — produção nunca injeta falha de leitura de bloco. */
+    fun falhaLeituraBloco(index: Int): Boolean = false
+
     /** Chamado no fim do onCreate: só o lab usa para iniciar um roteiro. */
     fun onActivityReady(activity: android.app.Activity) {}
 

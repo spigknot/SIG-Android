@@ -6,17 +6,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * ASW7A §2.1 — preferência do modo prévia: chave nova, default false, texto de
- * ajuda fiel (pausa + teto/Parar/fim) e visibilidade por modelo local Whisper.
+ * ASW7A §2.1 + ADENDOS ASW7D-01/02 — preferência do modo "Streaming emulado":
+ * chave existente, default true, texto de ajuda fiel (pausa + teto/Parar/fim) e
+ * visibilidade por modelo local Whisper.
  */
 class WhisperPreviewModeSettingsTest {
 
     @Test
-    fun chaveNovaComDefaultFalse() {
+    fun chaveNovaComDefaultTrue() {
         assertEquals("live_preview_blocks_enabled", WhisperPreviewModeSettings.KEY)
         assertEquals("whisper", WhisperPreviewModeSettings.PREF_NAME)
-        assertFalse(WhisperPreviewModeSettings.DEFAULT)
-        assertFalse(WhisperPreviewModeSettings.enabled(null))
+        assertTrue(WhisperPreviewModeSettings.DEFAULT)
+        assertTrue(WhisperPreviewModeSettings.enabled(null))
         assertFalse(WhisperPreviewModeSettings.enabled(false))
         assertTrue(WhisperPreviewModeSettings.enabled(true))
     }
@@ -37,6 +38,6 @@ class WhisperPreviewModeSettingsTest {
         }
         assertFalse(WhisperPreviewModeSettings.shouldShow(null))
         assertFalse(WhisperPreviewModeSettings.shouldShow("  "))
-        assertEquals("Ao vivo como prévia", WhisperPreviewModeSettings.LABEL)
+        assertEquals("Streaming emulado", WhisperPreviewModeSettings.LABEL)
     }
 }

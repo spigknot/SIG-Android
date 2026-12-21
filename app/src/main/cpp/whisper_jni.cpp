@@ -3320,3 +3320,78 @@ Java_br_gov_sp_pcsp_whisperlab_LabUtf8Probe_mutf8Back(JNIEnv * env, jobject, jst
     return env->NewStringUTF(out.c_str()); // ASCII puro — sem risco de MUTF-8
 }
 #endif // SIG_WHISPER_DUMP_HOOK
+
+// ASW7D §2 — Silero VAD por janela de 32 ms pelo caminho nativo do whisper.cpp
+// (whisper_vad_detect_speech_no_reset + whisper_vad_probs). O contexto fica
+// num mapa por handle; o estado LSTM é preservado entre chamadas e resetado
+// somente por vadStreamReset/vadStreamOpen. Produção não usa GPU (o mesmo
+// motivo preventivo do filter_with_silero_vad: VAD GPU instável no aparelho).
+static std::mutex g_vad_stream_mutex;
+static std::map<jlong, whisper_vad_context *> g_vad_streams;
+static std::atomic<jlong> g_vad_next_handle(1);
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_br_gov_sp_pcsp_launcher_WhisperNative_vadStreamOpen(
+        JNIEnv * env, jobject, jstring modelPath, jint threads) {
+    if (modelPath == nullptr) return 0;
+    const char * path = env->GetStringUTFChars(modelPath, nullptr);
+    if (path == nullptr) return 0;
+    whisper_vad_context_params params = whisper_vad_default_context_params();
+    params.n_threads = threads > 0 ? threads : 4;
+    params.use_gpu = false;
+    whisper_vad_context * ctx = whisper_vad_init_from_file_with_params(path, params);
+    env->ReleaseStringUTFChars(modelPath, path);
+    if (ctx == nullptr) {
+        LOGE("ASW7D: falha ao abrir Silero VAD");
+        return 0;
+    }
+    const jlong handle = g_vad_next_handle.fetch_add(1);
+    std::lock_guard<std::mutex> lock(g_vad_stream_mutex);
+    g_vad_streams[handle] = ctx;
+    return handle;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_br_gov_sp_pcsp_launcher_WhisperNative_vadStreamFeed(
+        JNIEnv * env, jobject, jlong handle, jfloatArray samples) {
+    if (samples == nullptr) return env->NewFloatArray(0);
+    const jsize n = env->GetArrayLength(samples);
+    if (n <= 0) return env->NewFloatArray(0);
+    std::vector<float> input(static_cast<size_t>(n));
+    env->GetFloatArrayRegion(samples, 0, n, input.data());
+    std::lock_guard<std::mutex> lock(g_vad_stream_mutex);
+    auto it = g_vad_streams.find(handle);
+    if (it == g_vad_streams.end()) return env->NewFloatArray(0);
+    if (!whisper_vad_detect_speech_no_reset(it->second, input.data(), static_cast<int>(n))) {
+        return env->NewFloatArray(0);
+    }
+    const int nprobs = whisper_vad_n_probs(it->second);
+    float * probs = whisper_vad_probs(it->second);
+    if (nprobs <= 0 || probs == nullptr) return env->NewFloatArray(0);
+    jfloatArray out = env->NewFloatArray(nprobs);
+    if (out != nullptr) env->SetFloatArrayRegion(out, 0, nprobs, probs);
+    return out;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_br_gov_sp_pcsp_launcher_WhisperNative_vadStreamReset(
+        JNIEnv *, jobject, jlong handle) {
+    std::lock_guard<std::mutex> lock(g_vad_stream_mutex);
+    auto it = g_vad_streams.find(handle);
+    if (it != g_vad_streams.end()) whisper_vad_reset_state(it->second);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_br_gov_sp_pcsp_launcher_WhisperNative_vadStreamClose(
+        JNIEnv *, jobject, jlong handle) {
+    whisper_vad_context * ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_vad_stream_mutex);
+        auto it = g_vad_streams.find(handle);
+        if (it != g_vad_streams.end()) {
+            ctx = it->second;
+            g_vad_streams.erase(it);
+        }
+    }
+    if (ctx != nullptr) whisper_vad_free(ctx);
+}

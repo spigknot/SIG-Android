@@ -152,6 +152,20 @@ object LiveTranscriptRenderer {
     }
 
     /**
+     * ASW7D §3 — mudança **só de estilo** (mesmo texto e mesmo committedEnd,
+     * mas fronteiras do trecho provisório diferentes) conta como atualização da
+     * tela no modo "Streaming emulado". Fora desse modo o caminho antigo não
+     * muda: quem chama passa `styleChanged=false` (default).
+     */
+    fun styleChangeOnly(previous: LiveRenderedTranscript?, next: LiveRenderedTranscript): Boolean {
+        if (previous == null) return false
+        if (previous.fullText != next.fullText) return false
+        return previous.committedEndOffset != next.committedEndOffset ||
+            previous.revisableStartOffset != next.revisableStartOffset ||
+            previous.revisableEndOffset != next.revisableEndOffset
+    }
+
+    /**
      * Auto-scroll só quando o usuário já está no rodapé e não está tocando.
      *
      * `false` se `userTouching`; `true` se o conteúdo cabe na tela ou

@@ -329,6 +329,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     /** R8/D (integridade) — último texto publicado na UI pelo caminho ao vivo
      * (commit/repair/terminal/incremental); base da promoção sem setText cego. */
     @Volatile private var liveLastPublishedText: String? = null
+    /** ASW7D §3 — último estilo publicado no modo "Streaming emulado" (para
+     * reconhecer mudança só de fronteira provisória como atualização). */
+    @Volatile private var liveLastPreviewStyle: LiveTranscriptRenderer.LiveRenderedTranscript? = null
     /** R04/Frente C — fronteira `COMMITTED` exibida (`[0, offset)` jamais
      * reescrita pelo sufixo; zerada por geração/limpeza/cancel). */
     @Volatile private var liveLastCommittedEndOffset: Int = 0
@@ -362,11 +365,16 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     /** R03/Frente C — decode ORT já preparado, reutilizado pela prévia sem
      * recarregar modelo e sem trocar hardware (`null` = rota CPP). */
     @Volatile private var liveOrtDecodeForPreview: ((ByteArray, () -> Boolean) -> LiveChunkResult)? = null
-    /** ASW7A §2.1 — checkbox "Ao vivo como prévia" e seção de ajuda. */
+    /** ASW7A §2.1 + ADENDO ASW7D-01/02 — checkbox "Streaming emulado" e ajuda. */
     private lateinit var livePreviewBlocksSection: View
     private lateinit var checkboxLivePreviewBlocks: CheckBox
     /** ASW7A — modo desta sessão ao vivo (capturado no início do job). */
     @Volatile private var livePreviewBlocksMode: Boolean = false
+    /** ADENDO ASW7D-01 §2.2 — decisão "Streaming emulado" desta sessão (recibo). */
+    @Volatile private var streamingEmuladoPedido: Boolean = false
+    @Volatile private var streamingEmuladoLiberado: Boolean = false
+    @Volatile private var streamingEmuladoBloqueadoPelaRota: Boolean = false
+    @Volatile private var streamingEmuladoMotivo: String = ""
     /** ASW7A — sessão pura da trilha final (blocos) do job em curso. */
     @Volatile private var livePreviewBlocksSession: br.gov.sp.pcsp.launcher.PreviewBlockSession? = null
     /** ASW7A — fim lógico congelado no clique do Parar (`LiveStopResult.finalAudioEndSample`). */
@@ -541,14 +549,15 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         checkboxLivePreviewBlocks = findViewById(R.id.checkbox_live_preview_blocks)
         checkboxLivePreviewBlocks.text = WhisperPreviewModeSettings.LABEL
         findViewById<TextView>(R.id.live_preview_blocks_help).text = WhisperPreviewModeSettings.HELP
-        checkboxLivePreviewBlocks.isChecked = WhisperPreviewModeSettings.enabled(
-            if (selectorPrefs.contains(WhisperPreviewModeSettings.KEY)) {
-                selectorPrefs.getBoolean(WhisperPreviewModeSettings.KEY, WhisperPreviewModeSettings.DEFAULT)
-            } else null
-        )
+        val streamingEmuladoPrefs = streamingEmuladoPref()
+        checkboxLivePreviewBlocks.isChecked = streamingEmuladoPrefs.current()
         checkboxLivePreviewBlocks.setOnCheckedChangeListener { _, checked ->
-            selectorPrefs.edit().putBoolean(WhisperPreviewModeSettings.KEY, checked).apply()
+            streamingEmuladoPrefs.userToggled(checked)
         }
+        val streamingEmuladoHelpButton =
+            findViewById<TextView>(R.id.button_streaming_emulado_help)
+        streamingEmuladoHelpButton.contentDescription = StreamingEmuladoHelp.CONTENT_DESCRIPTION
+        streamingEmuladoHelpButton.setOnClickListener { showStreamingEmuladoHelp() }
 
         buttonEngine = findViewById(R.id.button_engine)
         buttonThreads = findViewById(R.id.button_threads)
@@ -1923,22 +1932,43 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         return PreviewBlockRouteAdmission.decideForSelection(modelLabel, ort, hardwareLabel)
     }
 
+    /** ADENDO ASW7D-01/02 — preferência lembrada em `SharedPreferences("whisper")`. */
+    private fun streamingEmuladoPref(): StreamingEmuladoPreference.Store =
+        StreamingEmuladoPreference.Store(
+            hasStored = { selectorPrefs.contains(WhisperPreviewModeSettings.KEY) },
+            readStored = {
+                selectorPrefs.getBoolean(
+                    WhisperPreviewModeSettings.KEY, WhisperPreviewModeSettings.DEFAULT,
+                )
+            },
+            writeStored = { value ->
+                selectorPrefs.edit().putBoolean(WhisperPreviewModeSettings.KEY, value).apply()
+            },
+        )
+
+    /** ADENDO ASW7D-02 §2.2 — botão "?" no padrão existente (diálogo com OK). */
+    private fun showStreamingEmuladoHelp() {
+        AlertDialog.Builder(this)
+            .setTitle(StreamingEmuladoHelp.TITLE)
+            .setMessage(StreamingEmuladoHelp.text(previewBlocksAdmission()))
+            .setPositiveButton("OK", null)
+            .show()
+    }
+
     /**
-     * ASW7A §2.1 + ASW7A2 §2.2 — a checkbox "Ao vivo como prévia" só aparece
-     * com um Whisper LOCAL selecionado e só fica habilitada quando a admissão
-     * por rota diz DISPONÍVEL (custo de bloco medido e dentro do critério); o
-     * motivo vai no mesmo TextView de ajuda (ADENDO ASW7A2-01 §2: nenhuma view
-     * nem preferência nova nesta tela de bancada).
+     * ASW7A §2.1 + ASW7A2 §2.2 + ADENDOS ASW7D-01/02 — a checkbox "Streaming
+     * emulado" só aparece com um Whisper LOCAL selecionado e só fica habilitada
+     * quando a admissão por rota diz DISPONÍVEL (custo de bloco medido e dentro
+     * do critério); o motivo vai no mesmo TextView de ajuda e o "?" abre o texto
+     * completo. A checkbox desabilitada por rota NÃO altera a preferência
+     * gravada (a escolha é lembrada e volta a valer em rota disponível).
      */
     private fun refreshPreviewBlocksSection() {
         if (!::livePreviewBlocksSection.isInitialized || !::checkboxLivePreviewBlocks.isInitialized) return
         val label = selectedModel?.label
         val show = WhisperPreviewModeSettings.shouldShow(label)
         livePreviewBlocksSection.visibility = if (show) View.VISIBLE else View.GONE
-        val stored = if (selectorPrefs.contains(WhisperPreviewModeSettings.KEY)) {
-            selectorPrefs.getBoolean(WhisperPreviewModeSettings.KEY, WhisperPreviewModeSettings.DEFAULT)
-        } else null
-        val checked = WhisperPreviewModeSettings.enabled(stored)
+        val checked = streamingEmuladoPref().current()
         if (checkboxLivePreviewBlocks.isChecked != checked) checkboxLivePreviewBlocks.isChecked = checked
         val admission = previewBlocksAdmission(label)
         val controlsEnabled = !isBusy && !whiteRecordingActive && !whiteRecordingFinishing && !liveMicActive &&
@@ -4956,6 +4986,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         liveOrtPartialText = null
         liveLastCommittedEndOffset = 0
         liveLastPublishedText = null
+        liveLastPreviewStyle = null
         liveTranscriptText.setText("")
         // A limpeza REAL: sessão invalidada, ações escondidas e resumo apagado.
         clearOutput()
@@ -5416,12 +5447,40 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     private fun applyLivePatch(
         next: LiveTranscriptRenderer.LiveRenderedTranscript,
         forceFullReplace: Boolean,
+        styleOnlyChange: Boolean = false,
     ): Boolean {
         val currentText = liveTranscriptText.text?.toString().orEmpty()
         val patch = LiveTranscriptRenderer.computePatch(
             currentText, liveLastCommittedEndOffset, next, forceFullReplace
         )
-        if (patch is LiveTranscriptRenderer.LiveEditPatch.NoOp) return false
+        if (patch is LiveTranscriptRenderer.LiveEditPatch.NoOp) {
+            if (!styleOnlyChange) return false
+            // ASW7D §3 — mesma palavra, fronteira provisória diferente: a
+            // mudança só de estilo conta como atualização. Reaplica os spans no
+            // texto atual sem trocar o conteúdo.
+            val editable = liveTranscriptText.text
+            for (s in editable.getSpans(0, editable.length, ForegroundColorSpan::class.java)) {
+                editable.removeSpan(s)
+            }
+            for (s in editable.getSpans(0, editable.length, StyleSpan::class.java)) {
+                editable.removeSpan(s)
+            }
+            val rs = next.revisableStartOffset.coerceIn(0, editable.length)
+            val re = next.revisableEndOffset.coerceIn(0, editable.length)
+            if (re > rs) {
+                editable.setSpan(
+                    ForegroundColorSpan(0x88B8F7FF.toInt()), rs, re,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                editable.setSpan(
+                    StyleSpan(Typeface.ITALIC), rs, re,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            liveLastCommittedEndOffset = next.committedEndOffset
+            liveLastPublishedText = next.fullText
+            return true
+        }
         val autoScroll = computeLiveShouldAutoScroll()
         when (patch) {
             is LiveTranscriptRenderer.LiveEditPatch.ReplaceSuffix -> {
@@ -6326,6 +6385,10 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         if (whiteRecordingActive || whiteRecordingFinishing || liveMicActive || liveMicStopping || isBusy || isTranscribing || !microfoneCompativel(aoVivo = true)) return
         // ASW7A — o modo é por job; nada do job anterior atravessa a preparação.
         livePreviewBlocksMode = false
+        streamingEmuladoPedido = false
+        streamingEmuladoLiberado = false
+        streamingEmuladoBloqueadoPelaRota = false
+        streamingEmuladoMotivo = ""
         livePreviewBlocksSession = null
         livePreviewBlocksStopEndSample = -1L
         livePreviewBlocksStopRemainingMs = 0.0
@@ -6503,20 +6566,23 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 }
                 terminalSinkAtual = sinkDoJob
                 val admissaoPrevia = previewBlocksAdmission(model.label)
-                val previewBlocksMode = WhisperPreviewModeSettings.shouldShow(model.label) &&
-                    WhisperPreviewModeSettings.enabled(
-                        if (selectorPrefs.contains(WhisperPreviewModeSettings.KEY)) {
-                            selectorPrefs.getBoolean(WhisperPreviewModeSettings.KEY, WhisperPreviewModeSettings.DEFAULT)
-                        } else null
-                    ) &&
-                    admissaoPrevia.available
-                if (!admissaoPrevia.available && WhisperPreviewModeSettings.enabled(
-                        if (selectorPrefs.contains(WhisperPreviewModeSettings.KEY)) {
-                            selectorPrefs.getBoolean(WhisperPreviewModeSettings.KEY, WhisperPreviewModeSettings.DEFAULT)
-                        } else null
+                val preferenciaGravada = if (selectorPrefs.contains(WhisperPreviewModeSettings.KEY)) {
+                    selectorPrefs.getBoolean(WhisperPreviewModeSettings.KEY, WhisperPreviewModeSettings.DEFAULT)
+                } else null
+                val decisaoStreaming = StreamingEmuladoDecision.decidir(
+                    preferenciaGravada, model.label, admissaoPrevia,
+                )
+                val previewBlocksMode = decisaoStreaming.liberado
+                streamingEmuladoPedido = decisaoStreaming.pedido
+                streamingEmuladoLiberado = decisaoStreaming.liberado
+                streamingEmuladoBloqueadoPelaRota = decisaoStreaming.bloqueadoPelaRota
+                streamingEmuladoMotivo = decisaoStreaming.motivo
+                if (decisaoStreaming.bloqueadoPelaRota) {
+                    Log.i(
+                        TAG,
+                        "ASW7D: Streaming emulado pedido e bloqueado pela admissão por rota: " +
+                            decisaoStreaming.motivo,
                     )
-                ) {
-                    Log.i(TAG, "ASW7A2: modo prévia bloqueado pela admissão por rota: ${admissaoPrevia.displayText()}")
                 }
                 livePreviewBlocksMode = previewBlocksMode
                 liveMicThread = Thread {
@@ -7221,6 +7287,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         liveFirstIncrementalMs = -1L
         liveIncrementalShown = false
         liveLastPublishedText = null
+        liveLastPreviewStyle = null
         // R04/Frente C — fronteira COMMITTED por geração (worker confirma o
         // reset da UI; idempotente).
         liveLastCommittedEndOffset = 0
@@ -8155,17 +8222,34 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         // ASW7A §2 — trilha final em blocos (modo "ao vivo como prévia"). A prévia
         // continua sendo o contrato ASW-LA2; o texto dos blocos fica em trilha
         // separada e nunca é publicado no committer/COMMITTED da prévia.
+        val previewSpeechRule = PreviewSpeechRuleSettings.SELECTED
+        val previewSileroVad: br.gov.sp.pcsp.launcher.livestream.PreviewSileroVad? =
+            if (PreviewSpeechRuleSettings.usesSilero(previewSpeechRule)) {
+                val model = runCatching { NativeDependencyManager.sileroModelFile(this) }.getOrNull()
+                if (model != null && model.isFile) {
+                    WhisperSileroVadStream.open(model.absolutePath, threads = 4)
+                } else {
+                    Log.w(TAG, "ASW7D: modelo Silero ausente; regra efetiva cai para o limiar relativo")
+                    null
+                }
+            } else null
         val previewBlocks: br.gov.sp.pcsp.launcher.PreviewBlockSession? = if (previewBlocksMode) {
             runCatching {
                 br.gov.sp.pcsp.launcher.PreviewBlockSession(
                     cacheDir = cacheDir,
                     sessionId = "gen${sessionGeneration}-${System.currentTimeMillis()}",
+                    speechRule = previewSpeechRule,
+                    sileroVad = previewSileroVad,
                 )
             }.getOrElse { t ->
+                runCatching { previewSileroVad?.close() }
                 Log.w(TAG, "ASW7A: não foi possível abrir a sessão de blocos: ${t.message}")
                 null
             }
-        } else null
+        } else {
+            runCatching { previewSileroVad?.close() }
+            null
+        }
         livePreviewBlocksSession = previewBlocks
         livePreviewBlocksStopEndSample = -1L
         livePreviewBlocksStopRemainingMs = 0.0
@@ -8621,9 +8705,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     for (i in tracesAntes until sessao.traces.size) registrarReciboPassada(sessao.traces[i])
                     if (outcome?.applied == true) {
                         liveDecodeWindowsCount += 1
-                        if (previewBlocks != null) {
-                            publishPreviewBlocksText(sessionGeneration, previewBlocks, sessao)
-                        } else {
+                        if (previewBlocks == null) {
                             publishLiveStreamText(sessionGeneration, sessao)
                         }
                         liveEvent(
@@ -8638,6 +8720,13 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                                 "\"provisional_chars\":${sessao.provisionalText().length}," +
                                 "\"reused_inflight\":${outcome.reusedInflight}"
                         )
+                    }
+                    // ASW7D §3 — no modo "Streaming emulado" a cauda provisória
+                    // de CADA passada é publicada (inclusive k_commit=0 e mesmo
+                    // quando a passada não foi aplicada); a mudança só de estilo
+                    // também conta (ver publishPreviewBlocksText).
+                    if (previewBlocks != null) {
+                        publishPreviewBlocksText(sessionGeneration, previewBlocks, sessao)
                     }
                     if (previaDaGuarda != null && previewBlocks != null) {
                         previewLagGuard.notePreviewTurn()
@@ -8752,7 +8841,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         )
         liveResumoPublicado = true
         liveRecusaTextoFinal = if (previewBlocks != null) {
-            "Ao vivo como prévia — terminal ${terminal.wire} (trilha final em blocos)"
+            "Streaming emulado — terminal ${terminal.wire} (trilha final em blocos)"
         } else {
             "Ao vivo — terminal ${terminal.wire} (contrato ASW4B)"
         }
@@ -8776,7 +8865,8 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             liveEvent(
                 "live_preview_blocks_terminal",
                 sessionGeneration,
-                fields = "\"terminal\":\"${terminal.wire}\",\"blocos\":${pb.track.blocks.size}," +
+                fields = "\"terminal\":\"${terminal.wire}\",\"regra_fala\":\"${pb.rule.name}\"," +
+                    "\"blocos\":${pb.track.blocks.size}," +
                     "\"parciais\":$parcial,\"t1_ms\":$t1Ms," +
                     "\"fase_previa\":\"${terminalPrevioContrato.wire}\"," +
                     "\"fila_max\":${pb.agenda.maxPendingQueue}," +
@@ -8813,6 +8903,10 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             "live_stream_terminal",
             sessionGeneration,
             fields = "\"terminal\":\"${terminal.wire}\",\"terminal_count\":${receipt.terminalCount}," +
+                "\"streaming_emulado_pedido\":$streamingEmuladoPedido," +
+                "\"streaming_emulado_liberado\":$streamingEmuladoLiberado," +
+                "\"streaming_emulado_bloqueado_pela_rota\":$streamingEmuladoBloqueadoPelaRota," +
+                "\"streaming_emulado_motivo\":\"${jsonEscape(streamingEmuladoMotivo)}\"," +
                 "\"committed_words\":${receipt.committedWords},\"forced_words\":${receipt.forcedWords}," +
                 "\"unresolved\":${receipt.unresolvedDropped},\"loop_held\":${receipt.loopHeld}," +
                 "\"presence_held\":${receipt.presenceHeld},\"ceiling_separated\":${receipt.ceilingSeparated}," +
@@ -9031,7 +9125,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     ): PreviewBlockDecode {
         val t0 = SystemClock.elapsedRealtime()
         val pcm = try {
-            readBlockPcm(sessao, fromSample, toSample, padSamples)
+            readBlockPcm(sessao, fromSample, toSample, padSamples, block.index)
         } catch (io: java.io.IOException) {
             return PreviewBlockDecode(
                 PreviewBlockDecodeKind.IO_FAILED, error = io.message ?: io.javaClass.simpleName,
@@ -9108,7 +9202,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     ): PreviewBlockDecode {
         val t0 = SystemClock.elapsedRealtime()
         val pcm = try {
-            readBlockPcm(sessao, fromSample, toSample, padSamples)
+            readBlockPcm(sessao, fromSample, toSample, padSamples, block.index)
         } catch (io: java.io.IOException) {
             return PreviewBlockDecode(
                 PreviewBlockDecodeKind.IO_FAILED, error = io.message ?: io.javaClass.simpleName,
@@ -9181,7 +9275,13 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         fromSample: Long,
         toSample: Long,
         padSamples: Long,
+        blockIndex: Int = -1,
     ): ByteArray {
+        // ASW7D §4.2 — seam de falha de I/O SÓ do bloco (lab): a falha é
+        // injetada antes de ler o buffer/spool da fonte, que fica intacto.
+        if (blockIndex >= 0 && WhisperLabSeams.falhaLeituraBloco(blockIndex)) {
+            throw java.io.IOException("falha de I/O injetada no bloco $blockIndex (lab)")
+        }
         val leitura = sessao.readWindowPcmDetailed(fromSample, toSample, padSamples)
         if (!br.gov.sp.pcsp.launcher.livestream.LivePcmWindowGate.usable(leitura)) {
             throw java.io.IOException(
@@ -9224,9 +9324,13 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 revisableStartOffset = composed.provisionalStartOffset,
                 revisableEndOffset = composed.provisionalEndOffset,
             )
-            val ok = applyLivePatch(next, forceFullReplace = false)
+            val ok = applyLivePatch(
+                next, forceFullReplace = false,
+                styleOnlyChange = LiveTranscriptRenderer.styleChangeOnly(liveLastPreviewStyle, next),
+            )
             if (ok) {
                 liveLastPublishedText = composed.fullText
+                liveLastPreviewStyle = next
                 pb.agenda.noteScreenUpdate()
                 runCatching { liveCoveredAudioMs = sessao.capturedSamples() / 16L }
             }

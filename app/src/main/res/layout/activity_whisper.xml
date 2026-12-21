@@ -194,14 +194,36 @@
                 android:orientation="vertical"
                 android:visibility="gone">
 
-                <CheckBox
-                    android:id="@+id/checkbox_live_preview_blocks"
-                    android:layout_width="wrap_content"
+                <LinearLayout
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:buttonTint="#FF5EDAF2"
-                    android:text="Ao vivo como prévia"
-                    android:textColor="#FFFFFFFF"
-                    android:textSize="12sp" />
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <CheckBox
+                        android:id="@+id/checkbox_live_preview_blocks"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:buttonTint="#FF5EDAF2"
+                        android:text="Streaming emulado"
+                        android:textColor="#FFFFFFFF"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/button_streaming_emulado_help"
+                        android:layout_width="28dp"
+                        android:layout_height="28dp"
+                        android:layout_marginStart="6dp"
+                        android:clickable="true"
+                        android:contentDescription="Ajuda: Streaming emulado"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="?"
+                        android:textColor="#FF80DEEA"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
 
                 <TextView
                     android:id="@+id/live_preview_blocks_help"

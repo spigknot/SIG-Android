@@ -29,16 +29,58 @@ object Asw6bLabColeta {
     const val TAG = "SigAsw6b"
 
     /** Configuração da rodada (extras opcionais do cenário de lab). */
-    data class Opcoes(
+    internal data class Opcoes(
         val restPollMs: Long = 15_000L,
         val restMaxMs: Long = 600_000L,
         val minRestMs: Long = 120_000L,
         val headroomTol: Double = 0.02,
         val skinMaxC: Double = 36.0,
         val threads: Int = WhisperOrtSession.DEFAULT_THREADS,
+        // ASW7D §4.1 — seleção explícita por extra; os defaults repetem
+        // Large V3 Turbo × ORT × NPU (comportamento byte a byte anterior).
+        val model: String = WhisperOrtModelCatalog.MODEL,
+        val route: String = ROUTE_ORT,
+        val hardware: WhisperSelectors.Hardware = WhisperSelectors.Hardware.NPU,
     )
 
-    data class Resultado(
+    const val ROUTE_ORT: String = "ort"
+
+    /** Seleção resolvida de modelo/rota/hardware para a coleta. */
+    internal data class Selecao(
+        val model: String,
+        val route: String,
+        val hardware: WhisperSelectors.Hardware,
+    )
+
+    /**
+     * ASW7D §4.1 — resolve os extras `model`, `route` e `hardware` da bancada.
+     * Ausentes/vazios = default (Turbo × ORT × NPU). Modelo desconhecido, rota
+     * fora de `ort` ou hardware inválido devolvem erro EXPLÍCITO — nunca troca
+     * silenciosa de rota/modelo.
+     */
+    internal fun selecaoDeExtras(
+        modelExtra: String?,
+        routeExtra: String?,
+        hardwareExtra: String?,
+    ): Pair<Selecao?, String?> {
+        val model = if (modelExtra.isNullOrBlank()) {
+            WhisperOrtModelCatalog.MODEL
+        } else {
+            WhisperOrtModelCatalog.modeloParaPedido(modelExtra.trim())
+                ?: return null to "modelo_invalido:$modelExtra"
+        }
+        val route = if (routeExtra.isNullOrBlank()) ROUTE_ORT else routeExtra.trim().lowercase()
+        if (route != ROUTE_ORT) return null to "rota_nao_suportada_na_coleta:$route"
+        val hardware = if (hardwareExtra.isNullOrBlank()) {
+            WhisperSelectors.Hardware.NPU
+        } else {
+            WhisperSelectors.Hardware.fromPreference(hardwareExtra.trim().uppercase())
+                ?: return null to "hardware_invalido:$hardwareExtra"
+        }
+        return Selecao(model, route, hardware) to null
+    }
+
+    internal data class Resultado(
         val ok: Boolean,
         val motivo: String?,
         val decoded: Int,
@@ -51,15 +93,15 @@ object Asw6bLabColeta {
         val skinFinal: Double?,
     )
 
-    private fun selecao(opts: Opcoes): WhisperOrtRoute.LiveSelection = WhisperOrtRoute.LiveSelection(
-        model = WhisperOrtModelCatalog.MODEL,
+    internal fun selecao(opts: Opcoes): WhisperOrtRoute.LiveSelection = WhisperOrtRoute.LiveSelection(
+        model = opts.model,
         language = "pt",
-        hardware = WhisperSelectors.Hardware.NPU,
+        hardware = opts.hardware,
         threads = opts.threads,
     )
 
     /** Traduz `LiveChunkResult` → recibo do instrumento, com custo de parede e térmica. */
-    class DeviceDecoder(private val context: Context, private val opts: Opcoes) : Asw6bDecoder {
+    internal class DeviceDecoder(private val context: Context, private val opts: Opcoes) : Asw6bDecoder {
         private var vivo: ((ByteArray, () -> Boolean) -> LiveChunkResult)? = null
         private var arquivo: ((ByteArray, () -> Boolean) -> LiveChunkResult)? = null
         private val rotaVivo = java.util.concurrent.atomic.AtomicReference<String?>(null)
@@ -222,7 +264,7 @@ object Asw6bLabColeta {
      * Executa a coleta inteira: confere o SHA do PCM, prepara os decoders dos
      * caminhos presentes, roda os lotes com descanso e registra o resultado.
      */
-    fun executar(
+    internal fun executar(
         context: Context,
         manifestFile: File,
         pcmFile: File,

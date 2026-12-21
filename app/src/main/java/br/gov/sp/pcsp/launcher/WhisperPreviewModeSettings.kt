@@ -1,7 +1,9 @@
 package br.gov.sp.pcsp.launcher
 
 /**
- * ASW7A §2.1 — preferência e texto do modo "ao vivo como prévia".
+ * ASW7A §2.1 + ADENDO ASW7D-01 §1/§2 — preferência e texto do modo
+ * **"Streaming emulado"** (nome anterior, "Ao vivo como prévia", saiu da
+ * interface).
  *
  * A tela que escolhe o modelo de streaming local é a **WhisperActivity**
  * (`button_model` → `showModelMenu`): ela lista os modelos Whisper locais
@@ -13,14 +15,18 @@ package br.gov.sp.pcsp.launcher
  * ao lado do seletor do modelo local do microfone vermelho, e aparece quando há
  * um modelo Whisper local selecionado (qualquer um dos quatro, em qualquer rota).
  *
- * Chave nova em `SharedPreferences("whisper")`, default **false** (comportamento
- * atual intacto quando desmarcada).
+ * Chave em `SharedPreferences("whisper")`, **default true** (ADENDO 01 §2.1):
+ * marcado por padrão só **liga o modo** quando a admissão por rota disser
+ * DISPONIVEL; rota indisponível/NAO_MEDIDO mantém a checkbox desabilitada com o
+ * motivo e a sessão roda o ao vivo atual, sem troca silenciosa de rota. A
+ * preferência gravada vence o default (quem desmarcou continua desmarcado) e a
+ * checkbox desabilitada por rota não apaga a escolha.
  */
 object WhisperPreviewModeSettings {
     const val PREF_NAME: String = "whisper"
     const val KEY: String = "live_preview_blocks_enabled"
-    const val DEFAULT: Boolean = false
-    const val LABEL: String = "Ao vivo como prévia"
+    const val DEFAULT: Boolean = true
+    const val LABEL: String = "Streaming emulado"
 
     /**
      * Texto pedido na decisão, com a única qualificação necessária para ser
@@ -31,7 +37,7 @@ object WhisperPreviewModeSettings {
         "a tela mostra a fala como prévia; o texto final de cada trecho chega na pausa seguinte " +
             "(ou no teto de 20 s, no Parar e no fim do áudio)"
 
-    /** Valor persistido: ausente = default de fábrica (false). */
+    /** Valor persistido: ausente = default de fábrica (true, ADENDO 01 §2.1). */
     fun enabled(stored: Boolean?): Boolean = stored ?: DEFAULT
 
     /**

@@ -14,6 +14,14 @@ object WhisperLabSeams {
 
     fun isLab(): Boolean = WhisperLabDrive.active
 
+    /**
+     * ASW7D §4.2 — falha de I/O injetada só na leitura de UM bloco do modo
+     * prévia (lab): consome a tentativa no [WhisperLabDrive] e NUNCA toca no
+     * spool/buffer da fonte. No APK normal é sempre `false`.
+     */
+    fun falhaLeituraBloco(index: Int): Boolean =
+        WhisperLabDrive.active && WhisperLabDrive.falharLeituraBloco(index)
+
     fun onActivityReady(activity: android.app.Activity) {
         WhisperLabDrive.install(activity)
     }

@@ -7,8 +7,10 @@ import br.gov.sp.pcsp.launcher.livestream.PreviewBlockFinalTrack
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRecord
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSegmenter
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockState
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechRule
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockStopPolicy
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockWindow
+import br.gov.sp.pcsp.launcher.livestream.PreviewSileroVad
 import br.gov.sp.pcsp.launcher.livestream.PreviewStopPlan
 import java.io.Closeable
 import java.io.File
@@ -41,10 +43,34 @@ class PreviewBlockSession(
     sessionId: String,
     nowMs: () -> Long = { System.currentTimeMillis() },
     private val tailPadSamples: Long = 300L * 16L,
+    speechRule: PreviewBlockSpeechRule = PreviewBlockSpeechRule.ASW7A2_LEGACY,
+    private val sileroVad: PreviewSileroVad? = null,
 ) : Closeable {
 
     private val lock = Any()
-    val segmenter: PreviewBlockSegmenter = PreviewBlockSegmenter()
+
+    /**
+     * Regra efetiva da sessão. Se a regra pedida usa Silero e o adaptador não
+     * veio (modelo ausente/falha nativa), cai para o limiar relativo ao ruído
+     * (a) — nunca aceita tudo como fala — e isso fica observável em [rule].
+     */
+    val rule: PreviewBlockSpeechRule = when {
+        (speechRule == PreviewBlockSpeechRule.SILERO_VAD ||
+            speechRule == PreviewBlockSpeechRule.SILERO_GATE_NOISE_PAUSE) && sileroVad == null ->
+            PreviewBlockSpeechRule.NOISE_RELATIVE
+        else -> speechRule
+    }
+
+    val segmenter: PreviewBlockSegmenter = PreviewBlockSegmenter(
+        minPauseSamples = if (rule == PreviewBlockSpeechRule.ASW7A2_LEGACY) {
+            PreviewBlockSegmenter.MIN_PAUSE_MS * 16L
+        } else {
+            PreviewBlockSegmenter.MIN_PAUSE_MS_ASW7D * 16L
+        },
+        rule = rule,
+        sileroProb = sileroVad?.let { vad -> { window: Long -> vad.probability(window) } },
+        startGate = rule != PreviewBlockSpeechRule.ASW7A2_LEGACY,
+    )
     val track: PreviewBlockFinalTrack = PreviewBlockFinalTrack(tailPadSamples)
     val agenda: PreviewBlockAgenda = PreviewBlockAgenda(nowMs)
     val audio: WhisperSessionAudio = WhisperSessionAudio.open(cacheDir, sessionId)
@@ -71,6 +97,9 @@ class PreviewBlockSession(
             // segue com o MESMO PCM entregue ao segmentador.
             audioError = t.message ?: t.javaClass.simpleName
         }
+        // ASW7D §2 — o Silero consome o MESMO PCM antes do segmentador; as
+        // probabilidades ficam indexadas por janela de 32 ms.
+        runCatching { sileroVad?.accept(bytes, 0, length) }
         val closed = segmenter.feed(bytes, 0, length)
         for (b in closed) track.addClosed(b)
         true
@@ -214,6 +243,7 @@ class PreviewBlockSession(
         synchronized(lock) {
             stopped = true
             runCatching { audio.close() }
+            runCatching { sileroVad?.close() }
         }
     }
 }
