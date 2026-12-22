@@ -19,10 +19,12 @@ import java.io.File
 import java.util.concurrent.LinkedBlockingDeque
 
 /**
- * ASW7A §2.2-§2.7 + ASW7A2 §2.1/§2.3/§2.4 + ASW7E §2.1 — sessão PURE do modo
- * "Streaming emulado": liga o [PreviewBlockSegmenter] à [PreviewBlockFinalTrack],
- * à [PreviewBlockAgenda] (motor único) e ao [WhisperSessionAudio] (WAV
- * incremental da sessão).
+ * ASW7A §2.2-§2.7 + ASW7A2 §2.1/§2.3/§2.4 + ASW7E §2.1 + ASW7E3 §2.1/§2.2 —
+ * sessão PURE do modo "Streaming emulado": liga o [PreviewBlockSegmenter] à
+ * [PreviewBlockFinalTrack], à [PreviewBlockAgenda] (motor único) e ao
+ * [WhisperSessionAudio] (WAV incremental da sessão). A ASW7E3 acrescenta o
+ * início do bloco aberto ([openBlockStartSample]) e o relógio/quadros de fala
+ * do segmentador para a prévia do bloco aberto e para a medida da tela.
  *
  * A captura entrega PCM16LE par a [onCapturePcm] (thread do leitor); o worker da
  * sessão consome blocos com [nextPending]/[completeDecode] e NUNCA pede prévia
@@ -66,8 +68,16 @@ class PreviewBlockSession(
         rule = rule,
     )
     val track: PreviewBlockFinalTrack = PreviewBlockFinalTrack(tailPadSamples)
-    val agenda: PreviewBlockAgenda = PreviewBlockAgenda(nowMs)
+    val agenda: PreviewBlockAgenda = PreviewBlockAgenda(
+        nowMs,
+        speechMs = { segmenter.speechMsConsumed },
+    )
     val audio: WhisperSessionAudio = WhisperSessionAudio.open(cacheDir, sessionId)
+
+    init {
+        // ASW7E3 §2.2 — a tela nasce vazia; o primeiro texto já mede desde aqui.
+        agenda.noteScreenStart()
+    }
 
     /** Porta silenciosa só existe na regra efetiva e quando o chamador a fornece. */
     private val gateActive: Boolean =
@@ -134,6 +144,24 @@ class PreviewBlockSession(
 
     /** Amostras já entregues ao segmentador pelo chamador da captura. */
     fun samplesConsumed(): Long = synchronized(lock) { segmenter.samplesConsumed }
+
+    /**
+     * ASW7E3 §2.1 — início do bloco ABERTO: fim lógico do último bloco fechado
+     * (o segmentador fecha e adiciona na trilha na mesma chamada de captura).
+     */
+    fun openBlockStartSample(): Long = synchronized(lock) { track.endSampleLogical }
+
+    /**
+     * ASW7E3 §2.1 — quadros de fala (20 ms) no trecho `[wsSample, weSample)`.
+     * A prévia do bloco aberto usa isto para (a) não decodificar silêncio e
+     * (b) reconhecer passada vazia COM fala no trecho como passada ruim.
+     */
+    fun speechFramesIn(wsSample: Long, weSample: Long): Int = synchronized(lock) {
+        segmenter.speechFramesIn(wsSample, weSample)
+    }
+
+    /** ASW7E3 §2.2 — relógio de fala consumido pelo segmentador (ms). */
+    fun speechMsConsumed(): Long = synchronized(lock) { segmenter.speechMsConsumed }
 
     /** Fim lógico do último bloco da trilha final. */
     fun effectiveEnd(): Long = synchronized(lock) { track.endSampleLogical }
@@ -410,6 +438,7 @@ class PreviewBlockSession(
             true
         }
         if (firstClose) {
+            agenda.finishScreen()
             synchronized(gateLock) {
                 gateClosed = true
                 gateQueue.clear()

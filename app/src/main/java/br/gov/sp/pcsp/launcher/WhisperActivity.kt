@@ -8546,7 +8546,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         // ASW7A2 §2.3 — guarda de atraso (alterna bloco e prévia; limita o
         // turno em rota forçada) e métricas para o recibo.
         val previewLagGuard = PreviewBlockLagGuard()
-        var previewTextoT1 = ""
+        var previewBlocksEngine: br.gov.sp.pcsp.launcher.livestream.PreviewBlockOpenPreview? = null
 
         var previewOrchestrator: br.gov.sp.pcsp.launcher.livestream.PreviewBlockOrchestrator? = null
         try {
@@ -8583,6 +8583,16 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                         }
                     }
                 }
+                // ASW7E3 §2.1 — prévia própria do Streaming emulado: janela do
+                // bloco aberto, sem confirmação; captura/leitura/Parar/governador
+                // continuam no LiveStreamSession abaixo.
+                val previewEngine = br.gov.sp.pcsp.launcher.livestream.PreviewBlockOpenPreview(
+                    session = pb,
+                    capture = sessao,
+                    cadenceStepMs = { sessao.previewStepMs() },
+                    clockMs = { SystemClock.elapsedRealtime() },
+                )
+                previewBlocksEngine = previewEngine
                 val hooks = object : br.gov.sp.pcsp.launcher.livestream.PreviewBlockOrchestrator.Hooks() {
                     override fun onPreviewRequested(plan: LivePassPlan) {
                         liveEvent(
@@ -8617,9 +8627,24 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                                     "\"reason\":\"${plan.reason.name}\",\"k_commit\":${outcome.result?.kCommit ?: 0}," +
                                     "\"forced\":${outcome.result?.forced ?: false}," +
                                     "\"partial\":${outcome.result?.partial ?: false}," +
-                                    "\"committed_chars\":${sessao.committedText().length}," +
-                                    "\"provisional_chars\":${sessao.provisionalText().length}," +
+                                    "\"committed_chars\":0," +
+                                    "\"provisional_chars\":${outcome.previewHypothesis.length}," +
+                                    "\"preview_aceita\":${outcome.previewAccepted}," +
+                                    "\"preview_motivo\":\"${jsonEscape(outcome.previewReason ?: "")}\"," +
+                                    "\"preview_hipotese_chars\":${outcome.previewHypothesis.length}," +
                                     "\"reused_inflight\":${outcome.reusedInflight}"
+                            )
+                        } else if (outcome?.previewAccepted == false) {
+                            // ASW7E3 §2.1 — passada ruim manteve a hipótese anterior e
+                            // fica registrada no recibo (não apaga a tela).
+                            liveEvent(
+                                "live_preview_pass_ruim",
+                                sessionGeneration,
+                                plan.passIndex,
+                                fields = "\"ws\":${plan.wsSample / 16},\"we\":${plan.weSample / 16}," +
+                                    "\"reason\":\"${plan.reason.name}\"," +
+                                    "\"motivo\":\"${jsonEscape(outcome.previewReason ?: "")}\"," +
+                                    "\"hipotese_chars\":${outcome.previewHypothesis.length}"
                             )
                         }
                     }
@@ -8685,16 +8710,16 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     }
 
                     override fun onPublishBlocksText() {
-                        publishPreviewBlocksText(sessionGeneration, pb, sessao)
+                        publishPreviewBlocksText(sessionGeneration, pb, previewEngine)
                     }
 
                     override fun onPublishConclusionText() {
-                        publishPreviewBlocksConclusion(sessionGeneration, pb, previewTextoT1)
+                        publishPreviewBlocksConclusion(sessionGeneration, pb, previewEngine)
                     }
                 }
                 val orchestrator = br.gov.sp.pcsp.launcher.livestream.PreviewBlockOrchestrator(
                     session = pb,
-                    preview = br.gov.sp.pcsp.launcher.livestream.LiveStreamPreviewEngine(sessao),
+                    preview = previewEngine,
                     blockEngine = blockEngine,
                     previewDecoder = { plan, _ ->
                         val decode = decodificador.decode(plan.wsSample, plan.weSample, plan.level, plan.padSamples)
@@ -8721,7 +8746,6 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 orchestrator.runLoop()
                 previewBlocksStopped = orchestrator.stopped
                 previewBlocksEndSample = orchestrator.endSample
-                previewTextoT1 = orchestrator.textAtStop
             } else if (previewBlocksMode && previewBlocksOpenFailed) {
                 // O modo foi pedido mas a sessão de blocos não abriu: sem fallback
                 // silencioso para a prévia antiga; terminal honesto/erro.
@@ -8838,7 +8862,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             if (previewBlocksConclusaoPendente) {
                 // T1 com pendências/fatias: texto final marcado + prévia
                 // restante + aviso "texto final em conclusão".
-                publishPreviewBlocksConclusion(sessionGeneration, previewBlocks, previewTextoT1)
+                previewBlocksEngine?.let {
+                    publishPreviewBlocksConclusion(sessionGeneration, previewBlocks, it)
+                }
             } else {
                 publishPreviewBlocksTerminal(sessionGeneration, textoFinal)
             }
@@ -8913,6 +8939,18 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     "\"outcome\":\"${g.outcome}\",\"ms\":${g.elapsedS * 1000.0}," +
                     "\"reason\":\"${jsonEscape(g.reason ?: "")}\"}"
             }
+            // ASW7E3 §2.2 — fecha o encolhimento aberto e publica a medida certa:
+            // só mudança de texto visível, intervalo em relógio e em FALA.
+            pb.agenda.finishScreen()
+            val previaInfos = previewBlocksEngine?.passInfos().orEmpty()
+            val previaInfosJson = previaInfos.joinToString(",", "[", "]") { p ->
+                "{" +
+                    "\"pass\":${p.pass},\"ws\":${p.wsSample / 16},\"we\":${p.weSample / 16}," +
+                    "\"bloco_ws\":${p.blockStartSample / 16},\"aceita\":${p.accepted}," +
+                    "\"motivo\":\"${jsonEscape(p.reason)}\",\"text_chars\":${p.textChars}," +
+                    "\"hipotese_chars\":${p.hypothesisChars},\"decode_s\":${p.decodeS}}"
+            }
+            val previaAceitas = previaInfos.count { it.accepted }
             liveEvent(
                 "live_preview_blocks_terminal",
                 sessionGeneration,
@@ -8923,6 +8961,15 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     "\"fila_max\":${pb.agenda.maxPendingQueue}," +
                     "\"previas_puladas\":${pb.agenda.skippedPreviewCount}," +
                     "\"intervalo_max_tela_ms\":${pb.agenda.maxScreenGapMs}," +
+                    "\"intervalo_max_tela_com_fala_ms\":${pb.agenda.maxScreenSpeechGapMs}," +
+                    "\"tela_encolheu_n\":${pb.agenda.screenShrinkCount}," +
+                    "\"tela_encolhida_ms\":${pb.agenda.screenShrinkTotalMs}," +
+                    "\"tela_encolhida_max_ms\":${pb.agenda.screenShrinkMaxMs}," +
+                    "\"previa_passadas\":${previaInfos.size}," +
+                    "\"previa_aceitas\":$previaAceitas," +
+                    "\"previa_ruins\":${previaInfos.size - previaAceitas}," +
+                    "\"previa_decode_ms\":${pb.agenda.previewDecodeTotalMs}," +
+                    "\"previa_infos\":$previaInfosJson," +
                     "\"overlap_decodes\":${pb.agenda.overlapDetected}," +
                     "\"audio_error\":\"${jsonEscape(pb.audioErrorOrNull ?: "")}\"," +
                     "\"texto_chars\":${textoFinal.length}," +
@@ -9313,15 +9360,19 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     }
 
     /**
-     * ASW7A §2.2 — publica na tela a TELA do modo prévia: texto dos blocos
-     * finalizados em estilo normal + prévia do contrato em estilo provisório
-     * (itálico/translúcido do `LiveTranscriptRenderer` legado). Se o usuário
-     * editou a tela, não substitui automaticamente; avisa uma vez.
+     * ASW7E3 §2.4 — publica na tela a TELA do modo prévia por estado de bloco:
+     * texto final dos blocos resolvidos + última hipótese dos blocos fechados
+     * que esperam transcrição + hipótese do bloco aberto (sem contagem de
+     * palavras). A hipótese é do [PreviewBlockOpenPreview]; a prévia nunca é
+     * exportada (o export usa só [PreviewBlockFinalTrack.exportText]).
+     * Se o usuário editou a tela, não substitui automaticamente; avisa uma vez.
      */
-    private fun publishPreviewBlocksText(gen: Long, pb: PreviewBlockSession, sessao: LiveStreamSession) {
-        val finalDisplay = pb.track.displayFinalText()
-        val previewText = sessao.displayText()
-        val composed = PreviewModeDisplay.compose(finalDisplay, previewText)
+    private fun publishPreviewBlocksText(
+        gen: Long,
+        pb: PreviewBlockSession,
+        engine: br.gov.sp.pcsp.launcher.livestream.PreviewBlockOpenPreview,
+    ) {
+        val composed = engine.composeDisplay()
         runOnUiThread {
             if (isDestroyed || !whisperSession.isCurrent(gen)) return@runOnUiThread
             val tv = liveTranscriptText
@@ -9349,23 +9400,29 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 styleOnlyChange = LiveTranscriptRenderer.styleChangeOnly(liveLastPreviewStyle, next),
             )
             if (ok) {
+                // ASW7E3 §2.2 — só a mudança do TEXTO visível conta na medida.
+                val changed = last != composed.fullText
                 liveLastPublishedText = composed.fullText
                 liveLastPreviewStyle = next
-                pb.agenda.noteScreenUpdate()
-                runCatching { liveCoveredAudioMs = sessao.capturedSamples() / 16L }
+                if (changed) pb.agenda.noteScreenUpdate(composed.fullText)
+                runCatching { liveCoveredAudioMs = engine.capturedSamples() / 16L }
             }
         }
     }
 
     /**
-     * ASW7A2 §2.4 — durante a conclusão (T2): texto final com os trechos
-     * marcados + prévia restante (composta por [PreviewModeDisplay]) e o aviso
-     * "texto final em conclusão" no TextView de status existente. A guarda de
+     * ASW7E3 §2.4 — durante a conclusão (T2): texto final com os trechos
+     * marcados + hipóteses restantes (composição por BLOCO) e o aviso "texto
+     * final em conclusão" no TextView de status existente. A guarda de
      * edição/cópia existente continua valendo: a tela não é substituída sem
      * aviso (o aviso/Toast aparece; o terminal final avisa antes de substituir).
      */
-    private fun publishPreviewBlocksConclusion(gen: Long, pb: PreviewBlockSession, previewText: String) {
-        val composed = PreviewModeDisplay.compose(pb.track.displayFinalText(), previewText, inConclusion = true)
+    private fun publishPreviewBlocksConclusion(
+        gen: Long,
+        pb: PreviewBlockSession,
+        engine: br.gov.sp.pcsp.launcher.livestream.PreviewBlockOpenPreview,
+    ) {
+        val composed = engine.composeDisplay(inConclusion = true)
         runOnUiThread {
             if (isDestroyed || !whisperSession.isCurrent(gen)) return@runOnUiThread
             val tv = liveTranscriptText
@@ -9383,9 +9440,10 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 }
             } else {
                 if (current != composed.fullText) tv.setText(composed.fullText)
+                val changed = last != composed.fullText
                 liveLastPublishedText = composed.fullText
+                if (changed) pb.agenda.noteScreenUpdate(composed.fullText)
             }
-            pb.agenda.noteScreenUpdate()
             composed.notice?.let { status.text = it }
         }
     }

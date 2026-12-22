@@ -4,6 +4,8 @@ import kotlin.math.min
 
 /**
  * ASW7E §2.1 — segmentador CAUSAL do modo "Streaming emulado" (regra única).
+ * A ASW7E3 expõe o relógio de fala (`speechMsConsumed`) e `speechFramesIn`
+ * para a medida `intervalo_max_tela_com_fala_ms` e para a prévia do bloco aberto.
  *
  * ASW7A §2.2 (controle das 36 geometrias) e ASW7E §2.1 (regra efetiva):
  *
@@ -69,6 +71,8 @@ class PreviewBlockSegmenter(
     private var blockStart: Long = 0L
     private var pauseStart: Long = -1L
     private var closed: MutableList<PreviewBlockWindow> = ArrayList()
+    /** ASW7E3 §2.2 — quadros-de-fala já decididos (relógio de fala da tela). */
+    @Volatile private var speechFramesTotal: Long = 0L
 
     /** Próximo índice de bloco emitido (sequencial). */
     var nextIndex: Int = 0
@@ -85,6 +89,15 @@ class PreviewBlockSegmenter(
     /** Amostras consumidas até agora (inclui a cauda ainda sem quadro completo). */
     val samplesConsumed: Long get() = totalSamples
 
+    /**
+     * ASW7E3 §2.2 — relógio de FALA: milissegundos de quadros classificados
+     * como fala desde o início da sessão. Avança só com fala (nunca com o
+     * silêncio), então a diferença entre dois instantes é o tempo de fala entre
+     * eles. Usado pela medida `intervalo_max_tela_com_fala_ms`.
+     */
+    val speechMsConsumed: Long
+        get() = speechFramesTotal * FRAME_SAMPLES * 1000L / SAMPLE_RATE
+
     /** Limpa todo o estado para uma nova sessão. */
     fun reset() {
         frameCount = 0L
@@ -95,6 +108,7 @@ class PreviewBlockSegmenter(
         blockStart = 0L
         pauseStart = -1L
         closed = ArrayList()
+        speechFramesTotal = 0L
         nextIndex = 0
         java.util.Arrays.fill(speechRing, false)
         java.util.Arrays.fill(quietRing, false)
@@ -214,6 +228,7 @@ class PreviewBlockSegmenter(
         }
         speechRing[ringIndex(i)] = speechFrame
         quietRing[ringIndex(i)] = quietFrame
+        if (speechFrame) speechFramesTotal += 1L
 
         val now = (i + 1) * frameSamples
         val flag = if (rule == PreviewBlockSpeechRule.ASW7A2_LEGACY) {
@@ -357,6 +372,25 @@ class PreviewBlockSegmenter(
     /** Quadro-de-fala já decidido para o quadro `k` (para prova/telemetria). */
     fun isSpeechFrame(k: Long): Boolean =
         k in (frameCount - lookbackFrames) until frameCount && speechRing[ringIndex(k)]
+
+    /**
+     * ASW7E3 §2.1 — quantos quadros-de-fala (de 20 ms cada) existem no trecho
+     * `[wsSample, weSample)`. Só quadros completos dentro do trecho contam e só
+     * o que ainda está no ring (24 s > teto de 20 s do bloco) é observável.
+     */
+    fun speechFramesIn(wsSample: Long, weSample: Long): Int {
+        if (weSample <= wsSample) return 0
+        val first = ceilDiv(maxOf(wsSample, 0L), frameSamples.toLong())
+        val last = weSample / frameSamples - 1
+        val oldest = frameCount - lookbackFrames
+        var k = maxOf(first, oldest)
+        var count = 0
+        while (k <= last && k < frameCount) {
+            if (speechRing[ringIndex(k)]) count++
+            k++
+        }
+        return count
+    }
 
     private fun emit(ws: Long, we: Long, kind: PreviewBlockClose, hasSpeech: Boolean? = null) {
         if (we <= ws) return

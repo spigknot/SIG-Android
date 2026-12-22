@@ -4,9 +4,10 @@ import br.gov.sp.pcsp.launcher.JobTerminalState
 import br.gov.sp.pcsp.launcher.PreviewBlockSession
 
 /**
- * ASW7E2 §3.2 — visão PURA do motor de prévia (contrato ASW-LA2) usada pela
- * orquestração de blocos. A Activity adapta `LiveStreamSession`; os testes
- * passam um motor simulado. Nenhum tipo Android entra aqui.
+ * ASW7E2 §3.2 + ASW7E3 §2.1 — visão PURA do motor de prévia usada pela
+ * orquestração de blocos. No Streaming emulado o motor é o
+ * [PreviewBlockOpenPreview] (prévia do bloco aberto); nos testes entra um motor
+ * simulado. Nenhum tipo Android entra aqui.
  */
 interface PreviewBlockPreviewEngine {
     fun isFinalized(): Boolean
@@ -14,7 +15,6 @@ interface PreviewBlockPreviewEngine {
     fun isFinalApplied(): Boolean
     fun isCancelled(): Boolean
     fun capturedSamples(): Long
-    fun displayText(): String
     fun onTick(): LivePassPlan?
     fun traces(): List<LiveStreamTrace>
     fun onPassCompleted(
@@ -28,39 +28,6 @@ interface PreviewBlockPreviewEngine {
     fun noteSourceFailure()
     fun cancel()
     fun readWindowPcmDetailed(wsSample: Long, weSample: Long, padSamples: Long): LivePcmWindowRead
-}
-
-/** Adaptador de produção: o `LiveStreamSession` existente atrás do contrato puro. */
-class LiveStreamPreviewEngine(private val session: LiveStreamSession) : PreviewBlockPreviewEngine {
-    override fun isFinalized(): Boolean = session.isFinalized()
-    override fun isStopRequested(): Boolean = session.isStopRequested()
-    override fun isFinalApplied(): Boolean = session.isFinalApplied()
-    override fun isCancelled(): Boolean = session.isCancelled()
-    override fun capturedSamples(): Long = session.capturedSamples()
-    override fun displayText(): String = session.displayText()
-    override fun onTick(): LivePassPlan? = session.onTick()
-    override fun traces(): List<LiveStreamTrace> = session.traces
-    override fun onPassCompleted(
-        plan: LivePassPlan,
-        decode: LiveWindowDecode,
-        preempted: Boolean,
-        decodeStartedAtMs: Long?,
-    ): LivePassOutcome? = session.onPassCompleted(
-        plan,
-        decode,
-        preempted = preempted,
-        decodeStartedAtMs = decodeStartedAtMs,
-    )
-    override fun onPassFailed(plan: LivePassPlan, failure: LiveDecodeFailure): LivePassOutcome? =
-        session.onPassFailed(plan, failure)
-    override fun requestStop(atMs: Long) { session.requestStop(atMs) }
-    override fun noteSourceFailure() { session.noteSourceFailure() }
-    override fun cancel() { session.cancel() }
-    override fun readWindowPcmDetailed(
-        wsSample: Long,
-        weSample: Long,
-        padSamples: Long,
-    ): LivePcmWindowRead = session.readWindowPcmDetailed(wsSample, weSample, padSamples)
 }
 
 /**
@@ -124,10 +91,6 @@ class PreviewBlockOrchestrator(
 
     /** Fim lógico usado no terminal (Parar/EOF); 0 = usar capturado. */
     var endSample: Long = 0L
-        private set
-
-    /** Texto da prévia congelado no T1 (aviso de conclusão). */
-    var textAtStop: String = ""
         private set
 
     /** `true` depois que o EOF fechou a trilha e o dreno rodou. */
@@ -211,8 +174,6 @@ class PreviewBlockOrchestrator(
                     val end = stopEndSample()?.takeIf { it >= 0L } ?: preview.capturedSamples()
                     completeCapture(end)
                     endSample = end
-                    // Congela a prévia visual antes de cancelar o contrato.
-                    textAtStop = preview.displayText()
                     session.onStop(end, stopRemainingMs())
                     drainStopTail()
                     preview.cancel()

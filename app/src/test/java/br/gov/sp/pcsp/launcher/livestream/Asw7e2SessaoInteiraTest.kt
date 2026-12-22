@@ -21,8 +21,10 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * ASW7E2 §3.3 — vacina da SESSÃO INTEIRA do modo "Streaming emulado".
  *
- * Usa a sessão real (`PreviewBlockSession`), a thread da porta, a agenda e a
- * orquestração reais; o decodificador e a porta são simulados. O teste da
+ * Usa a sessão real (`PreviewBlockSession`), a thread da porta, a agenda, a
+ * orquestração e o motor REAL da prévia do bloco aberto (`PreviewBlockOpenPreview`,
+ * ASW7E3) sobre a sessão de captura real; os decodificadores de bloco/prévia e a
+ * porta são simulados. O teste da
  * LONG-300S alimenta o PCM em pedaços de 20 ms e espera cada bloco ser
  * resolvido antes de alimentar o próximo (blocos chegando **espaçados** — o
  * mutante sem acordar a fila da porta só avalia o primeiro e falha aqui).
@@ -91,7 +93,7 @@ class Asw7e2SessaoInteiraTest {
 
     private fun feed(
         session: PreviewBlockSession,
-        preview: FakePreview,
+        preview: PreviewUnderTest,
         bytes: ByteArray,
         chunk: Int = 640,
         afterChunk: (() -> Unit)? = null,
@@ -101,7 +103,7 @@ class Asw7e2SessaoInteiraTest {
             val n = minOf(chunk, bytes.size - off)
             val slice = if (n == bytes.size && off == 0) bytes else bytes.copyOfRange(off, off + n)
             assertTrue("captura aceita", session.onCapturePcm(slice))
-            preview.captured += n / 2L
+            preview.capture.writePcm16(slice)
             off += n
             afterChunk?.invoke()
         }
@@ -142,50 +144,43 @@ class Asw7e2SessaoInteiraTest {
         }
     }
 
-    private class FakePreview : PreviewBlockPreviewEngine {
-        @Volatile var captured: Long = 0L
-        @Volatile var stopFlag: Boolean = false
-        @Volatile var cancelled: Boolean = false
-        @Volatile var finalized: Boolean = false
-        @Volatile var failed: Boolean = false
-        override fun isFinalized(): Boolean = finalized
-        override fun isStopRequested(): Boolean = stopFlag
-        override fun isFinalApplied(): Boolean = false
-        override fun isCancelled(): Boolean = cancelled
-        override fun capturedSamples(): Long = captured
-        override fun displayText(): String = ""
-        override fun onTick(): LivePassPlan? = null
-        override fun traces(): List<LiveStreamTrace> = emptyList()
+    /**
+     * ASW7E3 §2.3 — motor REAL da prévia do bloco aberto, com a sessão de
+     * captura real (`LiveStreamSession`) usada só como dona do áudio/Parar; o
+     * decodificador da prévia é o `previewDecoder` de cada teste.
+     */
+    private class PreviewUnderTest(session: PreviewBlockSession) : PreviewBlockPreviewEngine {
+        val capture = LiveStreamSession()
+        val engine = PreviewBlockOpenPreview(
+            session = session,
+            capture = capture,
+            cadenceStepMs = { 1_250L },
+        )
+        val captured: Long get() = engine.capturedSamples()
+        fun stop(atMs: Long = System.nanoTime() / 1_000_000L) { engine.requestStop(atMs) }
+        override fun isFinalized(): Boolean = engine.isFinalized()
+        override fun isStopRequested(): Boolean = engine.isStopRequested()
+        override fun isFinalApplied(): Boolean = engine.isFinalApplied()
+        override fun isCancelled(): Boolean = engine.isCancelled()
+        override fun capturedSamples(): Long = engine.capturedSamples()
+        override fun onTick(): LivePassPlan? = engine.onTick()
+        override fun traces(): List<LiveStreamTrace> = engine.traces()
         override fun onPassCompleted(
             plan: LivePassPlan,
             decode: LiveWindowDecode,
             preempted: Boolean,
             decodeStartedAtMs: Long?,
-        ): LivePassOutcome? = null
-        override fun onPassFailed(plan: LivePassPlan, failure: LiveDecodeFailure): LivePassOutcome? = null
-        override fun requestStop(atMs: Long) { stopFlag = true }
-        override fun noteSourceFailure() { failed = true }
-        override fun cancel() {
-            cancelled = true
-            finalized = true
-        }
+        ): LivePassOutcome? = engine.onPassCompleted(plan, decode, preempted, decodeStartedAtMs)
+        override fun onPassFailed(plan: LivePassPlan, failure: LiveDecodeFailure): LivePassOutcome? =
+            engine.onPassFailed(plan, failure)
+        override fun requestStop(atMs: Long) { engine.requestStop(atMs) }
+        override fun noteSourceFailure() { engine.noteSourceFailure() }
+        override fun cancel() { engine.cancel() }
         override fun readWindowPcmDetailed(
             wsSample: Long,
             weSample: Long,
             padSamples: Long,
-        ): LivePcmWindowRead = LivePcmWindowRead(
-            bytes = ByteArray(0),
-            requestedBytes = 0L,
-            deliveredBytes = 0L,
-            requestedSamples = 0L,
-            deliveredSamples = 0L,
-            padSamples = 0L,
-            origin = "teste",
-            alignment = "par",
-            audioCompleto = false,
-            retainedFromSample = 0L,
-            retainedToSample = 0L,
-        )
+        ): LivePcmWindowRead = engine.readWindowPcmDetailed(wsSample, weSample, padSamples)
     }
 
     private fun speechEval() = PreviewBlockGateEvaluation(PreviewBlockGateOutcome.Speech, 0.01)
@@ -247,7 +242,6 @@ class Asw7e2SessaoInteiraTest {
 
         val cache = tmp()
         val gate = FakeGate { _, _, _ -> speechEval() }
-        val preview = FakePreview()
         val engine = FakeBlockEngine { rec ->
             val index = byGeometry[rec.wsSample to rec.weSample]
                 ?: error("bloco fora da geometria da LONG-300S: ${rec.wsSample}-${rec.weSample}")
@@ -257,11 +251,12 @@ class Asw7e2SessaoInteiraTest {
         }
         val eof = java.util.concurrent.atomic.AtomicBoolean(false)
         val session = PreviewBlockSession(cache, "asw7e2-long", speechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO, gate = gate)
+        val preview = PreviewUnderTest(session)
         val orch = PreviewBlockOrchestrator(
             session = session,
             preview = preview,
             blockEngine = engine,
-            previewDecoder = { _, _ -> error("prévia não deveria rodar neste teste de blocos") },
+            previewDecoder = { _, _ -> PreviewPassDecode(LiveWindowDecode()) },
             clockMs = { System.nanoTime() / 1_000_000L },
             sourceEof = { eof.get() },
             idleSleepMs = 2L,
@@ -272,9 +267,10 @@ class Asw7e2SessaoInteiraTest {
             var lastBlocks = 0
             while (fed < pcm.size) {
                 val n = minOf(640, pcm.size - fed) // 20 ms = 320 amostras = 640 B
-                assertTrue(session.onCapturePcm(pcm.copyOfRange(fed, fed + n)))
+                val slice = pcm.copyOfRange(fed, fed + n)
+                assertTrue(session.onCapturePcm(slice))
+                preview.capture.writePcm16(slice)
                 fed += n
-                preview.captured = fed / 2L
                 val snapshot = session.blocksSnapshot()
                 if (snapshot.size > lastBlocks) {
                     // Blocos ESPAÇADOS: espera o bloco novo ser decodificado antes
@@ -322,12 +318,12 @@ class Asw7e2SessaoInteiraTest {
     fun pararComFilaVaziaT1EmAte3sEConclusaoSuccess() {
         val cache = tmp()
         val gate = FakeGate { _, _, _ -> speechEval() }
-        val preview = FakePreview()
         val engine = FakeBlockEngine { PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "b${it.index}") }
         val session = PreviewBlockSession(cache, "stop-vazio", speechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO, gate = gate)
+        val preview = PreviewUnderTest(session)
         val orch = PreviewBlockOrchestrator(
             session, preview, engine,
-            previewDecoder = { _, _ -> error("prévia não usada") },
+            previewDecoder = { _, _ -> PreviewPassDecode(LiveWindowDecode()) },
             clockMs = { System.nanoTime() / 1_000_000L },
             idleSleepMs = 2L,
         )
@@ -336,7 +332,7 @@ class Asw7e2SessaoInteiraTest {
             feed(session, preview, speechLike(100))
             assertEquals("fila vazia antes do Parar", 0, session.track.blocks.size)
             val t0 = System.nanoTime()
-            preview.stopFlag = true
+            preview.stop()
             thread.join(3_000)
             val t1 = (System.nanoTime() - t0) / 1_000_000.0
             assertFalse("Parar terminou sem laço preso", thread.isAlive)
@@ -357,12 +353,12 @@ class Asw7e2SessaoInteiraTest {
     fun pararComBlocoAnteriorPendenteDecodificaCaudaEDepoisConclui() {
         val cache = tmp()
         val gate = FakeGate { _, _, _ -> speechEval() }
-        val preview = FakePreview()
         val engine = FakeBlockEngine { PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "b${it.index}") }
         val session = PreviewBlockSession(cache, "stop-anterior", speechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO, gate = gate)
+        val preview = PreviewUnderTest(session)
         val orch = PreviewBlockOrchestrator(
             session, preview, engine,
-            previewDecoder = { _, _ -> error("prévia não usada") },
+            previewDecoder = { _, _ -> PreviewPassDecode(LiveWindowDecode()) },
             clockMs = { System.nanoTime() / 1_000_000L },
             idleSleepMs = 2L,
         )
@@ -373,7 +369,7 @@ class Asw7e2SessaoInteiraTest {
             assertTrue("porta do bloco 0 avaliou", waitUntil { gate.calls.get() >= 1 })
             feed(session, preview, speechLike(100))
             assertEquals("bloco 1 ainda aberto", 1, session.track.blocks.size)
-            preview.stopFlag = true
+            preview.stop()
             val t0 = System.nanoTime()
             val (thread, error) = startLoop(orch)
             thread.join(3_000)
@@ -403,7 +399,6 @@ class Asw7e2SessaoInteiraTest {
     fun pararComBlocoEmVooEsperaODecodeETerminaSuccess() {
         val cache = tmp()
         val gate = FakeGate { _, _, _ -> speechEval() }
-        val preview = FakePreview()
         val decodeStarted = CountDownLatch(1)
         val releaseDecode = CountDownLatch(1)
         val engine = FakeBlockEngine { rec ->
@@ -414,9 +409,10 @@ class Asw7e2SessaoInteiraTest {
             PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "b${rec.index}")
         }
         val session = PreviewBlockSession(cache, "stop-voo", speechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO, gate = gate)
+        val preview = PreviewUnderTest(session)
         val orch = PreviewBlockOrchestrator(
             session, preview, engine,
-            previewDecoder = { _, _ -> error("prévia não usada") },
+            previewDecoder = { _, _ -> PreviewPassDecode(LiveWindowDecode()) },
             clockMs = { System.nanoTime() / 1_000_000L },
             idleSleepMs = 2L,
         )
@@ -426,7 +422,7 @@ class Asw7e2SessaoInteiraTest {
             assertTrue("bloco 0 em voo", decodeStarted.await(5, TimeUnit.SECONDS))
             feed(session, preview, speechLike(100))
             val t0 = System.nanoTime()
-            preview.stopFlag = true
+            preview.stop()
             releaseDecode.countDown()
             thread.join(3_000)
             val t1 = (System.nanoTime() - t0) / 1_000_000.0
@@ -458,12 +454,12 @@ class Asw7e2SessaoInteiraTest {
             release.await(5, TimeUnit.SECONDS)
             evalOf(PreviewBlockGateOutcome.NoSpeech)
         }
-        val preview = FakePreview()
         val engine = FakeBlockEngine { PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "b${it.index}") }
         val session = PreviewBlockSession(cache, "stop-porta", speechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO, gate = gate)
+        val preview = PreviewUnderTest(session)
         val orch = PreviewBlockOrchestrator(
             session, preview, engine,
-            previewDecoder = { _, _ -> error("prévia não usada") },
+            previewDecoder = { _, _ -> PreviewPassDecode(LiveWindowDecode()) },
             clockMs = { System.nanoTime() / 1_000_000L },
             idleSleepMs = 2L,
         )
@@ -471,7 +467,7 @@ class Asw7e2SessaoInteiraTest {
             val (thread, error) = startLoop(orch)
             feed(session, preview, speechLike(100))
             val t0 = System.nanoTime()
-            preview.stopFlag = true
+            preview.stop()
             assertTrue("porta começou no Parar", started.await(3, TimeUnit.SECONDS))
             thread.join(3_500)
             val t1 = (System.nanoTime() - t0) / 1_000_000.0
@@ -505,12 +501,12 @@ class Asw7e2SessaoInteiraTest {
             Thread.sleep(150)
             speechEval()
         }
-        val preview = FakePreview()
         val engine = FakeBlockEngine { PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "b${it.index}") }
         val session = PreviewBlockSession(cache, "slow-gate", speechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO, gate = gate)
+        val preview = PreviewUnderTest(session)
         val orch = PreviewBlockOrchestrator(
             session, preview, engine,
-            previewDecoder = { _, _ -> error("prévia não usada") },
+            previewDecoder = { _, _ -> PreviewPassDecode(LiveWindowDecode()) },
             clockMs = { System.nanoTime() / 1_000_000L },
             idleSleepMs = 2L,
         )
@@ -518,7 +514,7 @@ class Asw7e2SessaoInteiraTest {
             val (thread, error) = startLoop(orch)
             feed(session, preview, speechLike(100))
             val t0 = System.nanoTime()
-            preview.stopFlag = true
+            preview.stop()
             thread.join(3_000)
             val t1 = (System.nanoTime() - t0) / 1_000_000.0
             assertFalse(thread.isAlive)
@@ -539,19 +535,19 @@ class Asw7e2SessaoInteiraTest {
     fun portaComErroContaComoFalaERegistraFalha() {
         val cache = tmp()
         val gate = FakeGate { _, _, _ -> evalOf(PreviewBlockGateOutcome.Failure("erro real do Silero")) }
-        val preview = FakePreview()
         val engine = FakeBlockEngine { PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "b${it.index}") }
         val session = PreviewBlockSession(cache, "gate-error", speechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO, gate = gate)
+        val preview = PreviewUnderTest(session)
         val orch = PreviewBlockOrchestrator(
             session, preview, engine,
-            previewDecoder = { _, _ -> error("prévia não usada") },
+            previewDecoder = { _, _ -> PreviewPassDecode(LiveWindowDecode()) },
             clockMs = { System.nanoTime() / 1_000_000L },
             idleSleepMs = 2L,
         )
         try {
             val (thread, error) = startLoop(orch)
             feed(session, preview, speechLike(100))
-            preview.stopFlag = true
+            preview.stop()
             thread.join(3_000)
             assertFalse(thread.isAlive)
             assertNull(error.get())
@@ -580,12 +576,12 @@ class Asw7e2SessaoInteiraTest {
             }
             evalOf(PreviewBlockGateOutcome.NoSpeech)
         }
-        val preview = FakePreview()
         val engine = FakeBlockEngine { PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "b${it.index}") }
         val session = PreviewBlockSession(cache, "stuck-gate", speechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO, gate = gate)
+        val preview = PreviewUnderTest(session)
         val orch = PreviewBlockOrchestrator(
             session, preview, engine,
-            previewDecoder = { _, _ -> error("prévia não usada") },
+            previewDecoder = { _, _ -> PreviewPassDecode(LiveWindowDecode()) },
             clockMs = { System.nanoTime() / 1_000_000L },
             idleSleepMs = 2L,
         )
@@ -594,7 +590,7 @@ class Asw7e2SessaoInteiraTest {
             assertTrue("bloco 0 fechou", waitUntil { session.track.blocks.size == 1 })
             assertTrue("porta começou no bloco 0", firstStarted.await(5, TimeUnit.SECONDS))
             feed(session, preview, speechLike(100))
-            preview.stopFlag = true
+            preview.stop()
             val t0 = System.nanoTime()
             val (thread, error) = startLoop(orch)
             thread.join(3_500)
@@ -632,17 +628,17 @@ class Asw7e2SessaoInteiraTest {
     fun excecaoNoDecodeLiberaAgendaERetentaSemPerderFala() {
         val cache = tmp()
         val gate = FakeGate { _, _, _ -> speechEval() }
-        val preview = FakePreview()
         val first = AtomicInteger(0)
         val engine = FakeBlockEngine { rec ->
             if (first.getAndIncrement() == 0) throw IllegalStateException("falha simulada no motor")
             PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "recuperado-${rec.index}")
         }
         val session = PreviewBlockSession(cache, "decode-exception", speechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO, gate = gate)
+        val preview = PreviewUnderTest(session)
         val eof = AtomicReference(false)
         val orch = PreviewBlockOrchestrator(
             session, preview, engine,
-            previewDecoder = { _, _ -> error("prévia não usada") },
+            previewDecoder = { _, _ -> PreviewPassDecode(LiveWindowDecode()) },
             clockMs = { System.nanoTime() / 1_000_000L },
             sourceEof = { eof.get() },
             idleSleepMs = 2L,
@@ -673,7 +669,6 @@ class Asw7e2SessaoInteiraTest {
     fun cancelarDuranteDecodeDeBlocoEncerraSemPrenderAgenda() {
         val cache = tmp()
         val gate = FakeGate { _, _, _ -> speechEval() }
-        val preview = FakePreview()
         val decodeStarted = CountDownLatch(1)
         val releaseDecode = CountDownLatch(1)
         val cancelled = AtomicReference(false)
@@ -685,9 +680,10 @@ class Asw7e2SessaoInteiraTest {
             PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "b${rec.index}")
         }
         val session = PreviewBlockSession(cache, "cancel-decode", speechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO, gate = gate)
+        val preview = PreviewUnderTest(session)
         val orch = PreviewBlockOrchestrator(
             session, preview, engine,
-            previewDecoder = { _, _ -> error("prévia não usada") },
+            previewDecoder = { _, _ -> PreviewPassDecode(LiveWindowDecode()) },
             clockMs = { System.nanoTime() / 1_000_000L },
             isUserCancelled = { cancelled.get() },
             idleSleepMs = 2L,
@@ -721,13 +717,13 @@ class Asw7e2SessaoInteiraTest {
             release.await(5, TimeUnit.SECONDS)
             speechEval()
         }
-        val preview = FakePreview()
         val cancelled = AtomicReference(false)
         val engine = FakeBlockEngine { PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "b${it.index}") }
         val session = PreviewBlockSession(cache, "cancel-wait", speechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO, gate = gate)
+        val preview = PreviewUnderTest(session)
         val orch = PreviewBlockOrchestrator(
             session, preview, engine,
-            previewDecoder = { _, _ -> error("prévia não usada") },
+            previewDecoder = { _, _ -> PreviewPassDecode(LiveWindowDecode()) },
             clockMs = { System.nanoTime() / 1_000_000L },
             isUserCancelled = { cancelled.get() },
             idleSleepMs = 2L,
@@ -735,7 +731,7 @@ class Asw7e2SessaoInteiraTest {
         try {
             val (thread, error) = startLoop(orch)
             feed(session, preview, speechLike(100))
-            preview.stopFlag = true
+            preview.stop()
             assertTrue("porta começou", started.await(3, TimeUnit.SECONDS))
             val t0 = System.nanoTime()
             cancelled.set(true)
@@ -765,13 +761,13 @@ class Asw7e2SessaoInteiraTest {
             }
             evalOf(PreviewBlockGateOutcome.NoSpeech)
         }
-        val preview = FakePreview()
         val screenExit = AtomicReference(false)
         val engine = FakeBlockEngine { PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "b${it.index}") }
         val session = PreviewBlockSession(cache, "exit-conclusion", speechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO, gate = gate)
+        val preview = PreviewUnderTest(session)
         val orch = PreviewBlockOrchestrator(
             session, preview, engine,
-            previewDecoder = { _, _ -> error("prévia não usada") },
+            previewDecoder = { _, _ -> PreviewPassDecode(LiveWindowDecode()) },
             clockMs = { System.nanoTime() / 1_000_000L },
             isScreenExit = { screenExit.get() },
             stopGateTimeoutMs = 60L,
@@ -783,7 +779,7 @@ class Asw7e2SessaoInteiraTest {
             assertTrue("bloco 0 fechou", waitUntil { session.track.blocks.size == 1 })
             assertTrue("porta começou no bloco 0", firstStarted.await(5, TimeUnit.SECONDS))
             feed(session, preview, speechLike(100))
-            preview.stopFlag = true
+            preview.stop()
             val (loopThread, loopError) = startLoop(orch)
             loopThread.join(1_500)
             assertFalse("Parar com timeout curto terminou", loopThread.isAlive)

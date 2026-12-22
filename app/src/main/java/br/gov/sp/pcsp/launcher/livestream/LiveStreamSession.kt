@@ -91,6 +91,17 @@ data class LivePassOutcome(
     val result: PassResult?,
     val applied: Boolean,
     val reusedInflight: Boolean = false,
+    /**
+     * ASW7E3 §2.1 — prévia do bloco aberto: `false` quando a passada foi rejeitada
+     * (loop, truncada, vazia com fala no trecho ou falha do decodificador); a
+     * hipótese anterior é mantida. No contrato ASW-LA2 o default preserva o
+     * comportamento anterior (`applied`).
+     */
+    val previewAccepted: Boolean = true,
+    /** ASW7E3 §2.1 — motivo da rejeição da prévia, ou `null` quando aceita. */
+    val previewReason: String? = null,
+    /** ASW7E3 §2.1 — hipótese vigente do bloco depois desta passada. */
+    val previewHypothesis: String = "",
 )
 
 /** Uma linha do traço da sessão (mesmo conteúdo do `ReplayTrace` da referência). */
@@ -456,6 +467,28 @@ class LiveStreamSession(
     /** Amostras absolutas já capturadas no buffer. */
     @Synchronized
     fun capturedSamples(): Long = buffer.ring.writePos / Pcm.BYTES_PER_SAMPLE
+
+    /**
+     * ASW7E3 §2.1 — passo atual do governador (perfil × rota × térmica) em ms,
+     * para o motor de prévia do bloco aberto. O governador continua o mesmo;
+     * este acessor só consulta a decisão (e a leitura térmica cacheada) sem
+     * agendar passada nem tocar no contrato ASW-LA2.
+     */
+    @Synchronized
+    fun previewStepMs(): Long {
+        if (finalized || cancelled) return 0L
+        val (stepS, _) = stepDecision()
+        return (stepS * 1000.0 + 0.5).toLong().coerceAtLeast(1L)
+    }
+
+    /**
+     * ASW7E3 §2.1 — linha de recibo da decisão do governador térmico para a
+     * passada da prévia do bloco aberto (a última `previewStepMs`, do instante
+     * do agendamento). `null` quando a agenda não usa o governador (G0..G3).
+     */
+    @Synchronized
+    fun previewCadenceReceipt(passIndex: Int): LiveCadenceReceiptLine? =
+        lastDecision?.receiptLine(passIndex)
 
     /** PCM da janela `[ws, we)` + `padSamples` de silêncio digital, em bytes S16LE. */
     @Synchronized
