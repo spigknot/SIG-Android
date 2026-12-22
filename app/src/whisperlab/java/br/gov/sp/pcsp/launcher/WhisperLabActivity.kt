@@ -78,6 +78,8 @@ class WhisperLabActivity : Activity() {
 
     private var scenario = ""
     private var runId = ""
+    private var micSessionRequested = false
+    private var micAuthorized = false
     private var phase = 1
     private var mode = ""
     private var backend = "cpu"
@@ -262,11 +264,30 @@ class WhisperLabActivity : Activity() {
         )
         mainHandler.postDelayed(hbRunnable, HB_MS)
         // ASW7D §4.4 — tela sem cenário NÃO inicia sessão (não há default s1).
+        // ASW7E2 §3.4 — o mesmo `run` não repete depois de queda/reabertura e
+        // sessão com microfone real só roda com autorização de uso único já
+        // consumida (sem ela o cenário termina com mic_sem_autorizacao).
+        micSessionRequested = intent?.getBooleanExtra("micSession", false) == true
+        var executarCenario = false
         if (LabScenarioGate.deveExecutar(scenario)) {
-            worker.execute { runScenario(scenario) }
+            if (!WhisperLabRunClaim.claim(rootDir, runId)) {
+                labLog("lab_cenario_repetido", "run" to runId, "scenario" to scenario)
+                labLog("scenario_done", "verdict" to "FAIL", "reason" to "lab_cenario_repetido")
+                finishSoon()
+            } else if (micSessionRequested &&
+                !WhisperLabMicAuth.consume(rootDir, runId).also { micAuthorized = it }
+            ) {
+                labLog("mic_sem_autorizacao", "run" to runId, "scenario" to scenario)
+                labLog("scenario_done", "verdict" to "FAIL", "reason" to "mic_sem_autorizacao")
+                finishSoon()
+            } else {
+                if (micSessionRequested) labLog("mic_autorizado", "run" to runId, "scenario" to scenario)
+                executarCenario = true
+            }
         } else {
             labLog("lab_idle_no_scenario")
         }
+        if (executarCenario) worker.execute { runScenario(scenario) }
     }
 
     override fun onDestroy() {
@@ -952,16 +973,23 @@ class WhisperLabActivity : Activity() {
             done("FAIL", "reason" to "c3_prep_missing")
             return
         }
+        // ASW7E2 §3.4 — nenhum cenário com microfone real roda sem a autorização
+        // de uso único consumida no onCreate.
+        if (intent?.getBooleanExtra("micSession", false) == true && !micAuthorized) {
+            done("FAIL", "reason" to "mic_sem_autorizacao")
+            return
+        }
         val startInst: () -> Int = { WhisperLabDrive.currentInstance() + 1 }
         var pass = true
         var detail = ""
 
-        fun configBase(pcmName: String) {
+        fun configBase(pcmName: String, useInjectedPcm: Boolean = true) {
             WhisperLabDrive.reset()
             WhisperLabDrive.active = true
             WhisperLabDrive.runId = runId
             WhisperLabDrive.logFile = c3LogFile()
-            WhisperLabDrive.livePcmPath = c3PrepPcm(pcmName).absolutePath
+            WhisperLabDrive.livePcmPath =
+                if (useInjectedPcm) c3PrepPcm(pcmName).absolutePath else null
             // R6/D2: estratégia de janela (extras; -1 = default do produto).
             WhisperLabDrive.liveHopMs = intent?.getLongExtra("hopMs", -1L) ?: -1L
             WhisperLabDrive.liveContextMs = intent?.getLongExtra("ctxMs", -1L) ?: -1L
@@ -999,9 +1027,20 @@ class WhisperLabActivity : Activity() {
             "live-ort" -> {
                 // ASW5 — ao vivo pela rota ORT/NPU do produto, com PCM injetado
                 // pelo lab e clique real no botão. Não usa ggml/Silero.
+                val micSession = intent?.getBooleanExtra("micSession", false) == true
                 val pcmName = intent?.getStringExtra("pcm") ?: "asw5-C4.pcm"
+                val pcmLabel = if (micSession) "MICROFONE-REAL" else pcmName
                 val stopMode = intent?.getStringExtra("stopMode") ?: "time"
-                configBase(pcmName)
+                if (!micSession && !File(rootDir, "pcm/$pcmName").isFile) {
+                    labLog(
+                        "mic_sem_autorizacao", "run" to runId, "scenario" to "s13-live-ort",
+                        "motivo" to "pcm_ausente", "pcm" to pcmName
+                    )
+                    done("FAIL", "reason" to "mic_sem_autorizacao", "motivo" to "pcm_ausente")
+                    return
+                }
+                configBase(pcmName, useInjectedPcm = !micSession)
+                WhisperLabDrive.micAuthorized = micSession && micAuthorized
                 WhisperLabDrive.livePcmSpeed = intent?.getDoubleExtra("speed", 1.0) ?: 1.0
                 WhisperLabDrive.modelLabelToSet = "v3Turbo"
                 WhisperLabDrive.modelFileToSet = null
@@ -1040,10 +1079,11 @@ class WhisperLabActivity : Activity() {
                 WhisperLabDrive.hardFinishMs = intent?.getLongExtra("hardMs", 660_000L) ?: 660_000L
                 WhisperLabDrive.dumpEveryMs = 2000
                 labLog(
-                    "s13_live_ort", "pcm" to pcmName, "speed" to WhisperLabDrive.livePcmSpeed,
+                    "s13_live_ort", "pcm" to pcmLabel, "speed" to WhisperLabDrive.livePcmSpeed,
                     "stop_mode" to stopMode, "stop_ms" to stopMs,
                     "stop_after_eof_ms" to WhisperLabDrive.stopAfterEofMs,
-                    "stop_thermal" to WhisperLabDrive.stopOnThermalStatus, "model_label" to "v3Turbo"
+                    "stop_thermal" to WhisperLabDrive.stopOnThermalStatus, "model_label" to "v3Turbo",
+                    "mic_session" to micSession
                 )
                 val inst = startInst()
                 val waitMs = intent?.getLongExtra("waitMs", 660_000L) ?: 660_000L
@@ -1070,7 +1110,7 @@ class WhisperLabActivity : Activity() {
                     if (launched) c3WaitQuiescent(inst, 5_000L)
                     restoreAsw5Prefs()
                 }
-                detail = "inst=$inst pcm=$pcmName stopMode=$stopMode"
+                detail = "inst=$inst pcm=$pcmLabel stopMode=$stopMode"
             }
             "live-out" -> {
                 configBase("c09_12frases.pcm")
@@ -1792,6 +1832,13 @@ class WhisperLabActivity : Activity() {
      */
     private fun scenarioAsw6bColeta() {
         val base = File(filesDir, "art-lab/asw6b").also { it.mkdirs() }
+        // ASW7E2 — a coleta também usa o c3/eventos do run (logFile/runId
+        // próprios; sem herdar o logFile estático da sessão anterior).
+        WhisperLabDrive.reset()
+        WhisperLabDrive.active = true
+        WhisperLabDrive.runId = runId
+        WhisperLabDrive.scenario = "asw6b-coleta"
+        WhisperLabDrive.logFile = c3LogFile()
         val manifest = File(intent?.getStringExtra("manifest") ?: File(base, "manifest.json").path)
         val pcm = File(intent?.getStringExtra("pcm") ?: File(base, "LONG-300S.pcm").path)
         val out = File(intent?.getStringExtra("out") ?: File(base, "coleta-$runId.jsonl").path)

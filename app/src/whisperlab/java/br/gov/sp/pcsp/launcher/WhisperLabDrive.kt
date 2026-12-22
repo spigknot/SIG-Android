@@ -46,6 +46,8 @@ object WhisperLabDrive {
 
     // ---- fontes injetadas (PCM cru mono 16 kHz s16le) ----
     @Volatile var livePcmPath: String? = null
+    /** ASW7E2 §3.4 — microfone real só com autorização de uso único consumida. */
+    @Volatile var micAuthorized = false
     @Volatile var livePcmSpeed = 0.0
     @Volatile var livePcmFailAfterReads = 0
     @Volatile var livePcmReadBytes = 3200
@@ -350,6 +352,7 @@ object WhisperLabDrive {
         scenario = ""
         logFile = null
         livePcmPath = null; livePcmSpeed = 0.0; livePcmFailAfterReads = 0; livePcmReadBytes = 3200
+        micAuthorized = false
         recordPcmPath = null; recordPcmSpeed = 0.0
         modelLoadDelayMs = 0L; chunkDelayMs = 0L
         listenerFaultChunk = -1; spoolLimitBytes = -1L

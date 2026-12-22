@@ -230,16 +230,20 @@ class PreviewBlockFinalTrack(
             it.state == PreviewBlockState.PENDING || it.state == PreviewBlockState.CONCLUDING
         } ?: error("sem bloco pendente")
         require(firstPending.index == index) { "bloco $index fora de ordem (pendente: ${firstPending.index})" }
+        return markInFlight(rec, upToSample)
+    }
+
+    private fun markInFlight(rec: PreviewBlockRecord, upToSample: Long?): PreviewBlockRecord {
         val end = (upToSample ?: rec.weSample).coerceIn(rec.wsSample, rec.weSample)
         require(end > rec.decodedUntilSample) {
-            "turno vazio no bloco $index: decodedUntil=${rec.decodedUntilSample}, upTo=$end"
+            "turno vazio no bloco ${rec.index}: decodedUntil=${rec.decodedUntilSample}, upTo=$end"
         }
         val next = rec.copy(
             state = PreviewBlockState.IN_FLIGHT,
             attempts = rec.attempts + 1,
             inFlightEndSample = end,
         )
-        list[index] = next
+        list[rec.index] = next
         invalidate()
         return next
     }
@@ -262,7 +266,9 @@ class PreviewBlockFinalTrack(
         require(firstTailPending == index) {
             "bloco $index fora de ordem na cauda (pendente: $firstTailPending)"
         }
-        return startDecode(index, null)
+        // ASW7E2 §3.1 — a cauda do Parar NÃO exige ser o primeiro PENDING
+        // global: a fila anterior fica pendente e vai para a conclusão (T2).
+        return markInFlight(list[index], null)
     }
 
     /**

@@ -16,7 +16,7 @@ import br.gov.sp.pcsp.launcher.livestream.PreviewBlockWindow
 import br.gov.sp.pcsp.launcher.livestream.PreviewStopPlan
 import java.io.Closeable
 import java.io.File
-import java.util.ArrayDeque
+import java.util.concurrent.LinkedBlockingDeque
 
 /**
  * ASW7A §2.2-§2.7 + ASW7A2 §2.1/§2.3/§2.4 + ASW7E §2.1 — sessão PURE do modo
@@ -75,15 +75,19 @@ class PreviewBlockSession(
 
     private data class GateKey(val ws: Long, val we: Long)
 
-    private val gateQueue = ArrayDeque<GateKey>()
+    // ASW7E2 §3.1 — fila de bloqueio pronta (LinkedBlockingDeque) com sentinela
+    // de encerramento; nada de wait/notify manual nem interrupt na thread da porta.
+    private val gateQueue = LinkedBlockingDeque<GateKey>()
     private val gateQueued = HashSet<GateKey>()
     private val gateResults = HashMap<GateKey, PreviewBlockGateEvaluation>()
+    private val gateTimedOut = HashMap<GateKey, PreviewBlockGateOutcome.Failure>()
     private val blockGate = HashMap<Int, GateKey>()
     private val gateBlocks = HashMap<GateKey, MutableList<Int>>()
     private val gateFailures = ArrayList<PreviewDetectorFailure>()
     private val gateLog = ArrayList<PreviewBlockGateInfo>()
     private var gateThread: Thread? = null
-    private var gateClosed = false
+    @Volatile private var gateClosed = false
+    private var closed = false
 
     private var stopped = false
     private var eof = false
@@ -137,13 +141,22 @@ class PreviewBlockSession(
     /** Blocos fechados e ainda pendentes de decode (fila normal). */
     fun pendingCount(): Int = synchronized(lock) { track.pendingCount() }
 
+    /** Cópia segura dos blocos da trilha (testes/recibo). */
+    fun blocksSnapshot(): List<PreviewBlockRecord> = synchronized(lock) { track.blocks.toList() }
+
     /**
      * ASW7E §2.1 — blocos PENDING cuja porta de fala já decidiu (ou não há
      * porta): só estes podem ir ao motor. Usado pelo worker para não segurar a
      * prévia enquanto a porta de um bloco novo está em andamento.
      */
+    /**
+     * ASW7E2 §3.1 — mesmo critério de [nextPending]: só conta o PRIMEIRO bloco
+     * aberto (PENDING/CONCLUDING). Outro bloco pronto atrás dele não libera o
+     * laço para tentar `nextPending` em vão.
+     */
     fun readyPendingCount(): Int = synchronized(lock) {
-        track.blocks.count { it.state == PreviewBlockState.PENDING && gateReadyLocked(it.index) }
+        val first = firstOpenLocked() ?: return@synchronized 0
+        if (gateReadyLocked(first.index)) 1 else 0
     }
 
     /** Blocos abertos de qualquer tipo (fila + fatias da conclusão). */
@@ -159,11 +172,14 @@ class PreviewBlockSession(
     fun nextPending(
         maxTurnSamples: Long = Long.MAX_VALUE,
         waitForGate: Boolean = false,
+        waitTimeoutMs: Long = CONCLUSION_GATE_TIMEOUT_MS,
+        timeoutReportMs: Long = waitTimeoutMs,
+        abort: () -> Boolean = { false },
     ): PreviewBlockRecord? = synchronized(lock) {
+        val deadlineNs = System.nanoTime() + waitTimeoutMs.coerceAtLeast(0L) * 1_000_000L
         while (true) {
-            val first = track.blocks.firstOrNull {
-                it.state == PreviewBlockState.PENDING || it.state == PreviewBlockState.CONCLUDING
-            } ?: return@synchronized null
+            if (abort() || track.isCancelled) return@synchronized null
+            val first = firstOpenLocked() ?: return@synchronized null
             if (gateReadyLocked(first.index)) {
                 val remaining = first.weSample - first.decodedUntilSample
                 if (maxTurnSamples >= remaining) {
@@ -174,7 +190,23 @@ class PreviewBlockSession(
                 return@synchronized first
             }
             if (!waitForGate) return@synchronized null
-            lock.wait(50L)
+            val key = blockGate[first.index] ?: return@synchronized null
+            if (gateClosed) {
+                markGateTimeoutLocked(key, timeoutReportMs, "porta de fala encerrada")
+                continue
+            }
+            val remainingNs = deadlineNs - System.nanoTime()
+            if (remainingNs <= 0L) {
+                markGateTimeoutLocked(key, timeoutReportMs, timeoutReason(timeoutReportMs))
+                continue
+            }
+            val sliceMs = (remainingNs / 1_000_000L).coerceIn(1L, 50L)
+            try {
+                lock.wait(sliceMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return@synchronized null
+            }
         }
         @Suppress("UNREACHABLE_CODE")
         null
@@ -192,20 +224,49 @@ class PreviewBlockSession(
     }
 
     /**
-     * ASW7E §2.1 — resultado da porta para o bloco (bloqueia até a porta
-     * decidir). `null` quando não há porta ativa. Usado no Parar depois do
-     * decode paralelo do último bloco.
+     * ASW7E §2.1 + ASW7E2 §3.1 — resultado da porta para o bloco, com espera
+     * LIMITADA (padrão 1 s no Parar). Vencido o limite, o bloco conta como fala,
+     * a falha vai ao recibo e um resultado atrasado da porta não altera o texto
+     * já aceito. `null` quando não há porta ativa (ou abortado por cancel/exit).
      */
-    fun awaitGateOutcome(index: Int): PreviewBlockGateOutcome? = synchronized(lock) {
+    fun awaitGateOutcome(
+        index: Int,
+        timeoutMs: Long = STOP_GATE_TIMEOUT_MS,
+        abort: () -> Boolean = { false },
+    ): PreviewBlockGateOutcome? = synchronized(lock) {
         if (!gateActive) return@synchronized null
         val key = blockGate[index] ?: return@synchronized null
-        while (!gateResults.containsKey(key)) lock.wait(50L)
-        gateResults[key]?.outcome
+        val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
+        while (true) {
+            gateTimedOut[key]?.let { return@synchronized it }
+            gateResults[key]?.let { return@synchronized it.outcome }
+            if (abort() || track.isCancelled) return@synchronized null
+            if (gateClosed) {
+                markGateTimeoutLocked(key, timeoutMs, "porta de fala encerrada")
+                return@synchronized gateTimedOut[key]
+            }
+            val remainingNs = deadlineNs - System.nanoTime()
+            if (remainingNs <= 0L) {
+                markGateTimeoutLocked(key, timeoutMs, timeoutReason(timeoutMs))
+                return@synchronized gateTimedOut[key]
+            }
+            val sliceMs = (remainingNs / 1_000_000L).coerceIn(1L, 50L)
+            try {
+                lock.wait(sliceMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return@synchronized null
+            }
+        }
+        @Suppress("UNREACHABLE_CODE")
+        null
     }
 
     /** ASW7E §2.1 — resultado já disponível da porta para o bloco (sem esperar). */
     fun gateOutcomeNow(index: Int): PreviewBlockGateOutcome? = synchronized(lock) {
+        if (!gateActive) return@synchronized null
         val key = blockGate[index] ?: return@synchronized null
+        gateTimedOut[key]?.let { return@synchronized it }
         gateResults[key]?.outcome
     }
 
@@ -314,12 +375,21 @@ class PreviewBlockSession(
         closed
     }
 
-    fun markCancelled() = synchronized(lock) { track.markSession(cancelled = true) }
-    fun markError(reason: String) = synchronized(lock) { track.markSession(error = reason) }
+    fun markCancelled() = synchronized(lock) {
+        track.markSession(cancelled = true)
+        lock.notifyAll()
+    }
+    fun markError(reason: String) = synchronized(lock) {
+        track.markSession(error = reason)
+        lock.notifyAll()
+    }
 
     /** ASW7A2 §2.4 — interrompe a conclusão com terminal honesto (CANCELLED/ERROR). */
     fun abortConclusion(reason: String, cancelled: Boolean = true) =
-        synchronized(lock) { track.abortConclusion(reason, cancelled) }
+        synchronized(lock) {
+            track.abortConclusion(reason, cancelled)
+            lock.notifyAll()
+        }
 
     /** `true` quando a conclusão (T2) ainda tem bloco aberto a decodificar. */
     fun conclusionPending(): Boolean = synchronized(lock) { track.conclusionPending() }
@@ -327,21 +397,28 @@ class PreviewBlockSession(
     fun terminal(endSample: Long): JobTerminalState = synchronized(lock) { track.terminal(endSample) }
     fun exportText(endSample: Long): String = synchronized(lock) { track.exportText(endSample) }
 
+    /**
+     * ASW7E2 §3.1 — fecha a sessão de forma idempotente e em qualquer momento:
+     * a fila acorda por sentinela, sem `interrupt()` na thread da porta; nenhuma
+     * exceção sai da thread e o áudio fecha uma única vez por sessão.
+     */
     override fun close() {
-        // Fecha a porta primeiro: thread própria, sem esperar a captura/worker.
-        runCatching {
+        val firstClose = synchronized(lock) {
+            if (closed) return@synchronized false
+            closed = true
+            stopped = true
+            true
+        }
+        if (firstClose) {
             synchronized(gateLock) {
                 gateClosed = true
                 gateQueue.clear()
                 gateQueued.clear()
-                gateLock.notifyAll()
+                gateQueue.offerFirst(GATE_STOP)
             }
-            gateThread?.interrupt()
+            synchronized(lock) { lock.notifyAll() }
         }
-        synchronized(lock) {
-            stopped = true
-            runCatching { audio.close() }
-        }
+        runCatching { audio.close() }
     }
 
     // ---------------------------------------------------------------- porta
@@ -358,16 +435,24 @@ class PreviewBlockSession(
             if (decided.outcome is PreviewBlockGateOutcome.NoSpeech) track.markGateNoSpeech(index)
             return
         }
+        if (gateTimedOut.containsKey(key)) return
+        if (closed || gateClosed) {
+            markGateTimeoutLocked(key, 0L, "porta de fala encerrada")
+            return
+        }
         synchronized(gateLock) {
+            if (gateClosed) {
+                markGateTimeoutLocked(key, 0L, "porta de fala encerrada")
+                return
+            }
             // `preKey` é o bloco aberto fechado pelo Parar: prioriza a porta dele
             // para o T1 não ficar atrás da fila de portas de blocos antigos.
             val priority = preKey != null
             if (!gateQueued.contains(key)) {
-                if (priority) gateQueue.addFirst(key) else gateQueue.addLast(key)
+                if (priority) gateQueue.offerFirst(key) else gateQueue.offerLast(key)
                 gateQueued.add(key)
             } else if (priority && gateQueue.firstOrNull() != key) {
-                gateQueue.remove(key)
-                gateQueue.addFirst(key)
+                if (gateQueue.remove(key)) gateQueue.offerFirst(key)
             }
             if (gateThread == null) {
                 gateThread = Thread({ gateLoop() }, "asw7e-block-gate").also {
@@ -378,30 +463,76 @@ class PreviewBlockSession(
         }
     }
 
+    private fun firstOpenLocked(): PreviewBlockRecord? =
+        track.blocks.firstOrNull {
+            it.state == PreviewBlockState.PENDING || it.state == PreviewBlockState.CONCLUDING
+        }
+
     private fun gateReadyLocked(index: Int): Boolean {
         if (!gateActive) return true
         val key = blockGate[index] ?: return true
-        return gateResults.containsKey(key)
+        return gateResults.containsKey(key) || gateTimedOut.containsKey(key)
+    }
+
+    /** Marca o timeout como fala + falha no recibo (chamado com `lock` tomado). */
+    private fun markGateTimeoutLocked(key: GateKey, timeoutMs: Long, reason: String) {
+        if (gateResults.containsKey(key) || gateTimedOut.containsKey(key)) return
+        val failure = PreviewBlockGateOutcome.Failure(reason)
+        gateTimedOut[key] = failure
+        gateLog.add(
+            PreviewBlockGateInfo(
+                wsSample = key.ws,
+                weSample = key.we,
+                outcome = "Failure",
+                elapsedS = timeoutMs.coerceAtLeast(0L) / 1000.0,
+                reason = reason,
+            ),
+        )
+        gateFailures.add(PreviewDetectorFailure(key.ws, key.we, reason))
+        lock.notifyAll()
+    }
+
+    private fun timeoutReason(timeoutMs: Long): String =
+        "porta de fala: tempo esgotado (${timeoutMs.coerceAtLeast(0L)} ms)"
+
+    private fun evaluateGate(key: GateKey): PreviewBlockGateEvaluation {
+        val pcm = readSessionAudioPcm(key.ws, key.we, 0L)
+        if (pcm == null) {
+            return PreviewBlockGateEvaluation(
+                PreviewBlockGateOutcome.Failure("PCM do bloco indisponível [${key.ws},${key.we})"),
+                0.0,
+            )
+        }
+        return try {
+            gate!!.evaluate(pcm, key.ws, key.we)
+        } catch (t: Throwable) {
+            PreviewBlockGateEvaluation(
+                PreviewBlockGateOutcome.Failure(
+                    "porta de fala: ${t.javaClass.simpleName}: ${t.message ?: ""}".trim(),
+                ),
+                0.0,
+            )
+        }
     }
 
     private fun gateLoop() {
-        while (true) {
-            val key = synchronized(gateLock) {
-                while (gateQueue.isEmpty() && !gateClosed) gateLock.wait()
-                if (gateQueue.isEmpty() && gateClosed) return
-                val next = gateQueue.removeFirst()
-                gateQueued.remove(next)
-                next
-            }
-            val pcm = readSessionAudioPcm(key.ws, key.we, 0L)
-            val evaluation: PreviewBlockGateEvaluation = if (pcm == null) {
-                PreviewBlockGateEvaluation(
-                    PreviewBlockGateOutcome.Failure("PCM do bloco indisponível [${key.ws},${key.we})"),
-                    0.0,
-                )
-            } else {
-                try {
-                    gate!!.evaluate(pcm, key.ws, key.we)
+        var current: GateKey? = null
+        try {
+            while (!gateClosed) {
+                val key = try {
+                    gateQueue.takeFirst()
+                } catch (_: InterruptedException) {
+                    if (gateClosed) return
+                    continue
+                }
+                if (key == GATE_STOP) {
+                    if (gateClosed) return
+                    continue
+                }
+                if (gateClosed) return
+                current = key
+                val evaluation = try {
+                    evaluateGate(key)
                 } catch (t: Throwable) {
                     PreviewBlockGateEvaluation(
                         PreviewBlockGateOutcome.Failure(
@@ -410,38 +541,64 @@ class PreviewBlockSession(
                         0.0,
                     )
                 }
+                synchronized(lock) {
+                    synchronized(gateLock) { gateQueued.remove(key) }
+                    if (!gateClosed && !gateTimedOut.containsKey(key)) {
+                        gateResults[key] = evaluation
+                        val outcome = evaluation.outcome
+                        val reason = (outcome as? PreviewBlockGateOutcome.Failure)?.reason
+                        gateLog.add(
+                            PreviewBlockGateInfo(
+                                wsSample = key.ws,
+                                weSample = key.we,
+                                outcome = when (outcome) {
+                                    is PreviewBlockGateOutcome.Speech -> "Speech"
+                                    is PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
+                                    is PreviewBlockGateOutcome.Failure -> "Failure"
+                                },
+                                elapsedS = evaluation.elapsedS,
+                                reason = reason,
+                            ),
+                        )
+                        if (outcome is PreviewBlockGateOutcome.Failure) {
+                            gateFailures.add(
+                                PreviewDetectorFailure(
+                                    key.ws, key.we,
+                                    reason ?: "falha na porta de fala (filterVad)",
+                                ),
+                            )
+                        }
+                        if (outcome is PreviewBlockGateOutcome.NoSpeech) {
+                            for (index in gateBlocks[key].orEmpty()) track.markGateNoSpeech(index)
+                        }
+                    }
+                    current = null
+                    lock.notifyAll()
+                }
             }
-            synchronized(lock) {
-                gateResults[key] = evaluation
-                val outcome = evaluation.outcome
-                val reason = (outcome as? PreviewBlockGateOutcome.Failure)?.reason
-                gateLog.add(
-                    PreviewBlockGateInfo(
-                        wsSample = key.ws,
-                        weSample = key.we,
-                        outcome = when (outcome) {
-                            is PreviewBlockGateOutcome.Speech -> "Speech"
-                            is PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
-                            is PreviewBlockGateOutcome.Failure -> "Failure"
-                        },
-                        elapsedS = evaluation.elapsedS,
-                        reason = reason,
-                    ),
-                )
-                if (outcome is PreviewBlockGateOutcome.Failure) {
-                    gateFailures.add(
-                        PreviewDetectorFailure(
-                            key.ws, key.we,
-                            reason ?: "falha na porta de fala (filterVad)",
-                        ),
-                    )
+        } catch (_: Throwable) {
+            // ASW7E2 §3.1 — nenhuma exceção escapa da thread da porta; se o
+            // inesperado ocorrer, o bloco conta como fala e os esperadores são
+            // acordados (a espera também tem limite próprio).
+            val pending = current ?: return
+            runCatching {
+                synchronized(lock) {
+                    synchronized(gateLock) { gateQueued.remove(pending) }
+                    if (!gateClosed && !gateResults.containsKey(pending) && !gateTimedOut.containsKey(pending)) {
+                        markGateTimeoutLocked(pending, 0L, "porta de fala: falha interna na thread")
+                    }
                 }
-                if (outcome is PreviewBlockGateOutcome.NoSpeech) {
-                    for (index in gateBlocks[key].orEmpty()) track.markGateNoSpeech(index)
-                }
-                lock.notifyAll()
             }
         }
+    }
+
+    companion object {
+        /** ASW7E2 §3.1 — teto de espera pela porta no Parar (T1). */
+        const val STOP_GATE_TIMEOUT_MS: Long = 1_000L
+        /** ASW7E2 §3.1 — teto de espera pela porta na conclusão (T2)/EOF. */
+        const val CONCLUSION_GATE_TIMEOUT_MS: Long = 5_000L
+
+        private val GATE_STOP = GateKey(Long.MIN_VALUE, Long.MIN_VALUE)
     }
 }
 

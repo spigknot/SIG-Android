@@ -24,6 +24,12 @@ object WhisperLabSeams {
     /** Chamado no fim do onCreate: só o lab usa para iniciar um roteiro. */
     fun onActivityReady(activity: android.app.Activity) {}
 
+    /** ASW7E2 §3.4 — produção nunca bloqueia o microfone real. */
+    fun realMicrophoneAllowed(): Boolean = true
+
+    /** ASW7E2 §3.4 — produção não registra recusa de microfone de lab. */
+    fun onRealMicrophoneRefused(purpose: String) {}
+
     /** Fonte PCM injetada no caminho AO VIVO (lab); null = AudioRecord real. */
     fun injectedLiveSource(activity: android.app.Activity): LivePcmSource? = null
 

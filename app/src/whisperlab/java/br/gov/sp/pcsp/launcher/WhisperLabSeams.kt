@@ -26,6 +26,21 @@ object WhisperLabSeams {
         WhisperLabDrive.install(activity)
     }
 
+    /**
+     * ASW7E2 §3.4 — microfone real só com autorização de uso único já
+     * consumida no início do cenário. Fora de cenário lab (active=false) o
+     * caminho manual continua permitido; em produção esta seam devolve true.
+     */
+    fun realMicrophoneAllowed(): Boolean =
+        if (!WhisperLabDrive.active) true else WhisperLabDrive.micAuthorized
+
+    /** Registra a recusa sem nunca abrir o AudioRecord. */
+    fun onRealMicrophoneRefused(purpose: String) {
+        if (WhisperLabDrive.active) {
+            WhisperLabDrive.log("mic_sem_autorizacao", "via" to purpose)
+        }
+    }
+
     /** Fonte PCM injetada no caminho AO VIVO (lab); null = AudioRecord real. */
     fun injectedLiveSource(activity: android.app.Activity): LivePcmSource? {
         if (!WhisperLabDrive.active) return null

@@ -119,9 +119,12 @@ class Asw7dPreviewScreenVirtualClockTest {
     fun activityPublicaPorPassadaESoEstiloSemTocarNoModoAntigo() {
         val root = listOf(File("src/main"), File("app/src/main")).first { it.isDirectory }
         val src = File(root, "java/br/gov/sp/pcsp/launcher/WhisperActivity.kt").readText()
-        // A chamada da prévia saiu do bloco `outcome.applied` e roda sempre que
-        // há trilha de prévia, inclusive com k_commit=0.
-        assertTrue(src.contains("if (previewBlocks != null) {\n                        publishPreviewBlocksText"))
+        val orch = File(root, "java/br/gov/sp/pcsp/launcher/livestream/PreviewBlockOrchestrator.kt").readText()
+        // A publicação da prévia saiu do bloco `outcome.applied` e é chamada pelo
+        // seam de orquestração em toda passada (inclusive k_commit=0); a Activity
+        // mantém só a publicação/UI no hook.
+        assertTrue(src.contains("override fun onPublishBlocksText() {\n                        publishPreviewBlocksText"))
+        assertTrue(orch.contains("hooks.onPublishBlocksText()"))
         assertTrue(src.contains("styleOnlyChange = LiveTranscriptRenderer.styleChangeOnly(liveLastPreviewStyle, next)"))
         val applyBlock = src.substringAfter("private fun applyLivePatch(")
         assertTrue(applyBlock.contains("if (!styleOnlyChange) return false"))
