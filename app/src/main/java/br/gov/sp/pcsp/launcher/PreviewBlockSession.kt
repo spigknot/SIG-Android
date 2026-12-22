@@ -37,6 +37,11 @@ import java.io.File
  * a fila anterior e as fatias `CONCLUDING` ficam para a conclusão via
  * [nextPending]. O EOF fecha o bloco aberto sem pad e sem divisão. O terminal
  * é o da trilha final; a prévia não entra aqui e não pode ser exportada.
+ * ASW7D2 §3.2 — a regra pedida é a regra efetiva: **não existe fallback** para
+ * o limiar relativo (a). Detector ausente ao iniciar ⇒ a admissão do modo
+ * fica indisponível com motivo (`PreviewDetectorAvailability`) e a sessão usa
+ * o ao vivo atual. ASW7D2 §3.1 — falha do Silero por quadro (NaN/exceção)
+ * conta como fala e o trecho vai para o recibo (`detectorFailures`).
  */
 class PreviewBlockSession(
     cacheDir: File,
@@ -50,16 +55,11 @@ class PreviewBlockSession(
     private val lock = Any()
 
     /**
-     * Regra efetiva da sessão. Se a regra pedida usa Silero e o adaptador não
-     * veio (modelo ausente/falha nativa), cai para o limiar relativo ao ruído
-     * (a) — nunca aceita tudo como fala — e isso fica observável em [rule].
+     * ASW7D2 §3.2 — a regra pedida é a regra efetiva (sem fallback para o
+     * limiar relativo). Detector ausente é barrado na admissão do modo
+     * (`PreviewDetectorAvailability`), não aqui.
      */
-    val rule: PreviewBlockSpeechRule = when {
-        (speechRule == PreviewBlockSpeechRule.SILERO_VAD ||
-            speechRule == PreviewBlockSpeechRule.SILERO_GATE_NOISE_PAUSE) && sileroVad == null ->
-            PreviewBlockSpeechRule.NOISE_RELATIVE
-        else -> speechRule
-    }
+    val rule: PreviewBlockSpeechRule = speechRule
 
     val segmenter: PreviewBlockSegmenter = PreviewBlockSegmenter(
         minPauseSamples = if (rule == PreviewBlockSpeechRule.ASW7A2_LEGACY) {
@@ -69,7 +69,7 @@ class PreviewBlockSession(
         },
         rule = rule,
         sileroProb = sileroVad?.let { vad -> { window: Long -> vad.probability(window) } },
-        startGate = rule != PreviewBlockSpeechRule.ASW7A2_LEGACY,
+        startGate = PreviewSpeechRuleSettings.usesStartGate(rule),
     )
     val track: PreviewBlockFinalTrack = PreviewBlockFinalTrack(tailPadSamples)
     val agenda: PreviewBlockAgenda = PreviewBlockAgenda(nowMs)
@@ -82,6 +82,27 @@ class PreviewBlockSession(
 
     val audioErrorOrNull: String? get() = synchronized(lock) { audioError }
     val stopPlan: PreviewStopPlan? get() = synchronized(lock) { lastStopPlan }
+
+    /**
+     * ASW7D2 §3.1 — falhas do detector para o recibo: trechos em que o Silero
+     * por quadro devolveu `NaN`/exceção (ou o provider faltou). Cada trecho já
+     * conta como fala e é decodificado; o recibo declara o trecho e o motivo.
+     */
+    fun detectorFailures(): List<PreviewDetectorFailure> = synchronized(lock) {
+        val out = ArrayList<PreviewDetectorFailure>()
+        if (PreviewSpeechRuleSettings.usesSilero(rule)) {
+            for (range in segmenter.sileroFailureRanges()) {
+                out.add(
+                    PreviewDetectorFailure(
+                        range.first,
+                        range.last + 1L,
+                        "Silero por quadro: probabilidade NaN ou falha do provider",
+                    ),
+                )
+            }
+        }
+        out
+    }
 
     /**
      * Consome PCM da captura: grava o áudio da sessão (incremental), alimenta o

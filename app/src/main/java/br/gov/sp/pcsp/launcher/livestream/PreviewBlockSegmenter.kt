@@ -53,6 +53,14 @@ import kotlin.math.min
  * um bloco `NO_SPEECH` sem decode. A pausa mínima das regras novas é 800 ms
  * (declarada no relatório ASW7D; o piso de bloco de 2,0 s permanece).
  *
+ * ASW7D2 §3.1 — falha do detector nunca descarta fala: probabilidade `NaN`,
+ * exceção do provider ou provider ausente nas regras de Silero por quadro são
+ * tratados como **fala** (o quadro entra em fala) e o trecho falho é registrado
+ * em [sileroFailureRanges]; o recibo o declara. Mutante: `NaN` como silêncio
+ * zera a fala de todo o trecho falho (detectado pelos testes). A célula (e)
+ * medida na ASW7D2 não foi eleita (ver relatório); a seleção continua a da
+ * ASW7D.
+ *
  * Sem Android, sem I/O e sem relógio: a classe é pura e determinística.
  */
 class PreviewBlockSegmenter(
@@ -123,6 +131,7 @@ class PreviewBlockSegmenter(
         java.util.Arrays.fill(quietRing, false)
         energySpeechState = false
         sileroSpeechState = false
+        sileroFailures.clear()
         started = !startGate
         speechRun = 0
         speechRunStart = -1L
@@ -359,14 +368,38 @@ class PreviewBlockSegmenter(
         else db > t - noiseHysteresisDb / 2.0
     }
 
-    /** ASW7D §2(b) — probabilidade Silero da última janela de 32 ms terminada. */
+    /** ASW7D2 §2 — trechos (amostras, fim inclusivo) em que o detector Silero falhou. */
+    private val sileroFailures = ArrayList<LongRange>()
+
+    /** ASW7D2 §3.1 — trechos falhos do Silero já vistos (amostras `[inicio, fim]`). */
+    fun sileroFailureRanges(): List<LongRange> = sileroFailures.toList()
+
+    /** ASW7D §2 — probabilidade Silero da última janela de 32 ms terminada. */
     private fun nextSileroSpeech(previous: Boolean, frameIndex: Long): Boolean {
-        val provider = sileroProb ?: return false
         val window = ((frameIndex + 1) * frameSamples / SILERO_WINDOW_SAMPLES) - 1
         if (window < 0L) return false
-        val p = provider(window)
-        if (p.isNaN()) return false
+        // ASW7D §2(b) — o primeiro quadro não tem janela completa e não é falha.
+        val provider = sileroProb
+        val p: Float? = if (provider == null) null else runCatching { provider(window) }.getOrNull()
+        if (p == null || p.isNaN()) {
+            // ASW7D2 §3.1 — falha/NaN/provider ausente NUNCA vira silêncio: conta
+            // como fala, é decodificado e o trecho fica registrado no recibo.
+            recordSileroFailure(frameIndex)
+            return true
+        }
         return if (!previous) p > sileroEnter else p > sileroExit
+    }
+
+    /** ASW7D2 §3.1 — registra o quadro falho, fundindo quadros contíguos. */
+    private fun recordSileroFailure(frameIndex: Long) {
+        val ws = frameIndex * frameSamples.toLong()
+        val we = ws + frameSamples
+        val last = sileroFailures.lastOrNull()
+        if (last != null && last.last + 1L == ws) {
+            sileroFailures[sileroFailures.size - 1] = LongRange(last.first, we - 1L)
+        } else {
+            sileroFailures.add(LongRange(ws, we - 1L))
+        }
     }
 
     /** Percentil 10 dos últimos até 600 quadros (incluindo `i`). */

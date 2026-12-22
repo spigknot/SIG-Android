@@ -59,10 +59,12 @@ class Asw7dLivePathProofTest {
         // A decisão pura só LÊ a admissão; a rota vem da seleção já existente.
         assertTrue(src.contains("val decisaoStreaming = StreamingEmuladoDecision.decidir("))
         assertTrue(src.contains("val previewBlocksMode = decisaoStreaming.liberado"))
-        // O adaptador Silero só é aberto quando a regra selecionada usa Silero;
-        // com o modo desmarcado previewBlocksMode=false e nada é aberto.
-        assertTrue(src.contains("if (PreviewSpeechRuleSettings.usesSilero(previewSpeechRule))"))
+        // ASW7D2 §3.3 — o Silero do modo só é aberto com o modo ligado: a
+        // abertura fica atrás de `openPreviewSileroVadIfMode(previewBlocksMode)`.
+        assertTrue(src.contains("openPreviewSileroVadIfMode(previewBlocksMode)"))
         assertTrue(src.contains("if (previewBlocksMode) {"))
+        assertTrue(src.contains("if (!PreviewSpeechRuleSettings.usesSilero(previewSpeechRule))"))
+        assertTrue(src.contains("WhisperSileroVadStream.open"))
         assertFalse(src.contains("route trocada"))
     }
 }

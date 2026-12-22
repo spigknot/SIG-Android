@@ -1929,7 +1929,36 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 floatPronto = WhisperNpuFloatPacotes.prontoRapido(this, catalogo),
             ).label
         } else null
-        return PreviewBlockRouteAdmission.decideForSelection(modelLabel, ort, hardwareLabel)
+        val rota = PreviewBlockRouteAdmission.decideForSelection(modelLabel, ort, hardwareLabel)
+        // ASW7D2 §3.2 — o detector da regra escolhida entra na MESMA admissão:
+        // modelo/função nativa ausente ⇒ modo indisponível com motivo, sessão no
+        // ao vivo atual, escolha gravada intacta (StreamingEmuladoDecision).
+        return PreviewDetectorAvailability.combine(rota, previewDetectorAvailability())
+    }
+
+    /**
+     * ASW7D2 §3.2 — estado do detector da regra escolhida na admissão do modo.
+     *
+     * A sonda de `vadStreamOpen` usa caminho vazio: o `init` devolve nulo sem
+     * abrir contexto e o símbolo ausente continua lançando `UnsatisfiedLinkError`
+     * (capturado aqui) — não toca o modelo nem o `g_mutex` de inferência.
+     */
+    private fun previewDetectorAvailability(): PreviewDetectorAvailability.State {
+        val regra = PreviewSpeechRuleSettings.SELECTED
+        val modeloPresente = runCatching {
+            val f = NativeDependencyManager.sileroModelFile(this)
+            f.isFile && f.length() > 100_000L
+        }.getOrDefault(false)
+        val streamPresente = if (PreviewDetectorAvailability.kind(regra) ==
+            PreviewDetectorAvailability.Kind.SILERO_STREAM
+        ) {
+            runCatching {
+                val h = WhisperNative.vadStreamOpen("", 1)
+                if (h != 0L) runCatching { WhisperNative.vadStreamClose(h) }
+                true
+            }.getOrDefault(false)
+        } else false
+        return PreviewDetectorAvailability.check(regra, modeloPresente, streamPresente)
     }
 
     /** ADENDO ASW7D-01/02 — preferência lembrada em `SharedPreferences("whisper")`. */
@@ -8223,16 +8252,21 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         // continua sendo o contrato ASW-LA2; o texto dos blocos fica em trilha
         // separada e nunca é publicado no committer/COMMITTED da prévia.
         val previewSpeechRule = PreviewSpeechRuleSettings.SELECTED
-        val previewSileroVad: br.gov.sp.pcsp.launcher.livestream.PreviewSileroVad? =
-            if (PreviewSpeechRuleSettings.usesSilero(previewSpeechRule)) {
+        // ASW7D2 §3.3 — o Silero do modo só é aberto com o modo ligado: com a
+        // checkbox desmarcada 0 aberturas (o teste conta as aberturas).
+        val previewSileroVad = openPreviewSileroVadIfMode(previewBlocksMode) {
+            if (!PreviewSpeechRuleSettings.usesSilero(previewSpeechRule)) {
+                null
+            } else {
                 val model = runCatching { NativeDependencyManager.sileroModelFile(this) }.getOrNull()
                 if (model != null && model.isFile) {
                     WhisperSileroVadStream.open(model.absolutePath, threads = 4)
                 } else {
-                    Log.w(TAG, "ASW7D: modelo Silero ausente; regra efetiva cai para o limiar relativo")
+                    Log.w(TAG, "ASW7D2: modelo Silero ausente; Streaming emulado indisponível (sem fallback)")
                     null
                 }
-            } else null
+            }
+        }
         val previewBlocks: br.gov.sp.pcsp.launcher.PreviewBlockSession? = if (previewBlocksMode) {
             runCatching {
                 br.gov.sp.pcsp.launcher.PreviewBlockSession(
@@ -8246,10 +8280,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 Log.w(TAG, "ASW7A: não foi possível abrir a sessão de blocos: ${t.message}")
                 null
             }
-        } else {
-            runCatching { previewSileroVad?.close() }
-            null
-        }
+        } else null
         livePreviewBlocksSession = previewBlocks
         livePreviewBlocksStopEndSample = -1L
         livePreviewBlocksStopRemainingMs = 0.0
@@ -8862,11 +8893,15 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     "\"loop_abortado\":${b.loopAborted},\"truncado\":${b.truncado}," +
                     "\"text_chars\":${b.text.length},\"error\":\"${jsonEscape(b.error ?: "")}\"}"
             }
+            // ASW7D2 §3.1 — falha do detector nunca descarta fala: o recibo
+            // declara a contagem, os trechos (ms) e os motivos; cada trecho já
+            // conta como fala e foi decodificado.
+            val detectorJson = PreviewDetectorReceipt.fields(pb.detectorFailures())
             liveEvent(
                 "live_preview_blocks_terminal",
                 sessionGeneration,
                 fields = "\"terminal\":\"${terminal.wire}\",\"regra_fala\":\"${pb.rule.name}\"," +
-                    "\"blocos\":${pb.track.blocks.size}," +
+                    "$detectorJson,\"blocos\":${pb.track.blocks.size}," +
                     "\"parciais\":$parcial,\"t1_ms\":$t1Ms," +
                     "\"fase_previa\":\"${terminalPrevioContrato.wire}\"," +
                     "\"fila_max\":${pb.agenda.maxPendingQueue}," +
@@ -8899,10 +8934,16 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             o.put("headroom", e.headroom ?: org.json.JSONObject.NULL)
             o.toString()
         }
+        // ASW7D2 §3.1 — falhas do detector também no recibo do contrato ao vivo
+        // (cada trecho contou como fala e foi decodificado; vazio sem o modo).
+        val detectorTerminalJson = PreviewDetectorReceipt.fields(
+            previewBlocks?.detectorFailures() ?: emptyList()
+        )
         liveEvent(
             "live_stream_terminal",
             sessionGeneration,
             fields = "\"terminal\":\"${terminal.wire}\",\"terminal_count\":${receipt.terminalCount}," +
+                "$detectorTerminalJson," +
                 "\"streaming_emulado_pedido\":$streamingEmuladoPedido," +
                 "\"streaming_emulado_liberado\":$streamingEmuladoLiberado," +
                 "\"streaming_emulado_bloqueado_pela_rota\":$streamingEmuladoBloqueadoPelaRota," +
