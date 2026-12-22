@@ -54,18 +54,27 @@ class Asw7dLivePathProofTest {
     }
 
     @Test
-    fun modoDesmarcadoNaoTrocaRotaNemLeSileroNoCaminhoAntigo() {
+    fun modoDesmarcadoNaoCriaPortaNemLeSileroNoCaminhoAntigo() {
         val src = activity()
         // A decisão pura só LÊ a admissão; a rota vem da seleção já existente.
         assertTrue(src.contains("val decisaoStreaming = StreamingEmuladoDecision.decidir("))
         assertTrue(src.contains("val previewBlocksMode = decisaoStreaming.liberado"))
-        // ASW7D2 §3.3 — o Silero do modo só é aberto com o modo ligado: a
-        // abertura fica atrás de `openPreviewSileroVadIfMode(previewBlocksMode)`.
-        assertTrue(src.contains("openPreviewSileroVadIfMode(previewBlocksMode)"))
-        assertTrue(src.contains("if (previewBlocksMode) {"))
-        assertTrue(src.contains("if (!PreviewSpeechRuleSettings.usesSilero(previewSpeechRule))"))
-        assertTrue(src.contains("WhisperSileroVadStream.open"))
+        // ASW7E §2.1 — a porta Silero por bloco só é criada com o modo ligado;
+        // sem o modo, nada de `filterVad`/Silero no caminho antigo.
+        assertTrue(src.contains("if (previewBlocksMode && PreviewSpeechRuleSettings.usesBlockGate(previewSpeechRule))"))
+        assertTrue(src.contains("PreviewBlockFilterVadGate("))
+        assertTrue(src.contains("gate = previewGate"))
+        assertFalse(src.contains("openPreviewSileroVadIfMode"))
+        assertFalse(src.contains("vadStream"))
+        assertFalse(src.contains("WhisperSileroVadStream"))
         assertFalse(src.contains("route trocada"))
+        // A captura só enfileira; a porta roda na thread própria da sessão.
+        val capture = session().substringAfter("fun onCapturePcm(").substringBefore("fun samplesConsumed")
+        assertFalse("captura não executa a porta", capture.contains("gate!!.evaluate"))
+        assertTrue(session().contains("Thread({ gateLoop() }"))
+        // O worker só decodifica bloco cuja porta já decidiu; enquanto a porta
+        // não termina, ele segue para a prévia.
+        assertTrue(src.contains("previewBlocks.readyPendingCount() > 0"))
     }
 }
 

@@ -3,27 +3,24 @@ package br.gov.sp.pcsp.launcher
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechRule
 
 /**
- * ASW7D §2 + ASW7D2 §2/§3.2 — regra de fala/pausa do modo "Streaming emulado".
+ * ASW7E §2.1 — regra de fala/pausa do modo "Streaming emulado".
  *
- * A ASW7D2 remediu as quatro células com o proxy correto; **nenhuma** atendeu
- * a todos os critérios (tabela no relatório ASW7D2), então a seleção continua
- * a da ASW7D: [PreviewBlockSpeechRule.SILERO_VAD] (célula b, que exige o
- * adaptador contínuo `vadStream*`/`WhisperSileroVadStream`). A escolha final
- * da regra fica com Gustavo; o ponto único continua sendo [SELECTED].
+ * A decisão do revisor da ASW7D2 fechou a regra única: pausa por energia
+ * relativa (`p10+8 dB`, histerese 4 dB, 800 ms, piso 2 s, sem gate de início),
+ * teto de 20 s com corte no início do último silêncio (≥ 15 quadros quietos nos
+ * últimos 10 s; senão o quadro de menor energia dos últimos 2 s) e porta Silero
+ * por bloco (`WhisperNative.filterVad`, modo 1, nível 1). [SELECTED] é o único
+ * ponto de ligação ao [PreviewBlockSession]; [PreviewBlockSpeechRule.ASW7A2_LEGACY]
+ * fica só como controle dos testes das 36 geometrias e nunca é selecionável no app.
  *
  * A disponibilidade do detector fica na admissão do modo
- * ([PreviewDetectorAvailability]); detector ausente deixa o Streaming emulado
- * indisponível com motivo (nada de fallback silencioso para o limiar relativo).
+ * ([PreviewDetectorAvailability]): modelo Silero ou `filterVad` ausente deixa o
+ * Streaming emulado indisponível com motivo, sem fallback e sem tocar a escolha.
  */
 object PreviewSpeechRuleSettings {
-    val SELECTED: PreviewBlockSpeechRule = PreviewBlockSpeechRule.SILERO_VAD
+    val SELECTED: PreviewBlockSpeechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO
 
-    /** Regras que usam o Silero por quadro (fala e/ou pausa). */
-    fun usesSilero(rule: PreviewBlockSpeechRule): Boolean =
-        rule == PreviewBlockSpeechRule.SILERO_VAD ||
-            rule == PreviewBlockSpeechRule.SILERO_GATE_NOISE_PAUSE
-
-    /** Gate de início de 12 quadros de fala (regras novas da ASW7D; o controle não tem). */
-    fun usesStartGate(rule: PreviewBlockSpeechRule): Boolean =
-        rule == PreviewBlockSpeechRule.NOISE_RELATIVE || usesSilero(rule)
+    /** A regra efetiva decide `NO_SPEECH` pela porta de fala por bloco (não pelo segmentador). */
+    fun usesBlockGate(rule: PreviewBlockSpeechRule): Boolean =
+        rule == PreviewBlockSpeechRule.CORTE_NO_SILENCIO
 }

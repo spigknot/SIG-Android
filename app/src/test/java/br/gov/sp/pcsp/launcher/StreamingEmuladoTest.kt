@@ -176,7 +176,8 @@ class StreamingEmuladoTest {
         assertTrue(src.contains("streamingEmuladoHelpButton.setOnClickListener"))
         assertTrue(src.contains("private fun showStreamingEmuladoHelp()"))
         assertTrue(src.contains(".setTitle(StreamingEmuladoHelp.TITLE)"))
-        assertTrue(src.contains(".setMessage(StreamingEmuladoHelp.text(previewBlocksAdmission()))"))
+        assertTrue(src.contains(".setMessage(StreamingEmuladoHelp.text("))
+        assertTrue(src.contains("previewBlocksAdmission(probeFilterVad = streamingEmuladoPref().current())"))
         assertTrue(src.contains(".setPositiveButton(\"OK\", null)"))
         assertTrue(src.contains("streamingEmuladoPrefs.userToggled(checked)"))
         // A escolha é lida pelo seam em criar/atualizar; a limpeza por rota não

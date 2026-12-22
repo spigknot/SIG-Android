@@ -49,7 +49,7 @@ object StreamingEmuladoHelp {
     const val BASE_TEXT: String =
         "Streaming emulado\n\n" +
             "Marcado (padrão): o que você fala aparece na hora como prévia, em itálico. " +
-            "A cada pausa, ou a cada 20 s de fala contínua, aquele trecho é transcrito de novo " +
+            "A cada pausa, ou, no máximo, a cada 20 s de fala contínua, aquele trecho é transcrito de novo " +
             "com a qualidade de transcrição de arquivo, e o texto definitivo substitui a prévia.\n\n" +
             "Desmarcado: streaming direto. O texto aparece e vai sendo confirmado durante a fala, " +
             "sem a segunda transcrição.\n\n" +

@@ -1,13 +1,13 @@
 package br.gov.sp.pcsp.launcher
 
 /**
- * ASW7D2 §3.1 — **recibo** das falhas do detector de fala.
+ * ASW7E §2.1 — **recibo** das falhas do detector de fala.
  *
- * Toda falha do detector (Silero por quadro devolvendo `NaN`/exceção nas regras
- * históricas, ou `filterVad` retornando erro real / nativo ausente na regra
- * (e) do bloco fechado) vira um trecho `[wsSample, weSample)` com motivo. O
- * trecho **conta como fala e é decodificado**; o recibo declara a falha e o
- * trecho em campos aditivos (`detector_falhas`, `detector_falhas_trechos`,
+ * Toda falha real da porta `filterVad` (erro diferente de "Silero VAD não
+ * encontrou fala", nativo ausente, exceção, resposta malformada, modelo
+ * ausente) vira um trecho `[wsSample, weSample)` com motivo. O trecho
+ * **conta como fala e é decodificado**; o recibo declara a falha e o trecho
+ * em campos aditivos (`detector_falhas`, `detector_falhas_trechos`,
  * `detector_falhas_motivos`) no `live_preview_blocks_terminal` e no
  * `live_stream_terminal`.
  *

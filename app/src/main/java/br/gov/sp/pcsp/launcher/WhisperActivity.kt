@@ -62,6 +62,8 @@ import br.gov.sp.pcsp.launcher.livestream.PreviewBlockAgenda
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockClose
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecode
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecodeKind
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockFilterVadGate
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockLagGuard
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRecord
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRouteAdmission
@@ -1916,7 +1918,10 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
      * ASW7A2 §2.2 — admissão de rota do modo prévia (função pura) para o
      * modelo selecionado e a rota efetiva da tela (motor + hardware).
      */
-    private fun previewBlocksAdmission(modelLabel: String? = selectedModel?.label):
+    private fun previewBlocksAdmission(
+        modelLabel: String? = selectedModel?.label,
+        probeFilterVad: Boolean = true,
+    ):
         br.gov.sp.pcsp.launcher.livestream.PreviewBlockAdmission {
         val ort = WhisperOrtRoute.isEnabled(this)
         val hardwareLabel = if (ort) {
@@ -1930,35 +1935,36 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             ).label
         } else null
         val rota = PreviewBlockRouteAdmission.decideForSelection(modelLabel, ort, hardwareLabel)
-        // ASW7D2 §3.2 — o detector da regra escolhida entra na MESMA admissão:
-        // modelo/função nativa ausente ⇒ modo indisponível com motivo, sessão no
-        // ao vivo atual, escolha gravada intacta (StreamingEmuladoDecision).
-        return PreviewDetectorAvailability.combine(rota, previewDetectorAvailability())
+        // ASW7D2 §3.2 + ASW7E §2.1 — o detector da regra escolhida entra na
+        // MESMA admissão: modelo/função nativa ausente ⇒ modo indisponível com
+        // motivo, sessão no ao vivo atual, escolha gravada intacta
+        // (StreamingEmuladoDecision).
+        return PreviewDetectorAvailability.combine(rota, previewDetectorAvailability(probeFilterVad))
     }
 
     /**
-     * ASW7D2 §3.2 — estado do detector da regra escolhida na admissão do modo.
+     * ASW7E §2.1 — estado do detector da regra única na admissão do modo.
      *
-     * A sonda de `vadStreamOpen` usa caminho vazio: o `init` devolve nulo sem
-     * abrir contexto e o símbolo ausente continua lançando `UnsatisfiedLinkError`
-     * (capturado aqui) — não toca o modelo nem o `g_mutex` de inferência.
+     * A sonda de presença de `filterVad` chama o JNI com caminhos vazios: o
+     * `read_wav` falha antes de qualquer contexto e o símbolo ausente continua
+     * lançando `UnsatisfiedLinkError` (capturado aqui); não toca o modelo nem
+     * o `g_mutex` de inferência.
      */
-    private fun previewDetectorAvailability(): PreviewDetectorAvailability.State {
+    private fun previewDetectorAvailability(probeFilterVad: Boolean = true): PreviewDetectorAvailability.State {
         val regra = PreviewSpeechRuleSettings.SELECTED
         val modeloPresente = runCatching {
             val f = NativeDependencyManager.sileroModelFile(this)
             f.isFile && f.length() > 100_000L
         }.getOrDefault(false)
-        val streamPresente = if (PreviewDetectorAvailability.kind(regra) ==
-            PreviewDetectorAvailability.Kind.SILERO_STREAM
+        val filterVadPresente = if (PreviewDetectorAvailability.kind(regra) ==
+            PreviewDetectorAvailability.Kind.BLOCK_FILTER && probeFilterVad
         ) {
             runCatching {
-                val h = WhisperNative.vadStreamOpen("", 1)
-                if (h != 0L) runCatching { WhisperNative.vadStreamClose(h) }
+                WhisperNative.filterVad("", "", "", 1, 1)
                 true
             }.getOrDefault(false)
-        } else false
-        return PreviewDetectorAvailability.check(regra, modeloPresente, streamPresente)
+        } else true
+        return PreviewDetectorAvailability.check(regra, modeloPresente, filterVadPresente)
     }
 
     /** ADENDO ASW7D-01/02 — preferência lembrada em `SharedPreferences("whisper")`. */
@@ -1979,7 +1985,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     private fun showStreamingEmuladoHelp() {
         AlertDialog.Builder(this)
             .setTitle(StreamingEmuladoHelp.TITLE)
-            .setMessage(StreamingEmuladoHelp.text(previewBlocksAdmission()))
+            .setMessage(StreamingEmuladoHelp.text(
+                previewBlocksAdmission(probeFilterVad = streamingEmuladoPref().current()),
+            ))
             .setPositiveButton("OK", null)
             .show()
     }
@@ -1999,7 +2007,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         livePreviewBlocksSection.visibility = if (show) View.VISIBLE else View.GONE
         val checked = streamingEmuladoPref().current()
         if (checkboxLivePreviewBlocks.isChecked != checked) checkboxLivePreviewBlocks.isChecked = checked
-        val admission = previewBlocksAdmission(label)
+        val admission = previewBlocksAdmission(label, probeFilterVad = checked)
         val controlsEnabled = !isBusy && !whiteRecordingActive && !whiteRecordingFinishing && !liveMicActive &&
             jobOrtNaTela == null
         checkboxLivePreviewBlocks.isEnabled = controlsEnabled && admission.available
@@ -6594,10 +6602,13 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     }.getOrDefault(false)
                 }
                 terminalSinkAtual = sinkDoJob
-                val admissaoPrevia = previewBlocksAdmission(model.label)
                 val preferenciaGravada = if (selectorPrefs.contains(WhisperPreviewModeSettings.KEY)) {
                     selectorPrefs.getBoolean(WhisperPreviewModeSettings.KEY, WhisperPreviewModeSettings.DEFAULT)
                 } else null
+                // Modo desmarcado não chama `filterVad` nem na sonda de admissão.
+                val admissaoPrevia = previewBlocksAdmission(
+                    model.label, probeFilterVad = preferenciaGravada != false,
+                )
                 val decisaoStreaming = StreamingEmuladoDecision.decidir(
                     preferenciaGravada, model.label, admissaoPrevia,
                 )
@@ -8252,31 +8263,31 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         // continua sendo o contrato ASW-LA2; o texto dos blocos fica em trilha
         // separada e nunca é publicado no committer/COMMITTED da prévia.
         val previewSpeechRule = PreviewSpeechRuleSettings.SELECTED
-        // ASW7D2 §3.3 — o Silero do modo só é aberto com o modo ligado: com a
-        // checkbox desmarcada 0 aberturas (o teste conta as aberturas).
-        val previewSileroVad = openPreviewSileroVadIfMode(previewBlocksMode) {
-            if (!PreviewSpeechRuleSettings.usesSilero(previewSpeechRule)) {
-                null
-            } else {
-                val model = runCatching { NativeDependencyManager.sileroModelFile(this) }.getOrNull()
-                if (model != null && model.isFile) {
-                    WhisperSileroVadStream.open(model.absolutePath, threads = 4)
-                } else {
-                    Log.w(TAG, "ASW7D2: modelo Silero ausente; Streaming emulado indisponível (sem fallback)")
-                    null
-                }
-            }
-        }
+        // ASW7E §2.1 — porta Silero por bloco, criada só com o modo ligado (0
+        // chamadas a `filterVad` com o modo desmarcado). Modelo ausente no
+        // runtime vira Failure na porta (conta como fala e vai ao recibo); a
+        // admissão já impede abrir o modo sem modelo + filterVad.
+        val previewGate: br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechGate? =
+            if (previewBlocksMode && PreviewSpeechRuleSettings.usesBlockGate(previewSpeechRule)) {
+                val modelo = runCatching { NativeDependencyManager.sileroModelFile(this) }.getOrNull()
+                val gateDir = File(cacheDir, "asw7e-porta").also { runCatching { it.mkdirs() } }
+                PreviewBlockFilterVadGate(
+                    modelPath = { modelo?.takeIf { it.isFile && it.length() > 100_000L }?.absolutePath },
+                    filterVad = { input, output, model, mode, level ->
+                        WhisperNative.filterVad(input, output, model, mode, level)
+                    },
+                    tempDir = gateDir,
+                )
+            } else null
         val previewBlocks: br.gov.sp.pcsp.launcher.PreviewBlockSession? = if (previewBlocksMode) {
             runCatching {
                 br.gov.sp.pcsp.launcher.PreviewBlockSession(
                     cacheDir = cacheDir,
                     sessionId = "gen${sessionGeneration}-${System.currentTimeMillis()}",
                     speechRule = previewSpeechRule,
-                    sileroVad = previewSileroVad,
+                    gate = previewGate,
                 )
             }.getOrElse { t ->
-                runCatching { previewSileroVad?.close() }
                 Log.w(TAG, "ASW7A: não foi possível abrir a sessão de blocos: ${t.message}")
                 null
             }
@@ -8528,7 +8539,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
         // ASW7A — decodifica o bloco que já ocupa o motor (agenda.beginDecode
         // feito pelo chamador) e registra o resultado na trilha final.
         // ASW7A2 §2.3 — pode ser um TURNO de fatia `[decodedUntil, inFlightEnd)`.
-        fun decodePreviewBlockEmVoo(rec: PreviewBlockRecord) {
+        fun decodePreviewBlockEmVoo(rec: PreviewBlockRecord, awaitGate: Boolean = false) {
             val pb = previewBlocks ?: return
             val from = rec.decodedUntilSample
             val upTo = rec.inFlightEndSample.takeIf { it > from && it <= rec.weSample } ?: rec.weSample
@@ -8537,16 +8548,29 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             livePreviewBlocksInFlightEstimateMs = est
             livePreviewBlocksInFlightStartedAtMs = SystemClock.elapsedRealtime()
             val t0 = SystemClock.elapsedRealtime()
-            val decode = if (ortBlockDecode != null) {
+            var decode = if (ortBlockDecode != null) {
                 decodeBlockOrt(sessao, rec, ortBlockDecode, from, upTo, pad)
             } else {
                 decodeBlockViaCpp(sessao, rec, liveSettings, sessionGeneration, tokenReserva, from, upTo, pad)
+            }
+            // ASW7E §2.1 — no Parar a porta e o decode da cauda correm em
+            // paralelo; o texto só entra se a porta aprovar ou falhar. O
+            // `NoSpeech` descarta o texto (o bloco fica NO_SPEECH resolvido).
+            if (awaitGate && pb.awaitGateOutcome(rec.index) is PreviewBlockGateOutcome.NoSpeech) {
+                decode = decode.copy(kind = PreviewBlockDecodeKind.NO_SPEECH, text = "")
             }
             val wallMs = SystemClock.elapsedRealtime() - t0
             livePreviewBlocksInFlightStartedAtMs = 0L
             livePreviewBlocksInFlightEstimateMs = 0.0
             pb.agenda.endDecode()
             val after = pb.completeDecode(rec.index, decode)
+            val gateNow = pb.gateOutcomeNow(rec.index)
+            val gateLabel = when (gateNow) {
+                is PreviewBlockGateOutcome.Speech -> "Speech"
+                is PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
+                is PreviewBlockGateOutcome.Failure -> "Failure"
+                null -> "-"
+            }
             liveEvent(
                 "live_preview_block",
                 sessionGeneration,
@@ -8557,6 +8581,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     "\"close\":\"${rec.close.name}\",\"state\":\"${after.state.name}\"," +
                     "\"attempts\":${after.attempts},\"decode_s\":${after.decodeS}," +
                     "\"wall_ms\":$wallMs,\"route\":\"${decode.route ?: "-"}\"," +
+                    "\"gate\":\"$gateLabel\"," +
                     "\"loop_abortado\":${after.loopAborted},\"truncado\":${after.truncado}," +
                     "\"error\":\"${jsonEscape(after.error ?: "")}\""
             )
@@ -8590,7 +8615,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     pb.agenda.endDecode()
                     break
                 }
-                decodePreviewBlockEmVoo(rec)
+                decodePreviewBlockEmVoo(rec, awaitGate = true)
             }
             publishPreviewBlocksText(sessionGeneration, pb, sessao)
         }
@@ -8608,7 +8633,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     pb.markError("dois decodes simultâneos (fila final)")
                     break
                 }
-                val rec = pb.nextPending()
+                val rec = pb.nextPending(waitForGate = true)
                 if (rec == null) {
                     pb.agenda.endDecode()
                     break
@@ -8668,7 +8693,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     if (decisaoAtraso.preferPreview) {
                         previaDaGuarda = sessao.onTick()
                     }
-                    if (previaDaGuarda == null && previewBlocks.pendingCount() > 0) {
+                    if (previaDaGuarda == null && previewBlocks.readyPendingCount() > 0) {
                         val pendingAgora = previewBlocks.pendingCount()
                         if (!previewBlocks.agenda.beginDecode(PreviewBlockAgenda.OWNER_BLOCK)) {
                             previewBlocks.markError("dois decodes simultâneos")
@@ -8809,6 +8834,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             runCatching { captureThread.join(1500) }
         }
 
+        try {
         val receipt = sessao.finalize()
         val terminalPrevioContrato = sessao.terminalOrNull() ?: JobTerminalState.ERROR
         val terminal: JobTerminalState
@@ -8820,7 +8846,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             // visual e não exporta nada. Cancelamento explícito vence.
             if (!previewBlocksStopped) previewBlocks.markCancelled()
             if (previewBlocksEndSample <= 0L) previewBlocksEndSample = sessao.capturedSamples()
-            previewBlocks.close()
+            // ASW7E §2.1 — a sessão (áudio + thread da porta) fica viva durante a
+            // conclusão (T2): blocos `CONCLUDING` ainda esperam a porta. O close
+            // é no finally, depois do `preview_final_completo`.
             val end = previewBlocksEndSample
             terminal = previewBlocks.terminal(end)
             textoFinal = previewBlocks.exportText(end)
@@ -8897,11 +8925,18 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             // declara a contagem, os trechos (ms) e os motivos; cada trecho já
             // conta como fala e foi decodificado.
             val detectorJson = PreviewDetectorReceipt.fields(pb.detectorFailures())
+            // ASW7E §2.1 — tempo/resultado da porta por bloco (bancada e P8).
+            val gateJson = pb.gateInfos().joinToString(",", "[", "]") { g ->
+                "{" +
+                    "\"ws\":${g.wsSample / 16L},\"we\":${g.weSample / 16L}," +
+                    "\"outcome\":\"${g.outcome}\",\"ms\":${g.elapsedS * 1000.0}," +
+                    "\"reason\":\"${jsonEscape(g.reason ?: "")}\"}"
+            }
             liveEvent(
                 "live_preview_blocks_terminal",
                 sessionGeneration,
                 fields = "\"terminal\":\"${terminal.wire}\",\"regra_fala\":\"${pb.rule.name}\"," +
-                    "$detectorJson,\"blocos\":${pb.track.blocks.size}," +
+                    "$detectorJson,\"porta\":$gateJson,\"blocos\":${pb.track.blocks.size}," +
                     "\"parciais\":$parcial,\"t1_ms\":$t1Ms," +
                     "\"fase_previa\":\"${terminalPrevioContrato.wire}\"," +
                     "\"fila_max\":${pb.agenda.maxPendingQueue}," +
@@ -9052,7 +9087,7 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                         conclusaoErro = "dois decodes simultâneos (conclusão)"
                         break
                     }
-                    val rec = pb.nextPending()
+                    val rec = pb.nextPending(waitForGate = true)
                     if (rec == null) {
                         pb.agenda.endDecode()
                         break
@@ -9113,7 +9148,10 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 )
             }
         }
-        liveStreamSessionGate.release()
+        } finally {
+            runCatching { previewBlocks?.close() }
+            liveStreamSessionGate.release()
+        }
     }
 
     /**

@@ -159,6 +159,32 @@ class PreviewBlockFinalTrack(
         return updated
     }
 
+    /**
+     * ASW7E §2.1 — a porta de fala por bloco rejeitou o trecho como
+     * `NoSpeech`: o bloco vira `NO_SPEECH` sem decodificar, resolvido e sem
+     * texto. Bloco já em voo (decode paralelo do Parar) não muda aqui: o
+     * chamador descarta o texto ao ver o resultado da porta. Fatias
+     * `CONCLUDING` também são resolvidas (não vão para a conclusão).
+     */
+    fun markGateNoSpeech(index: Int, route: String = "filterVad"): PreviewBlockRecord {
+        require(index in list.indices) { "bloco inexistente: $index" }
+        val rec = list[index]
+        if (rec.state != PreviewBlockState.PENDING && rec.state != PreviewBlockState.CONCLUDING) return rec
+        val updated = rec.copy(
+            state = PreviewBlockState.NO_SPEECH,
+            text = "",
+            done = true,
+            decodedUntilSample = rec.weSample,
+            route = route,
+            error = null,
+            deferred = false,
+            inFlightEndSample = 0L,
+        )
+        list[index] = updated
+        invalidate()
+        return updated
+    }
+
     /** Marca o Parar pedido: aberto passa a terminar `PARTIAL` e a conclusão é devida. */
     fun markStopRequested() {
         stopRequested = true

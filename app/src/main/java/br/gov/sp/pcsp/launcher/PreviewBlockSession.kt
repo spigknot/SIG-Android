@@ -4,44 +4,43 @@ import br.gov.sp.pcsp.launcher.livestream.PreviewBlockAgenda
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockClose
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecode
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockFinalTrack
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateEvaluation
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRecord
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSegmenter
-import br.gov.sp.pcsp.launcher.livestream.PreviewBlockState
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechGate
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechRule
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockState
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockStopPolicy
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockWindow
-import br.gov.sp.pcsp.launcher.livestream.PreviewSileroVad
 import br.gov.sp.pcsp.launcher.livestream.PreviewStopPlan
 import java.io.Closeable
 import java.io.File
+import java.util.ArrayDeque
 
 /**
- * ASW7A §2.2-§2.7 + ASW7A2 §2.1/§2.3/§2.4 — sessão PURE do modo "ao vivo como
- * prévia": liga o [PreviewBlockSegmenter] (C20-X0 + porta de fala) à
- * [PreviewBlockFinalTrack], à [PreviewBlockAgenda] (motor único) e ao
- * [WhisperSessionAudio] (WAV incremental da sessão).
+ * ASW7A §2.2-§2.7 + ASW7A2 §2.1/§2.3/§2.4 + ASW7E §2.1 — sessão PURE do modo
+ * "Streaming emulado": liga o [PreviewBlockSegmenter] à [PreviewBlockFinalTrack],
+ * à [PreviewBlockAgenda] (motor único) e ao [WhisperSessionAudio] (WAV
+ * incremental da sessão).
  *
  * A captura entrega PCM16LE par a [onCapturePcm] (thread do leitor); o worker da
  * sessão consome blocos com [nextPending]/[completeDecode] e NUNCA pede prévia
- * enquanto houver bloco pendente (o chamador consulta [pendingCount] antes de
- * agendar a passada de prévia — a passada é pulada, não enfileirada). A guarda
- * de atraso (ASW7A2 §2.3) alterna bloco e prévia via [PreviewBlockAgenda]/
- * `PreviewBlockLagGuard` e usa [nextPending] com limite de turno quando a rota
- * é forçada.
+ * enquanto houver bloco pronto para decodificar. A ASW7E acrescenta a **porta
+ * de fala por bloco** ([gate], `WhisperNative.filterVad` modo 1 nível 1): cada
+ * bloco fechado é enfileirado para uma thread própria de porta (fora da captura
+ * e sem segurar a prévia); enquanto a porta não termina, o bloco não entra na
+ * fila de decode ([readyPendingCount] continua 0) e a prévia pode rodar. Porta
+ * `NoSpeech` marca o bloco `NO_SPEECH` sem decodificar; falha da porta conta
+ * como fala e vai para o recibo. No Parar, a porta do último bloco roda em
+ * paralelo com o decode da cauda ([awaitGateOutcome]) e o texto só entra se a
+ * porta aprovar ou falhar.
  *
- * No Parar, [onStop] fecha o bloco aberto em `finalAudioEnd` com a regra
- * pré-registrada de orçamento (2,5 s de estimativa; corte no quadro de menor
- * energia; cauda que não cabe vira `CONCLUDING` — decodificável na conclusão
- * depois do terminal, T2). Bloco aberto sem fala vira `NO_SPEECH` sem decode.
- * A cauda do plano do Parar é decodificada no T1 via [nextStopTailPending];
- * a fila anterior e as fatias `CONCLUDING` ficam para a conclusão via
- * [nextPending]. O EOF fecha o bloco aberto sem pad e sem divisão. O terminal
- * é o da trilha final; a prévia não entra aqui e não pode ser exportada.
- * ASW7D2 §3.2 — a regra pedida é a regra efetiva: **não existe fallback** para
- * o limiar relativo (a). Detector ausente ao iniciar ⇒ a admissão do modo
- * fica indisponível com motivo (`PreviewDetectorAvailability`) e a sessão usa
- * o ao vivo atual. ASW7D2 §3.1 — falha do Silero por quadro (NaN/exceção)
- * conta como fala e o trecho vai para o recibo (`detectorFailures`).
+ * A regra pedida é a regra efetiva: **não existe fallback** para limiar
+ * relativo. Detector ausente ao iniciar ⇒ a admissão do modo fica indisponível
+ * com motivo (`PreviewDetectorAvailability`) e a sessão usa o ao vivo atual.
+ * A regra [PreviewBlockSpeechRule.ASW7A2_LEGACY] (controle das 36 geometrias,
+ * nunca selecionável no app) não usa a porta.
  */
 class PreviewBlockSession(
     cacheDir: File,
@@ -49,31 +48,42 @@ class PreviewBlockSession(
     nowMs: () -> Long = { System.currentTimeMillis() },
     private val tailPadSamples: Long = 300L * 16L,
     speechRule: PreviewBlockSpeechRule = PreviewBlockSpeechRule.ASW7A2_LEGACY,
-    private val sileroVad: PreviewSileroVad? = null,
+    private val gate: PreviewBlockSpeechGate? = null,
 ) : Closeable {
 
-    private val lock = Any()
+    private val lock = java.lang.Object()
+    private val gateLock = java.lang.Object()
 
-    /**
-     * ASW7D2 §3.2 — a regra pedida é a regra efetiva (sem fallback para o
-     * limiar relativo). Detector ausente é barrado na admissão do modo
-     * (`PreviewDetectorAvailability`), não aqui.
-     */
+    /** ASW7E §2.1 — a regra pedida é a regra efetiva (sem fallback). */
     val rule: PreviewBlockSpeechRule = speechRule
 
     val segmenter: PreviewBlockSegmenter = PreviewBlockSegmenter(
         minPauseSamples = if (rule == PreviewBlockSpeechRule.ASW7A2_LEGACY) {
             PreviewBlockSegmenter.MIN_PAUSE_MS * 16L
         } else {
-            PreviewBlockSegmenter.MIN_PAUSE_MS_ASW7D * 16L
+            PreviewBlockSegmenter.MIN_PAUSE_MS_ASW7E * 16L
         },
         rule = rule,
-        sileroProb = sileroVad?.let { vad -> { window: Long -> vad.probability(window) } },
-        startGate = PreviewSpeechRuleSettings.usesStartGate(rule),
     )
     val track: PreviewBlockFinalTrack = PreviewBlockFinalTrack(tailPadSamples)
     val agenda: PreviewBlockAgenda = PreviewBlockAgenda(nowMs)
     val audio: WhisperSessionAudio = WhisperSessionAudio.open(cacheDir, sessionId)
+
+    /** Porta silenciosa só existe na regra efetiva e quando o chamador a fornece. */
+    private val gateActive: Boolean =
+        PreviewSpeechRuleSettings.usesBlockGate(rule) && gate != null
+
+    private data class GateKey(val ws: Long, val we: Long)
+
+    private val gateQueue = ArrayDeque<GateKey>()
+    private val gateQueued = HashSet<GateKey>()
+    private val gateResults = HashMap<GateKey, PreviewBlockGateEvaluation>()
+    private val blockGate = HashMap<Int, GateKey>()
+    private val gateBlocks = HashMap<GateKey, MutableList<Int>>()
+    private val gateFailures = ArrayList<PreviewDetectorFailure>()
+    private val gateLog = ArrayList<PreviewBlockGateInfo>()
+    private var gateThread: Thread? = null
+    private var gateClosed = false
 
     private var stopped = false
     private var eof = false
@@ -84,29 +94,21 @@ class PreviewBlockSession(
     val stopPlan: PreviewStopPlan? get() = synchronized(lock) { lastStopPlan }
 
     /**
-     * ASW7D2 §3.1 — falhas do detector para o recibo: trechos em que o Silero
-     * por quadro devolveu `NaN`/exceção (ou o provider faltou). Cada trecho já
-     * conta como fala e é decodificado; o recibo declara o trecho e o motivo.
+     * ASW7E §2.1 — falhas da porta de fala para o recibo: cada bloco em que a
+     * porta retornou erro real (não `NoSpeech`) conta como fala, é decodificado
+     * e o trecho/motivo entra nos campos `detector_falhas*`.
      */
     fun detectorFailures(): List<PreviewDetectorFailure> = synchronized(lock) {
-        val out = ArrayList<PreviewDetectorFailure>()
-        if (PreviewSpeechRuleSettings.usesSilero(rule)) {
-            for (range in segmenter.sileroFailureRanges()) {
-                out.add(
-                    PreviewDetectorFailure(
-                        range.first,
-                        range.last + 1L,
-                        "Silero por quadro: probabilidade NaN ou falha do provider",
-                    ),
-                )
-            }
-        }
-        out
+        gateFailures.toList()
     }
+
+    /** ASW7E §2.1 — tempo/resultado da porta por bloco (recibo e bancada). */
+    fun gateInfos(): List<PreviewBlockGateInfo> = synchronized(lock) { gateLog.toList() }
 
     /**
      * Consome PCM da captura: grava o áudio da sessão (incremental), alimenta o
-     * segmentador e enfileira os blocos fechados por pausa/teto. Devolve `false`
+     * segmentador e enfileira os blocos fechados por pausa/teto. A porta de
+     * fala roda em thread própria; a captura nunca a executa. Devolve `false`
      * se a sessão já foi fechada/cancelada (o PCM é ignorado).
      */
     fun onCapturePcm(bytes: ByteArray, length: Int = bytes.size): Boolean = synchronized(lock) {
@@ -118,11 +120,11 @@ class PreviewBlockSession(
             // segue com o MESMO PCM entregue ao segmentador.
             audioError = t.message ?: t.javaClass.simpleName
         }
-        // ASW7D §2 — o Silero consome o MESMO PCM antes do segmentador; as
-        // probabilidades ficam indexadas por janela de 32 ms.
-        runCatching { sileroVad?.accept(bytes, 0, length) }
         val closed = segmenter.feed(bytes, 0, length)
-        for (b in closed) track.addClosed(b)
+        for (b in closed) {
+            val rec = track.addClosed(b)
+            registerGateForBlock(rec.index, b.wsSample, b.weSample)
+        }
         true
     }
 
@@ -135,6 +137,15 @@ class PreviewBlockSession(
     /** Blocos fechados e ainda pendentes de decode (fila normal). */
     fun pendingCount(): Int = synchronized(lock) { track.pendingCount() }
 
+    /**
+     * ASW7E §2.1 — blocos PENDING cuja porta de fala já decidiu (ou não há
+     * porta): só estes podem ir ao motor. Usado pelo worker para não segurar a
+     * prévia enquanto a porta de um bloco novo está em andamento.
+     */
+    fun readyPendingCount(): Int = synchronized(lock) {
+        track.blocks.count { it.state == PreviewBlockState.PENDING && gateReadyLocked(it.index) }
+    }
+
     /** Blocos abertos de qualquer tipo (fila + fatias da conclusão). */
     fun unresolvedCount(): Int = synchronized(lock) { track.unresolvedCount() }
 
@@ -142,30 +153,77 @@ class PreviewBlockSession(
      * Pega o primeiro bloco aberto (PENDING ou fatia CONCLUDING) e o marca em
      * voo (o chamador decodifica UMA vez). [maxTurnSamples] limita o turno
      * (ASW7A2 §2.3 — guarda de atraso); `Long.MAX_VALUE` = bloco inteiro.
+     * Com a porta ativa, [waitForGate] decide se o chamador espera a porta
+     * (conclusão/EOF) ou se prefere `null` para rodar a prévia no intervalo.
      */
-    fun nextPending(maxTurnSamples: Long = Long.MAX_VALUE): PreviewBlockRecord? = synchronized(lock) {
-        val first = track.blocks.firstOrNull { it.state == PreviewBlockState.PENDING || it.state == PreviewBlockState.CONCLUDING }
-            ?: return@synchronized null
-        val remaining = first.weSample - first.decodedUntilSample
-        if (maxTurnSamples >= remaining) {
-            track.beginDecode(first.index)
-        } else {
-            track.beginDecodeUpTo(first.index, first.decodedUntilSample + maxTurnSamples)
+    fun nextPending(
+        maxTurnSamples: Long = Long.MAX_VALUE,
+        waitForGate: Boolean = false,
+    ): PreviewBlockRecord? = synchronized(lock) {
+        while (true) {
+            val first = track.blocks.firstOrNull {
+                it.state == PreviewBlockState.PENDING || it.state == PreviewBlockState.CONCLUDING
+            } ?: return@synchronized null
+            if (gateReadyLocked(first.index)) {
+                val remaining = first.weSample - first.decodedUntilSample
+                if (maxTurnSamples >= remaining) {
+                    track.beginDecode(first.index)
+                } else {
+                    track.beginDecodeUpTo(first.index, first.decodedUntilSample + maxTurnSamples)
+                }
+                return@synchronized first
+            }
+            if (!waitForGate) return@synchronized null
+            lock.wait(50L)
         }
+        @Suppress("UNREACHABLE_CODE")
+        null
     }
 
     /**
      * ASW7A2 §2.4 — primeiro `PENDING` da cauda do plano do Parar (T1),
-     * mesmo com fila anterior pendente (que fica para a conclusão).
+     * mesmo com fila anterior pendente (que fica para a conclusão). A ASW7E
+     * devolve o bloco mesmo com a porta ainda em andamento: o decode da cauda
+     * roda em paralelo com a porta e [awaitGateOutcome] decide o texto.
      */
     fun nextStopTailPending(): PreviewBlockRecord? = synchronized(lock) {
         val first = track.firstStopTailPending() ?: return@synchronized null
         track.beginStopTailDecode(first.index)
     }
 
+    /**
+     * ASW7E §2.1 — resultado da porta para o bloco (bloqueia até a porta
+     * decidir). `null` quando não há porta ativa. Usado no Parar depois do
+     * decode paralelo do último bloco.
+     */
+    fun awaitGateOutcome(index: Int): PreviewBlockGateOutcome? = synchronized(lock) {
+        if (!gateActive) return@synchronized null
+        val key = blockGate[index] ?: return@synchronized null
+        while (!gateResults.containsKey(key)) lock.wait(50L)
+        gateResults[key]?.outcome
+    }
+
+    /** ASW7E §2.1 — resultado já disponível da porta para o bloco (sem esperar). */
+    fun gateOutcomeNow(index: Int): PreviewBlockGateOutcome? = synchronized(lock) {
+        val key = blockGate[index] ?: return@synchronized null
+        gateResults[key]?.outcome
+    }
+
     /** Aplica o decode do bloco em voo (retentativa de I/O fica a critério da trilha). */
     fun completeDecode(index: Int, decode: PreviewBlockDecode): PreviewBlockRecord = synchronized(lock) {
         track.completeDecode(index, decode)
+    }
+
+    /**
+     * ASW7E §2.1 — bloqueia a conclusão de um bloco marcado `NO_SPEECH` pela
+     * porta quando o decode já tinha sido iniciado em paralelo no Parar: o
+     * texto decodificado é descartado e o bloco fica `NO_SPEECH`.
+     */
+    fun completeDecodeNoSpeech(index: Int, decode: PreviewBlockDecode): PreviewBlockRecord = synchronized(lock) {
+        track.completeDecode(
+            index,
+            decode.copy(kind = br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecodeKind.NO_SPEECH, text = ""),
+        )
     }
 
     /**
@@ -186,6 +244,9 @@ class PreviewBlockSession(
      * Devolve o plano da divisão (ou `null` se não havia bloco aberto).
      * Bloco aberto sem fala fecha `NO_SPEECH` sem plano de decode; as fatias
      * que não couberem no orçamento entram `CONCLUDING` (conclusão em T2).
+     * ASW7E §2.1 — o bloco aberto é enfileirado na porta antes do plano (a
+     * porta decidirá `NO_SPEECH` sobre todas as fatias); as fatias mapeiam
+     * para a mesma chave de porta do bloco aberto.
      */
     fun onStop(finalEndSample: Long, inFlightRemainingMs: Double): PreviewStopPlan? = synchronized(lock) {
         if (stopped) return@synchronized lastStopPlan
@@ -197,6 +258,7 @@ class PreviewBlockSession(
             lastStopPlan = null
             return@synchronized null
         }
+        val openKey = if (gateActive) GateKey(open.wsSample, open.weSample) else null
         if (!open.hasSpeech) {
             val plan = PreviewStopPlan(
                 openWsSample = open.wsSample,
@@ -207,7 +269,8 @@ class PreviewBlockSession(
                 parts = emptyList(),
             )
             track.markStopTailStart(track.blocks.size)
-            track.addClosed(open)
+            val rec = track.addClosed(open)
+            registerGateForBlock(rec.index, open.wsSample, open.weSample, openKey)
             lastStopPlan = plan
             return@synchronized plan
         }
@@ -219,22 +282,23 @@ class PreviewBlockSession(
             padSamples = tailPadSamples,
             floorSamples = PreviewBlockSegmenter.FLOOR_MS * 16L,
         )
-        addStopPlan(plan)
+        addStopPlan(plan, open.wsSample, open.weSample, openKey)
         lastStopPlan = plan
         plan
     }
 
-    private fun addStopPlan(plan: PreviewStopPlan) {
+    private fun addStopPlan(plan: PreviewStopPlan, openWs: Long, openWe: Long, openKey: GateKey?) {
         track.markStopTailStart(track.blocks.size)
         for (p in plan.parts) {
             val ends = p.weSample == plan.openWeSample
             val close = if (ends) PreviewBlockClose.STOP else PreviewBlockClose.SPLIT
             val w = PreviewBlockWindow(track.blocks.size, p.wsSample, p.weSample, close, hasSpeech = true)
-            if (p.decode) {
+            val rec = if (p.decode) {
                 track.addClosed(w)
             } else {
                 track.addDeferred(w, "PARCIAL: orçamento do Parar (2,5 s) esgotado")
             }
+            registerGateForBlock(rec.index, openWs, openWe, openKey)
         }
     }
 
@@ -243,7 +307,10 @@ class PreviewBlockSession(
         if (eof) return@synchronized emptyList()
         eof = true
         val closed = segmenter.finish(endSample, PreviewBlockClose.EOF)
-        for (b in closed) track.addClosed(b)
+        for (b in closed) {
+            val rec = track.addClosed(b)
+            registerGateForBlock(rec.index, b.wsSample, b.weSample)
+        }
         closed
     }
 
@@ -261,10 +328,129 @@ class PreviewBlockSession(
     fun exportText(endSample: Long): String = synchronized(lock) { track.exportText(endSample) }
 
     override fun close() {
+        // Fecha a porta primeiro: thread própria, sem esperar a captura/worker.
+        runCatching {
+            synchronized(gateLock) {
+                gateClosed = true
+                gateQueue.clear()
+                gateQueued.clear()
+                gateLock.notifyAll()
+            }
+            gateThread?.interrupt()
+        }
         synchronized(lock) {
             stopped = true
             runCatching { audio.close() }
-            runCatching { sileroVad?.close() }
+        }
+    }
+
+    // ---------------------------------------------------------------- porta
+
+    private fun registerGateForBlock(index: Int, ws: Long, we: Long, preKey: GateKey? = null) {
+        if (!gateActive) return
+        val key = preKey ?: GateKey(ws, we)
+        blockGate[index] = key
+        gateBlocks.getOrPut(key) { ArrayList() }.add(index)
+        // A porta pode já ter decidido este mesmo bloco (fatias do Parar ou
+        // reavaliação); aplica o veredito sem perder a marcação NO_SPEECH.
+        val decided = gateResults[key]
+        if (decided != null) {
+            if (decided.outcome is PreviewBlockGateOutcome.NoSpeech) track.markGateNoSpeech(index)
+            return
+        }
+        synchronized(gateLock) {
+            // `preKey` é o bloco aberto fechado pelo Parar: prioriza a porta dele
+            // para o T1 não ficar atrás da fila de portas de blocos antigos.
+            val priority = preKey != null
+            if (!gateQueued.contains(key)) {
+                if (priority) gateQueue.addFirst(key) else gateQueue.addLast(key)
+                gateQueued.add(key)
+            } else if (priority && gateQueue.firstOrNull() != key) {
+                gateQueue.remove(key)
+                gateQueue.addFirst(key)
+            }
+            if (gateThread == null) {
+                gateThread = Thread({ gateLoop() }, "asw7e-block-gate").also {
+                    it.isDaemon = true
+                    it.start()
+                }
+            }
+        }
+    }
+
+    private fun gateReadyLocked(index: Int): Boolean {
+        if (!gateActive) return true
+        val key = blockGate[index] ?: return true
+        return gateResults.containsKey(key)
+    }
+
+    private fun gateLoop() {
+        while (true) {
+            val key = synchronized(gateLock) {
+                while (gateQueue.isEmpty() && !gateClosed) gateLock.wait()
+                if (gateQueue.isEmpty() && gateClosed) return
+                val next = gateQueue.removeFirst()
+                gateQueued.remove(next)
+                next
+            }
+            val pcm = readSessionAudioPcm(key.ws, key.we, 0L)
+            val evaluation: PreviewBlockGateEvaluation = if (pcm == null) {
+                PreviewBlockGateEvaluation(
+                    PreviewBlockGateOutcome.Failure("PCM do bloco indisponível [${key.ws},${key.we})"),
+                    0.0,
+                )
+            } else {
+                try {
+                    gate!!.evaluate(pcm, key.ws, key.we)
+                } catch (t: Throwable) {
+                    PreviewBlockGateEvaluation(
+                        PreviewBlockGateOutcome.Failure(
+                            "porta de fala: ${t.javaClass.simpleName}: ${t.message ?: ""}".trim(),
+                        ),
+                        0.0,
+                    )
+                }
+            }
+            synchronized(lock) {
+                gateResults[key] = evaluation
+                val outcome = evaluation.outcome
+                val reason = (outcome as? PreviewBlockGateOutcome.Failure)?.reason
+                gateLog.add(
+                    PreviewBlockGateInfo(
+                        wsSample = key.ws,
+                        weSample = key.we,
+                        outcome = when (outcome) {
+                            is PreviewBlockGateOutcome.Speech -> "Speech"
+                            is PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
+                            is PreviewBlockGateOutcome.Failure -> "Failure"
+                        },
+                        elapsedS = evaluation.elapsedS,
+                        reason = reason,
+                    ),
+                )
+                if (outcome is PreviewBlockGateOutcome.Failure) {
+                    gateFailures.add(
+                        PreviewDetectorFailure(
+                            key.ws, key.we,
+                            reason ?: "falha na porta de fala (filterVad)",
+                        ),
+                    )
+                }
+                if (outcome is PreviewBlockGateOutcome.NoSpeech) {
+                    for (index in gateBlocks[key].orEmpty()) track.markGateNoSpeech(index)
+                }
+                lock.notifyAll()
+            }
         }
     }
 }
+
+/** ASW7E §2.1 — recibo de uma avaliação da porta de fala por bloco. */
+data class PreviewBlockGateInfo(
+    val wsSample: Long,
+    val weSample: Long,
+    /** `Speech`, `NoSpeech` ou `Failure`. */
+    val outcome: String,
+    val elapsedS: Double,
+    val reason: String?,
+)

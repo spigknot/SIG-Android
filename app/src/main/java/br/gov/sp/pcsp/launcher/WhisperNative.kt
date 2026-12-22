@@ -34,16 +34,6 @@ object WhisperNative {
     ): String
     external fun cancelTranscription()
 
-    /**
-     * ASW7D §2 — Silero VAD por janela de 32 ms (512 amostras) pelo caminho
-     * nativo do `whisper.cpp` já empacotado (`whisper_vad_detect_speech_no_reset`
-     * + `whisper_vad_probs`). Handle 0 = falha ao carregar o modelo/contexto.
-     * `vadStreamFeed` devolve uma probabilidade por janela de 512 amostras.
-     */
-    external fun vadStreamOpen(modelPath: String, threads: Int): Long
-    external fun vadStreamFeed(handle: Long, samples: FloatArray): FloatArray
-    external fun vadStreamReset(handle: Long)
-    external fun vadStreamClose(handle: Long)
     /** W09: fronteira de sessão — limpa pedido de cancelamento pendente para que
      * um cancelamento de uma sessão anterior não vaze para esta. Deve ser
      * chamado no início de cada execução (transcrição em lote/gravação/live).

@@ -3,49 +3,48 @@ package br.gov.sp.pcsp.launcher
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockAdmission
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockAdmissionStatus
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechRule
-import br.gov.sp.pcsp.launcher.livestream.PreviewSileroVad
 
 /**
- * ASW7D2 §3.2 — disponibilidade do **detector da regra escolhida** na admissão
- * do "Streaming emulado", pela mesma via da admissão por rota
+ * ASW7E §2.1 — disponibilidade do **detector da regra única** na admissão do
+ * "Streaming emulado", pela mesma via da admissão por rota
  * ([PreviewBlockAdmission]).
  *
- * A regra continua [PreviewSpeechRuleSettings.SELECTED] (célula b, `SILERO_VAD`):
- * nenhuma das células medidas por esta rodada atendeu a todos os critérios, e
- * a escolha final é de Gustavo. A regra de Silero por quadro exige o **modelo**
- * presente e a **função nativa** `vadStream*` — se faltar algum, o Streaming
- * emulado fica indisponível com motivo e a sessão usa o ao vivo atual; a
- * escolha gravada do usuário não é tocada. Regras sem detector (`ASW7A2_LEGACY`,
- * `NOISE_RELATIVE`) não exigem nada. **Não há fallback** para o limiar relativo.
+ * A regra efetiva [PreviewSpeechRuleSettings.SELECTED] (pausa por energia +
+ * porta Silero por bloco) exige o **modelo** Silero presente e a **função
+ * nativa** `WhisperNative.filterVad` — se faltar algum, o Streaming emulado
+ * fica indisponível com motivo e a sessão usa o ao vivo atual; a escolha
+ * gravada do usuário não é tocada. Não há fallback para limiar relativo.
+ * A regra de controle `ASW7A2_LEGACY` não é selecionável no app e não exige
+ * detector.
  *
  * Puro: sem Android, sem I/O e sem relógio.
  */
 object PreviewDetectorAvailability {
 
-    enum class Kind { NONE, SILERO_STREAM }
+    enum class Kind { NONE, BLOCK_FILTER }
 
     data class State(val available: Boolean, val reason: String)
 
     fun kind(rule: PreviewBlockSpeechRule): Kind = when (rule) {
-        PreviewBlockSpeechRule.ASW7A2_LEGACY, PreviewBlockSpeechRule.NOISE_RELATIVE -> Kind.NONE
-        PreviewBlockSpeechRule.SILERO_VAD, PreviewBlockSpeechRule.SILERO_GATE_NOISE_PAUSE -> Kind.SILERO_STREAM
+        PreviewBlockSpeechRule.ASW7A2_LEGACY -> Kind.NONE
+        PreviewBlockSpeechRule.CORTE_NO_SILENCIO -> Kind.BLOCK_FILTER
     }
 
     /**
-     * [sileroModelPresent] = arquivo do modelo válido; [streamNativePresent] =
-     * símbolo nativo `WhisperNative.vadStreamOpen` disponível no `.so` atual.
+     * [sileroModelPresent] = arquivo do modelo válido; [filterVadPresent] =
+     * função nativa `WhisperNative.filterVad` disponível no `.so` atual.
      */
     fun check(
         rule: PreviewBlockSpeechRule,
         sileroModelPresent: Boolean,
-        streamNativePresent: Boolean,
+        filterVadPresent: Boolean,
     ): State {
         if (kind(rule) == Kind.NONE) return State(true, "detector não exigido por esta regra")
         if (!sileroModelPresent) return State(false, "indisponível: modelo Silero ausente")
-        if (!streamNativePresent) {
-            return State(false, "indisponível: função nativa WhisperNative.vadStream ausente")
+        if (!filterVadPresent) {
+            return State(false, "indisponível: função nativa WhisperNative.filterVad ausente")
         }
-        return State(true, "detector Silero (vadStream) disponível")
+        return State(true, "porta Silero por bloco (filterVad) disponível")
     }
 
     /**
@@ -63,13 +62,3 @@ object PreviewDetectorAvailability {
         )
     }
 }
-
-/**
- * ASW7D2 §3.3 — o Silero do modo só é aberto com o modo ligado: o chamador
- * passa [modeEnabled] (o `previewBlocksMode` da sessão); com o modo desmarcado
- * [open] não é chamado (0 aberturas, contável no teste).
- */
-fun openPreviewSileroVadIfMode(
-    modeEnabled: Boolean,
-    open: () -> PreviewSileroVad?,
-): PreviewSileroVad? = if (modeEnabled) open() else null
