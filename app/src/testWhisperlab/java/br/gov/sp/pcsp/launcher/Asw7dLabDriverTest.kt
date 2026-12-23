@@ -72,14 +72,16 @@ class Asw7dLabDriverTest {
         assertTrue(LabScenarioGate.encerrarPorEvento(listOf("preview_final_completo")))
         assertTrue(LabScenarioGate.encerrarPorEvento(listOf("live_stream_terminal")))
         assertFalse(LabScenarioGate.encerrarPorEvento(listOf("live_stream_pass")))
+        // ASW7E4 §2.2 — no Streaming emulado o fim é só o preview_final_completo
+        // (T2); o modo antigo mantém os dois eventos.
+        assertEquals("preview_final_completo", LabScenarioGate.eventosDeFim(true))
+        assertEquals("preview_final_completo|live_stream_terminal", LabScenarioGate.eventosDeFim(false))
         val root = listOf(File("src/whisperlab"), File("app/src/whisperlab")).first { it.isDirectory }
         val activity = File(root, "java/br/gov/sp/pcsp/launcher/WhisperLabActivity.kt").readText()
         val drive = File(root, "java/br/gov/sp/pcsp/launcher/WhisperLabDrive.kt").readText()
         assertTrue(drive.contains("finishOnLogEvent"))
         assertTrue(drive.contains("event_verdict"))
-        assertTrue(
-            activity.contains("finishOnLogEvent =\n                    \"preview_final_completo|live_stream_terminal\""),
-        )
+        assertTrue(activity.contains("LabScenarioGate.eventosDeFim("))
         assertTrue("live-ort não usa mais o prefixo do status", activity.contains("WhisperLabDrive.finishOnStatusPrefix = null"))
     }
 

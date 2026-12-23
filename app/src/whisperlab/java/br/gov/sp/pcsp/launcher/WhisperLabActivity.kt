@@ -1074,8 +1074,13 @@ class WhisperLabActivity : Activity() {
                 // (`preview_final_completo` ou `live_stream_terminal`), não pelo
                 // prefixo do status (que não muda no EOF natural).
                 WhisperLabDrive.finishOnStatusPrefix = null
-                WhisperLabDrive.finishOnLogEvent =
-                    "preview_final_completo|live_stream_terminal"
+                // ASW7E4 §2.2 — prévia (Streaming emulado) termina no
+                // `preview_final_completo`, depois do T2; o modo antigo mantém
+                // os dois eventos. Assim o `fulltext` não grava o texto do T1.
+                val streamingEmuladoAqui = LabScenarioGate.preferenciaStreamingEmulado(
+                    intent?.getBooleanExtra("preview", false),
+                )
+                WhisperLabDrive.finishOnLogEvent = LabScenarioGate.eventosDeFim(streamingEmuladoAqui)
                 WhisperLabDrive.hardFinishMs = intent?.getLongExtra("hardMs", 660_000L) ?: 660_000L
                 WhisperLabDrive.dumpEveryMs = 2000
                 labLog(

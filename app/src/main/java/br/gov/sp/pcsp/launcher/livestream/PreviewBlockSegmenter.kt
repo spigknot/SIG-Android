@@ -90,6 +90,14 @@ class PreviewBlockSegmenter(
     val samplesConsumed: Long get() = totalSamples
 
     /**
+     * ASW7E4 §2.1 — quadros de energia já processados (um a cada 20 ms de áudio).
+     * A sonda de fala da prévia só é pedida quando existe quadro novo desde a
+     * última sonda; o relógio de fala (`speechMsConsumed`) não serve para isso
+     * porque não avança no silêncio.
+     */
+    val energyFramesProcessed: Long get() = frameCount
+
+    /**
      * ASW7E3 §2.2 — relógio de FALA: milissegundos de quadros classificados
      * como fala desde o início da sessão. Avança só com fala (nunca com o
      * silêncio), então a diferença entre dois instantes é o tempo de fala entre

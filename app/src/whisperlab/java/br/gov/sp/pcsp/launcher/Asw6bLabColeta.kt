@@ -260,6 +260,52 @@ object Asw6bLabColeta {
         }
     }
 
+    /** SHA-256 hexadecimal de um ponteiro pequeno (recibo do active). */
+    internal fun sha256Hex(bytes: ByteArray): String {
+        val dig = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        val sb = StringBuilder(dig.size * 2)
+        for (b in dig) sb.append(String.format("%02x", b))
+        return sb.toString()
+    }
+
+    /**
+     * ASW7E4 §2.2 — lê o ponteiro `active` EXATO antes do P8 (null se ausente).
+     * A restauração usa [restoreActivePointer] no fim, inclusive em erro.
+     */
+    internal fun snapshotActivePointer(root: File): ByteArray? {
+        val active = File(root, WhisperOrtPackageInstaller.ACTIVE)
+        return if (active.isFile) active.readBytes() else null
+    }
+
+    /**
+     * ASW7E4 §2.2 — devolve o ponteiro `active` byte a byte ao estado anterior
+     * (ou o remove se não existia). Devolve `null` quando confere; senão o motivo.
+     */
+    internal fun restoreActivePointer(root: File, original: ByteArray?): String? {
+        val active = File(root, WhisperOrtPackageInstaller.ACTIVE)
+        if (original == null) {
+            if (active.exists() && !active.delete()) return "não foi possível remover o active criado"
+            return if (active.exists()) "active ainda existe" else null
+        }
+        if (!WhisperOrtAtomicFileStore().write(active, original)) return "write atômico do active falhou"
+        val back = runCatching { active.readBytes() }.getOrNull()
+        return if (back != null && back.contentEquals(original)) null else "active restaurado difere byte a byte"
+    }
+
+    /**
+     * ASW7E4 §2.2 — antes do P8, ativa o pacote JÁ INSTALADO do modelo pedido
+     * (`ativar` não baixa nada). Refusa explicitamente quando o modelo não tem
+     * versão íntegra: o chamador registra `NAO_MEDIDO` com o motivo.
+     */
+    internal fun ativarPacoteInstalado(
+        root: File,
+        model: String,
+    ): WhisperOrtPackageInstaller.Outcome = WhisperOrtPackageInstaller.ativar(
+        root,
+        WhisperOrtModelCatalog.identity(model),
+        WhisperOrtModelCatalog.conjuntoPara(model),
+    )
+
     /**
      * Executa a coleta inteira: confere o SHA do PCM, prepara os decoders dos
      * caminhos presentes, roda os lotes com descanso e registra o resultado.
@@ -306,63 +352,120 @@ object Asw6bLabColeta {
             ),
         )
         val decoder = DeviceDecoder(context, opts)
+        // ASW7E4 §2.2 — P8 com pacote já instalado: ativa o modelo pedido e
+        // devolve o ponteiro `active` byte a byte no fim, inclusive em erro.
+        val root = File(context.filesDir, "ort-model")
+        val originalActive = snapshotActivePointer(root)
+        val originalSha = originalActive?.let { sha256Hex(it) }
         try {
-            val t0 = SystemClock.elapsedRealtime()
-            decoder.preparar(keys.map { it.caminho }.toSet())
-            log("asw6b_prepare_ok", mapOf("ms" to (SystemClock.elapsedRealtime() - t0)))
-        } catch (t: Throwable) {
-            log("asw6b_prepare_falhou", mapOf("erro" to "${t.javaClass.simpleName}: ${t.message}"))
-            return Resultado(false, "prepare_falhou:${t.message}", 0, 0, 0, keys.size, pcmSha, base.headroom, base.thermalStatus, baseSkin)
-        }
-        var lastBlockEnd = 0L
-        val col = Asw6bCollection(pcm, pcmSha, keys, outFile)
-        val r = col.run(
-            decoder = decoder,
-            beforeBlock = { bloco, pendentes ->
-                log(
-                    "asw6b_block_start",
-                    mapOf(
-                        "bloco" to bloco, "pendentes" to pendentes.size,
-                        "caminho" to (pendentes.map { it.caminho }.distinct().joinToString(",")),
-                    ),
+            val ativacao = try {
+                ativarPacoteInstalado(root, opts.model)
+            } catch (t: Throwable) {
+                WhisperOrtPackageInstaller.Outcome.Refused(
+                    "EXCECAO",
+                    "${t.javaClass.simpleName}: ${t.message ?: ""}".trim(),
                 )
-                if (lastBlockEnd > 0L) {
-                    val falta = opts.minRestMs - (SystemClock.elapsedRealtime() - lastBlockEnd)
-                    if (falta > 0L) Thread.sleep(falta)
-                }
-                esperarDescanso(context, base.headroom, opts, log)
-            },
-            afterBlock = { bloco ->
-                lastBlockEnd = SystemClock.elapsedRealtime()
-                log("asw6b_block_end", mapOf("bloco" to bloco, "ts" to lastBlockEnd))
-            },
-            abortReason = { k, d ->
-                when {
-                    d.terminal == "FAILED" || d.terminal == "CANCELLED" ->
-                        "terminal_inesperado:${d.terminal}:${d.erro ?: ""}"
-                    d.voltasCpu > 0 || d.passosCpu > 0 || d.motivoVoltaCpu != null ->
-                        "volta_cpu_inesperada:${d.motivoVoltaCpu ?: "voltas=${d.voltasCpu},passos_cpu=${d.passosCpu}"}"
-                    d.thermalStatus >= 3 -> "thermal_status_3"
-                    else -> null
-                }
-            },
-        )
-        val thFim = LiveThermalAndroid.read(context)
-        val skinFim = readSkinC()
-        val ok = r.remaining == 0 && r.abortedReason == null
-        log(
-            "asw6b_coleta_done",
-            mapOf(
-                "ok" to ok, "motivo" to r.abortedReason, "decoded" to r.decoded, "skipped" to r.skipped,
-                "blocks_run" to r.blocksRun, "remaining" to r.remaining,
-                "thermal_final" to thFim.thermalStatus, "headroom_final" to thFim.headroom, "skin_final" to skinFim,
-                "out" to outFile.absolutePath,
-            ),
-        )
-        return Resultado(
-            ok = ok, motivo = r.abortedReason, decoded = r.decoded, skipped = r.skipped,
-            blocksRun = r.blocksRun, remaining = r.remaining, pcmSha256 = pcmSha,
-            headroomInicial = base.headroom, thermalFinal = thFim.thermalStatus, skinFinal = skinFim,
-        )
+            }
+            val ativacaoLabel = when (ativacao) {
+                is WhisperOrtPackageInstaller.Outcome.Ready -> "Ready"
+                is WhisperOrtPackageInstaller.Outcome.Refused -> "Refused:${ativacao.reason}"
+            }
+            val ativacaoMotivo = (ativacao as? WhisperOrtPackageInstaller.Outcome.Refused)
+                ?.let { "${it.reason}: ${it.detail}" }
+            log(
+                "asw6b_ativar",
+                mapOf(
+                    "model" to opts.model,
+                    "outcome" to ativacaoLabel,
+                    "motivo" to ativacaoMotivo,
+                    "active_antes_sha256" to originalSha,
+                    "active_antes_ausente" to (originalActive == null),
+                    "active_depois_sha256" to snapshotActivePointer(root)?.let { sha256Hex(it) },
+                ),
+            )
+            if (ativacao is WhisperOrtPackageInstaller.Outcome.Refused) {
+                return Resultado(
+                    false,
+                    "NAO_MEDIDO: ativar(${opts.model}): ${ativacao.reason}: ${ativacao.detail}",
+                    0, 0, 0, keys.size, pcmSha, base.headroom, base.thermalStatus, baseSkin,
+                )
+            }
+            val t0 = SystemClock.elapsedRealtime()
+            try {
+                decoder.preparar(keys.map { it.caminho }.toSet())
+            } catch (t: Throwable) {
+                log("asw6b_prepare_falhou", mapOf("erro" to "${t.javaClass.simpleName}: ${t.message}"))
+                return Resultado(
+                    false,
+                    "prepare_falhou:${t.message}",
+                    0, 0, 0, keys.size, pcmSha, base.headroom, base.thermalStatus, baseSkin,
+                )
+            }
+            log("asw6b_prepare_ok", mapOf("ms" to (SystemClock.elapsedRealtime() - t0)))
+            var lastBlockEnd = 0L
+            val col = Asw6bCollection(pcm, pcmSha, keys, outFile)
+            val r = col.run(
+                decoder = decoder,
+                beforeBlock = { bloco, pendentes ->
+                    log(
+                        "asw6b_block_start",
+                        mapOf(
+                            "bloco" to bloco, "pendentes" to pendentes.size,
+                            "caminho" to (pendentes.map { it.caminho }.distinct().joinToString(",")),
+                        ),
+                    )
+                    if (lastBlockEnd > 0L) {
+                        val falta = opts.minRestMs - (SystemClock.elapsedRealtime() - lastBlockEnd)
+                        if (falta > 0L) Thread.sleep(falta)
+                    }
+                    esperarDescanso(context, base.headroom, opts, log)
+                },
+                afterBlock = { bloco ->
+                    lastBlockEnd = SystemClock.elapsedRealtime()
+                    log("asw6b_block_end", mapOf("bloco" to bloco, "ts" to lastBlockEnd))
+                },
+                abortReason = { k, d ->
+                    when {
+                        d.terminal == "FAILED" || d.terminal == "CANCELLED" ->
+                            "terminal_inesperado:${d.terminal}:${d.erro ?: ""}"
+                        d.voltasCpu > 0 || d.passosCpu > 0 || d.motivoVoltaCpu != null ->
+                            "volta_cpu_inesperada:${d.motivoVoltaCpu ?: "voltas=${d.voltasCpu},passos_cpu=${d.passosCpu}"}"
+                        d.thermalStatus >= 3 -> "thermal_status_3"
+                        else -> null
+                    }
+                },
+            )
+            val thFim = LiveThermalAndroid.read(context)
+            val skinFim = readSkinC()
+            val ok = r.remaining == 0 && r.abortedReason == null
+            log(
+                "asw6b_coleta_done",
+                mapOf(
+                    "ok" to ok, "motivo" to r.abortedReason, "decoded" to r.decoded, "skipped" to r.skipped,
+                    "blocks_run" to r.blocksRun, "remaining" to r.remaining,
+                    "thermal_final" to thFim.thermalStatus, "headroom_final" to thFim.headroom, "skin_final" to skinFim,
+                    "out" to outFile.absolutePath,
+                ),
+            )
+            return Resultado(
+                ok = ok, motivo = r.abortedReason, decoded = r.decoded, skipped = r.skipped,
+                blocksRun = r.blocksRun, remaining = r.remaining, pcmSha256 = pcmSha,
+                headroomInicial = base.headroom, thermalFinal = thFim.thermalStatus, skinFinal = skinFim,
+            )
+        } finally {
+            val restoreError = restoreActivePointer(root, originalActive)
+            val afterSha = runCatching { snapshotActivePointer(root)?.let { sha256Hex(it) } }.getOrNull()
+            log(
+                "asw6b_active_restore",
+                mapOf(
+                    "ok" to (restoreError == null),
+                    "erro" to restoreError,
+                    "active_antes_sha256" to originalSha,
+                    "active_depois_sha256" to afterSha,
+                    "ausente_antes" to (originalActive == null),
+                    "ausente_depois" to (afterSha == null),
+                ),
+            )
+        }
     }
 }

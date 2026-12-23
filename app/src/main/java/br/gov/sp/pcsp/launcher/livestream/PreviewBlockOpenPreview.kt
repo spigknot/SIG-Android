@@ -29,6 +29,11 @@ import br.gov.sp.pcsp.launcher.PreviewModeDisplay
  * atraso ficam no [PreviewBlockOrchestrator]. A hipótese nunca entra no texto
  * final/exportação: a tela é composta por [PreviewModeDisplay] e a exportação
  * por [PreviewBlockFinalTrack].
+ *
+ * ASW7E4 §2.1 — a evidência de fala da prévia passa a ser a sonda Silero do
+ * bloco aberto (`PreviewBlockSession.previewSpeechConfirmed`): a trava abre com
+ * fala confirmada, falha/demora de 1 s ou porta ausente no modo desmarcado; o
+ * bloco seguinte nasce travado; hipótese só com pontuação é vazia e não aparece.
  */
 class PreviewBlockOpenPreview(
     private val session: PreviewBlockSession,
@@ -61,6 +66,10 @@ class PreviewBlockOpenPreview(
     private var lastPlannedBlockStart: Long = Long.MIN_VALUE
     private var lastScheduledWe: Long = 0L
     private var nextPass: Int = 0
+    /** ASW7E4 §2.1 — oportunidades de passada barradas pela trava fechada. */
+    private var avoidedPasses: Int = 0
+    private var lastAvoidedBlockStart: Long = Long.MIN_VALUE
+    private var lastAvoidedWe: Long = 0L
 
     override fun isFinalized(): Boolean = capture.isFinalized()
     override fun isStopRequested(): Boolean = capture.isStopRequested()
@@ -75,8 +84,23 @@ class PreviewBlockOpenPreview(
         val openStart = session.openBlockStartSample()
         val we = session.samplesConsumed()
         if (we <= openStart) return null
-        // Silêncio puro no bloco aberto: nada a mostrar e nada a decodificar.
-        if (session.speechFramesIn(openStart, we) <= 0) return null
+        val gateActive = session.previewGateActive()
+        // Modo com a porta Silero (ASW7E4): a energia só dispara a sonda; a
+        // evidência de fala da prévia é a confirmação do Silero NO bloco. A
+        // trava confirmada fica aberta até o bloco fechar; o próximo nasce fechado.
+        if (gateActive && !session.previewSpeechConfirmed(openStart)) {
+            val stepBlock = cadenceStepMs().coerceAtLeast(1L)
+            val wouldBeBlockChanged = lastAvoidedBlockStart != openStart
+            if (wouldBeBlockChanged || we - lastAvoidedWe >= stepBlock * 16L) {
+                avoidedPasses += 1
+                lastAvoidedWe = we
+                lastAvoidedBlockStart = openStart
+            }
+            return null
+        }
+        // Modo sem porta (desmarcado/legado): a regra anterior de energia fica
+        // intacta — silêncio puro não gera passada.
+        if (!gateActive && session.speechFramesIn(openStart, we) <= 0) return null
         val blockChanged = lastPlannedBlockStart != openStart
         // O governador térmico é consultado também no bloco novo (a passada é
         // imediata, mas o recibo precisa da decisão do instante).
@@ -87,10 +111,10 @@ class PreviewBlockOpenPreview(
         val limit = maxWindowSamples.coerceAtLeast(1L)
         val ws = maxOf(openStart, we - limit)
         if (we <= ws) return null
-        // A própria janela precisa ter fala: um bloco aberto com pausa no fim
-        // não deve decodificar os 20 s de silêncio recente.
-        val windowSpeech = session.speechFramesIn(ws, we) > 0
-        if (!windowSpeech) return null
+        // Sem porta, a própria janela precisa ter fala (regra anterior). Com a
+        // porta, a fala já foi confirmada no bloco pelo Silero.
+        if (!gateActive && session.speechFramesIn(ws, we) <= 0) return null
+        val windowSpeech = true
         val now = clockMs()
         val plan = LivePassPlan(
             passIndex = nextPass++,
@@ -285,6 +309,10 @@ class PreviewBlockOpenPreview(
     @Synchronized
     fun passInfos(): List<PassInfo> = infos.toList()
 
+    /** ASW7E4 §2.1 — passadas barradas enquanto a trava de fala estava fechada. */
+    @Synchronized
+    fun avoidedPassCount(): Int = avoidedPasses
+
     /** ASW7E3 §2.1 — última hipótese por início de bloco (amostras). */
     @Synchronized
     fun hypothesesSnapshot(): Map<Long, String> = hypotheses.toMap()
@@ -317,7 +345,14 @@ class PreviewBlockOpenPreview(
         hypotheses.keys.retainAll(keep)
     }
 
-    private fun clean(s: String): String = s.trim().replace(Regex("\\s+"), " ")
+    /**
+     * ASW7E4 §2.1 — normaliza a hipótese; texto só com pontuação (ou vazio)
+     * é tratado como vazio e não aparece na tela.
+     */
+    private fun clean(s: String): String {
+        val normalized = s.trim().replace(Regex("\\s+"), " ")
+        return if (normalized.isEmpty() || normalized.none { it.isLetterOrDigit() }) "" else normalized
+    }
 
     private fun wordCount(s: String): Int = if (s.isBlank()) 0 else s.split(' ').size
 

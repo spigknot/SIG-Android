@@ -126,8 +126,11 @@ class Asw7e2SessaoInteiraTest {
         private val handler: (Int, Long, Long) -> PreviewBlockGateEvaluation,
     ) : PreviewBlockSpeechGate {
         val calls = AtomicInteger()
-        override fun evaluate(pcm16le: ByteArray, wsSample: Long, weSample: Long): PreviewBlockGateEvaluation =
-            handler(calls.incrementAndGet(), wsSample, weSample)
+        val keys: MutableList<Pair<Long, Long>> = java.util.Collections.synchronizedList(ArrayList())
+        override fun evaluate(pcm16le: ByteArray, wsSample: Long, weSample: Long): PreviewBlockGateEvaluation {
+            keys.add(wsSample to weSample)
+            return handler(calls.incrementAndGet(), wsSample, weSample)
+        }
     }
 
     private class FakeBlockEngine(
@@ -297,7 +300,11 @@ class Asw7e2SessaoInteiraTest {
                 session.blocksSnapshot().all { it.state == PreviewBlockState.SUCCESS }
             })
             assertEquals("blocos da geometria", geo.length(), session.blocksSnapshot().size)
-            assertEquals("uma avaliação da porta por bloco", geo.length(), gate.calls.get())
+            assertEquals(
+                "uma avaliação da porta por bloco (fora as sondas da prévia)",
+                geo.length(),
+                gate.keys.count { byGeometry.containsKey(it) },
+            )
             assertEquals("um decode por bloco com fala", geo.length(), engine.calls.get())
             assertTrue("agenda livre", !session.agenda.isDecoding())
             assertEquals("sem decodes simultâneos", 0, session.agenda.overlapDetected)

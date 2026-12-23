@@ -8951,6 +8951,27 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     "\"hipotese_chars\":${p.hypothesisChars},\"decode_s\":${p.decodeS}}"
             }
             val previaAceitas = previaInfos.count { it.accepted }
+            // ASW7E4 §2.1 — sonda Silero do bloco aberto: pedidos, tempo de cada
+            // um, timeout, confirmação por bloco e passadas barradas pela trava.
+            val sondaInfos = pb.previewProbeInfos()
+            val sondaJson = sondaInfos.joinToString(",", "[", "]") { s ->
+                "{" +
+                    "\"sonda\":${s.probe},\"bloco_ws\":${s.blockStartSample / 16L}," +
+                    "\"ws\":${s.wsSample / 16L},\"we\":${s.weSample / 16L}," +
+                    "\"pedida_ms\":${s.requestedAtMs}," +
+                    "\"concluida_ms\":${s.completedAtMs ?: -1L}," +
+                    "\"ms\":${s.elapsedS ?: -1.0}," +
+                    "\"resultado\":\"${jsonEscape(s.outcome ?: "Pendente")}\"," +
+                    "\"motivo\":\"${jsonEscape(s.reason ?: "")}\"," +
+                    "\"timeout_ms\":${s.timeoutMs ?: -1L}," +
+                    "\"timeout_em_ms\":${s.timeoutAtMs ?: -1L}}"
+            }
+            val confirmJson = pb.previewConfirmations().joinToString(",", "[", "]") { c ->
+                "{" +
+                    "\"bloco_ws\":${c.blockStartSample / 16L},\"confirmado_ms\":${c.atMs}," +
+                    "\"como\":\"${c.how}\",\"sondas\":${c.probes}," +
+                    "\"motivo\":\"${jsonEscape(c.reason ?: "")}\"}"
+            }
             liveEvent(
                 "live_preview_blocks_terminal",
                 sessionGeneration,
@@ -8970,6 +8991,12 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     "\"previa_ruins\":${previaInfos.size - previaAceitas}," +
                     "\"previa_decode_ms\":${pb.agenda.previewDecodeTotalMs}," +
                     "\"previa_infos\":$previaInfosJson," +
+                    "\"previa_sondas\":${sondaInfos.size}," +
+                    "\"previa_sonda_falhas\":${sondaInfos.count { it.outcome == "Failure" }}," +
+                    "\"previa_sonda_timeouts\":${sondaInfos.count { it.timeoutMs != null }}," +
+                    "\"previa_sonda_infos\":$sondaJson," +
+                    "\"previa_confirmacoes\":$confirmJson," +
+                    "\"previa_passadas_evitadas\":${previewBlocksEngine?.avoidedPassCount() ?: 0}," +
                     "\"overlap_decodes\":${pb.agenda.overlapDetected}," +
                     "\"audio_error\":\"${jsonEscape(pb.audioErrorOrNull ?: "")}\"," +
                     "\"texto_chars\":${textoFinal.length}," +

@@ -16,15 +16,21 @@ import br.gov.sp.pcsp.launcher.livestream.PreviewBlockWindow
 import br.gov.sp.pcsp.launcher.livestream.PreviewStopPlan
 import java.io.Closeable
 import java.io.File
-import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.PriorityBlockingQueue
 
 /**
- * ASW7A §2.2-§2.7 + ASW7A2 §2.1/§2.3/§2.4 + ASW7E §2.1 + ASW7E3 §2.1/§2.2 —
- * sessão PURE do modo "Streaming emulado": liga o [PreviewBlockSegmenter] à
- * [PreviewBlockFinalTrack], à [PreviewBlockAgenda] (motor único) e ao
- * [WhisperSessionAudio] (WAV incremental da sessão). A ASW7E3 acrescenta o
- * início do bloco aberto ([openBlockStartSample]) e o relógio/quadros de fala
- * do segmentador para a prévia do bloco aberto e para a medida da tela.
+ * ASW7A §2.2-§2.7 + ASW7A2 §2.1/§2.3/§2.4 + ASW7E §2.1 + ASW7E3 §2.1/§2.2 +
+ * ASW7E4 §2.1 — sessão PURE do modo "Streaming emulado": liga o
+ * [PreviewBlockSegmenter] à [PreviewBlockFinalTrack], à
+ * [PreviewBlockAgenda] (motor único) e ao [WhisperSessionAudio] (WAV
+ * incremental da sessão). A ASW7E3 acrescenta o início do bloco aberto
+ * ([openBlockStartSample]) e o relógio/quadros de fala do segmentador para a
+ * prévia do bloco aberto e para a medida da tela. A ASW7E4 acrescenta a trava
+ * de fala do bloco aberto ([previewSpeechConfirmed]): a sonda Silero roda na
+ * MESMA thread da porta, atrás dos blocos fechados, sobre os últimos 4 s do
+ * bloco aberto, a cada 500 ms e só com quadro de energia novo; falha ou demora
+ * de 1 s conta como fala e fica no recibo (`previewProbeInfos`,
+ * `previewConfirmations`).
  *
  * A captura entrega PCM16LE par a [onCapturePcm] (thread do leitor); o worker da
  * sessão consome blocos com [nextPending]/[completeDecode] e NUNCA pede prévia
@@ -47,7 +53,7 @@ import java.util.concurrent.LinkedBlockingDeque
 class PreviewBlockSession(
     cacheDir: File,
     sessionId: String,
-    nowMs: () -> Long = { System.currentTimeMillis() },
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val tailPadSamples: Long = 300L * 16L,
     speechRule: PreviewBlockSpeechRule = PreviewBlockSpeechRule.ASW7A2_LEGACY,
     private val gate: PreviewBlockSpeechGate? = null,
@@ -85,10 +91,76 @@ class PreviewBlockSession(
 
     private data class GateKey(val ws: Long, val we: Long)
 
-    // ASW7E2 §3.1 — fila de bloqueio pronta (LinkedBlockingDeque) com sentinela
-    // de encerramento; nada de wait/notify manual nem interrupt na thread da porta.
-    private val gateQueue = LinkedBlockingDeque<GateKey>()
+    /**
+     * ASW7E4 §2.1 — tarefa da thread da porta. A ordem é a prioridade:
+     * cauda do Parar (0) < bloco fechado (1) < sonda da prévia (2); o
+     * encerramento ([Stop]) vem antes de tudo. A sonda NUNCA passa na frente de
+     * um bloco fechado, mesmo que já esteja na fila.
+     */
+    private sealed class GateTask {
+        abstract val order: Int
+        abstract val seq: Long
+
+        class Block(
+            val key: GateKey,
+            val priority: Boolean,
+            override val seq: Long,
+        ) : GateTask() {
+            override val order: Int get() = if (priority) 0 else 1
+        }
+
+        class Probe(
+            val probeSeq: Long,
+            val blockStart: Long,
+            val ws: Long,
+            val we: Long,
+            override val seq: Long,
+        ) : GateTask() {
+            override val order: Int get() = 2
+        }
+
+        class Stop(override val seq: Long) : GateTask() {
+            override val order: Int get() = -1
+        }
+    }
+
+    private class OpenPreviewState(val blockStart: Long) {
+        var confirmedAtMs: Long? = null
+        var confirmedHow: String? = null
+        var probePending: Boolean = false
+        var pendingProbeSeq: Long = -1L
+        var pendingRequestedAtMs: Long = -1L
+        var lastProbeRequestMs: Long = -1L
+        var lastProbeEnergyFrames: Long = -1L
+        var probesRequested: Int = 0
+    }
+
+    private class PreviewProbeRecord(
+        val seq: Long,
+        val blockStart: Long,
+        val ws: Long,
+        val we: Long,
+        val requestedAtMs: Long,
+    ) {
+        var outcome: String? = null
+        var elapsedS: Double? = null
+        var reason: String? = null
+        var completedAtMs: Long? = null
+        var timeoutMs: Long? = null
+        var timeoutAtMs: Long? = null
+    }
+
+    // ASW7E2 §3.1 — fila de tarefas (blocos e sondas) com prioridade; sentinela
+    // de encerramento sem wait/notify manual nem interrupt na thread da porta.
+    private val gateQueue = PriorityBlockingQueue<GateTask>(
+        11,
+        Comparator { a, b ->
+            val order = a.order.compareTo(b.order)
+            if (order != 0) order else a.seq.compareTo(b.seq)
+        },
+    )
     private val gateQueued = HashSet<GateKey>()
+    private val gateTasks = HashMap<GateKey, GateTask.Block>()
     private val gateResults = HashMap<GateKey, PreviewBlockGateEvaluation>()
     private val gateTimedOut = HashMap<GateKey, PreviewBlockGateOutcome.Failure>()
     private val blockGate = HashMap<Int, GateKey>()
@@ -96,8 +168,17 @@ class PreviewBlockSession(
     private val gateFailures = ArrayList<PreviewDetectorFailure>()
     private val gateLog = ArrayList<PreviewBlockGateInfo>()
     private var gateThread: Thread? = null
+    private var gateInFlight: GateKey? = null
+    private var gateTaskSeq = 0L
     @Volatile private var gateClosed = false
     private var closed = false
+
+    // ASW7E4 §2.1 — trava da prévia do bloco aberto e sonda Silero.
+    private val sessionStartMs: Long = nowMs()
+    private var openPreview: OpenPreviewState? = null
+    private var previewProbeSeq = 0L
+    private val previewProbes = ArrayList<PreviewProbeRecord>()
+    private val previewConfirmations = ArrayList<PreviewBlockConfirmation>()
 
     private var stopped = false
     private var eof = false
@@ -120,6 +201,64 @@ class PreviewBlockSession(
     fun gateInfos(): List<PreviewBlockGateInfo> = synchronized(lock) { gateLog.toList() }
 
     /**
+     * ASW7E4 §2.1 — a trava de fala da prévia só existe na regra efetiva e com
+     * a porta Silero ativa. O modo desmarcado/`ASW7A2_LEGACY` não muda.
+     */
+    fun previewGateActive(): Boolean = gateActive
+
+    /**
+     * ASW7E4 §2.1 — a prévia do bloco aberto pode rodar? Com a porta ativa, só
+     * depois de O Silero confirmar fala NAQUELE bloco (ou da falha/demora da
+     * sonda, que conta como fala). A trava fica aberta até o bloco fechar e o
+     * bloco seguinte nasce travado. Sem porta ativa, devolve `true` (o motor
+     * mantém a regra anterior de energia).
+     */
+    fun previewSpeechConfirmed(openStart: Long): Boolean = synchronized(lock) {
+        if (!gateActive) return@synchronized true
+        if (stopped || eof || closed) return@synchronized false
+        // Um bloco que fechou entre a leitura do chamador e esta chamada não
+        // pode mais ganhar passada com o início antigo.
+        if (track.endSampleLogical != openStart) return@synchronized false
+        val state = currentOpenPreviewLocked(openStart)
+        if (state.confirmedAtMs != null) return@synchronized true
+        val relNow = (nowMs() - sessionStartMs).coerceAtLeast(0L)
+        if (state.probePending && state.pendingRequestedAtMs >= 0L &&
+            relNow - state.pendingRequestedAtMs >= PREVIEW_PROBE_TIMEOUT_MS
+        ) {
+            markPreviewProbeTimeoutLocked(state)
+            return@synchronized true
+        }
+        false
+    }
+
+    /**
+     * ASW7E4 §2.1 — sondas da prévia do bloco aberto (uma entrada por pedido,
+     * com tempo, resultado e eventual timeout) para o recibo.
+     */
+    fun previewProbeInfos(): List<PreviewProbeInfo> = synchronized(lock) {
+        previewProbes.map { p ->
+            PreviewProbeInfo(
+                probe = p.seq,
+                blockStartSample = p.blockStart,
+                wsSample = p.ws,
+                weSample = p.we,
+                requestedAtMs = p.requestedAtMs,
+                completedAtMs = p.completedAtMs,
+                elapsedS = p.elapsedS,
+                outcome = p.outcome,
+                reason = p.reason,
+                timeoutMs = p.timeoutMs,
+                timeoutAtMs = p.timeoutAtMs,
+            )
+        }
+    }
+
+    /** ASW7E4 §2.1 — instante/motivo da confirmação de fala por bloco aberto. */
+    fun previewConfirmations(): List<PreviewBlockConfirmation> = synchronized(lock) {
+        previewConfirmations.toList()
+    }
+
+    /**
      * Consome PCM da captura: grava o áudio da sessão (incremental), alimenta o
      * segmentador e enfileira os blocos fechados por pausa/teto. A porta de
      * fala roda em thread própria; a captura nunca a executa. Devolve `false`
@@ -139,6 +278,9 @@ class PreviewBlockSession(
             val rec = track.addClosed(b)
             registerGateForBlock(rec.index, b.wsSample, b.weSample)
         }
+        // ASW7E4 §2.1 — a sonda do bloco aberto nasce da captura (não segura a
+        // prévia nem o Parar); a thread da porta avalia depois dos blocos.
+        schedulePreviewProbeLocked()
         true
     }
 
@@ -340,6 +482,7 @@ class PreviewBlockSession(
     fun onStop(finalEndSample: Long, inFlightRemainingMs: Double): PreviewStopPlan? = synchronized(lock) {
         if (stopped) return@synchronized lastStopPlan
         stopped = true
+        openPreview = null
         track.markStopRequested()
         val closed = segmenter.finish(finalEndSample, PreviewBlockClose.STOP)
         val open = closed.lastOrNull { it.weSample == finalEndSample && it.wsSample < it.weSample }
@@ -395,6 +538,7 @@ class PreviewBlockSession(
     fun onEof(endSample: Long): List<PreviewBlockWindow> = synchronized(lock) {
         if (eof) return@synchronized emptyList()
         eof = true
+        openPreview = null
         val closed = segmenter.finish(endSample, PreviewBlockClose.EOF)
         for (b in closed) {
             val rec = track.addClosed(b)
@@ -443,7 +587,9 @@ class PreviewBlockSession(
                 gateClosed = true
                 gateQueue.clear()
                 gateQueued.clear()
-                gateQueue.offerFirst(GATE_STOP)
+                gateTasks.clear()
+                gateTaskSeq += 1L
+                gateQueue.offer(GateTask.Stop(gateTaskSeq))
             }
             synchronized(lock) { lock.notifyAll() }
         }
@@ -477,19 +623,124 @@ class PreviewBlockSession(
             // `preKey` é o bloco aberto fechado pelo Parar: prioriza a porta dele
             // para o T1 não ficar atrás da fila de portas de blocos antigos.
             val priority = preKey != null
-            if (!gateQueued.contains(key)) {
-                if (priority) gateQueue.offerFirst(key) else gateQueue.offerLast(key)
-                gateQueued.add(key)
-            } else if (priority && gateQueue.firstOrNull() != key) {
-                if (gateQueue.remove(key)) gateQueue.offerFirst(key)
-            }
-            if (gateThread == null) {
-                gateThread = Thread({ gateLoop() }, "asw7e-block-gate").also {
-                    it.isDaemon = true
-                    it.start()
+            if (gateInFlight == key) {
+                // Já está na thread da porta; o resultado será aplicado.
+            } else {
+                val existing = gateTasks[key]
+                when {
+                    existing == null -> {
+                        val task = GateTask.Block(key, priority, ++gateTaskSeq)
+                        gateTasks[key] = task
+                        gateQueued.add(key)
+                        gateQueue.offer(task)
+                    }
+                    priority && !existing.priority -> {
+                        gateQueue.remove(existing)
+                        val task = GateTask.Block(key, true, ++gateTaskSeq)
+                        gateTasks[key] = task
+                        gateQueue.offer(task)
+                    }
                 }
             }
+            ensureGateThreadLocked()
         }
+    }
+
+    /** Cria a thread da porta se ainda não existe (chamado com `gateLock` tomado). */
+    private fun ensureGateThreadLocked() {
+        val current = gateThread
+        if (current != null && current.isAlive) return
+        gateThread = Thread({ gateLoop() }, "asw7e-block-gate").also {
+            it.isDaemon = true
+            it.start()
+        }
+    }
+
+    /**
+     * ASW7E4 §2.1 — decide se é hora de pedir a sonda Silero do bloco aberto.
+     * Roda na captura, só enfileira (a thread da porta avalia depois dos blocos
+     * fechados). Cadência de 500 ms, apenas com quadro de energia novo, janela
+     * = últimos 4 s do bloco aberto, nunca antes do início do bloco.
+     */
+    private fun schedulePreviewProbeLocked() {
+        if (!gateActive || closed || stopped || eof) return
+        val openStart = track.endSampleLogical
+        val state = currentOpenPreviewLocked(openStart)
+        if (state.confirmedAtMs != null || state.probePending) return
+        val we = segmenter.samplesConsumed
+        if (we - openStart < PREVIEW_PROBE_FIRST_MS * 16L) return
+        val energyFrames = segmenter.energyFramesProcessed
+        if (energyFrames <= state.lastProbeEnergyFrames) return
+        val relNow = (nowMs() - sessionStartMs).coerceAtLeast(0L)
+        if (state.lastProbeRequestMs >= 0L && relNow - state.lastProbeRequestMs < PREVIEW_PROBE_STEP_MS) return
+        val ws = maxOf(openStart, we - PREVIEW_PROBE_WINDOW_MS * 16L)
+        if (we <= ws) return
+        val seq = ++previewProbeSeq
+        previewProbes.add(PreviewProbeRecord(seq, openStart, ws, we, relNow))
+        state.probePending = true
+        state.pendingProbeSeq = seq
+        state.pendingRequestedAtMs = relNow
+        state.lastProbeRequestMs = relNow
+        state.lastProbeEnergyFrames = energyFrames
+        state.probesRequested += 1
+        synchronized(gateLock) {
+            if (gateClosed) {
+                state.probePending = false
+                previewProbes.lastOrNull()?.let {
+                    it.outcome = "Descartada"
+                    it.reason = "porta encerrada"
+                    it.completedAtMs = relNow
+                }
+                return
+            }
+            val task = GateTask.Probe(seq, openStart, ws, we, ++gateTaskSeq)
+            gateQueue.offer(task)
+            ensureGateThreadLocked()
+        }
+    }
+
+    private fun currentOpenPreviewLocked(openStart: Long): OpenPreviewState {
+        val current = openPreview
+        if (current != null && current.blockStart == openStart) return current
+        val fresh = OpenPreviewState(openStart)
+        openPreview = fresh
+        return fresh
+    }
+
+    private fun markPreviewProbeTimeoutLocked(state: OpenPreviewState) {
+        val record = previewProbes.firstOrNull { it.seq == state.pendingProbeSeq }
+        val at = (state.pendingRequestedAtMs.coerceAtLeast(0L) + PREVIEW_PROBE_TIMEOUT_MS)
+        if (record != null && record.timeoutMs == null) {
+            record.timeoutMs = PREVIEW_PROBE_TIMEOUT_MS
+            record.timeoutAtMs = at
+        }
+        confirmPreviewLocked(
+            state,
+            at,
+            "Timeout",
+            "sonda: tempo esgotado (${PREVIEW_PROBE_TIMEOUT_MS} ms)",
+        )
+    }
+
+    private fun confirmPreviewLocked(
+        state: OpenPreviewState,
+        atMs: Long,
+        how: String,
+        reason: String?,
+    ) {
+        if (state.confirmedAtMs != null) return
+        state.confirmedAtMs = atMs
+        state.confirmedHow = how
+        previewConfirmations.add(
+            PreviewBlockConfirmation(
+                blockStartSample = state.blockStart,
+                atMs = atMs,
+                how = how,
+                probes = state.probesRequested,
+                reason = reason,
+            ),
+        )
+        lock.notifyAll()
     }
 
     private fun firstOpenLocked(): PreviewBlockRecord? =
@@ -524,16 +775,18 @@ class PreviewBlockSession(
     private fun timeoutReason(timeoutMs: Long): String =
         "porta de fala: tempo esgotado (${timeoutMs.coerceAtLeast(0L)} ms)"
 
-    private fun evaluateGate(key: GateKey): PreviewBlockGateEvaluation {
-        val pcm = readSessionAudioPcm(key.ws, key.we, 0L)
+    private fun evaluateGate(key: GateKey): PreviewBlockGateEvaluation = evaluatePcm(key.ws, key.we)
+
+    private fun evaluatePcm(ws: Long, we: Long): PreviewBlockGateEvaluation {
+        val pcm = readSessionAudioPcm(ws, we, 0L)
         if (pcm == null) {
             return PreviewBlockGateEvaluation(
-                PreviewBlockGateOutcome.Failure("PCM do bloco indisponível [${key.ws},${key.we})"),
+                PreviewBlockGateOutcome.Failure("PCM do bloco indisponível [$ws,$we)"),
                 0.0,
             )
         }
         return try {
-            gate!!.evaluate(pcm, key.ws, key.we)
+            gate!!.evaluate(pcm, ws, we)
         } catch (t: Throwable) {
             PreviewBlockGateEvaluation(
                 PreviewBlockGateOutcome.Failure(
@@ -544,80 +797,152 @@ class PreviewBlockSession(
         }
     }
 
+    private fun processBlockTask(task: GateTask.Block) {
+        val key = task.key
+        synchronized(gateLock) {
+            gateQueued.remove(key)
+            gateTasks.remove(key)
+            gateInFlight = key
+        }
+        val skip = synchronized(lock) {
+            gateTimedOut.containsKey(key) || gateResults.containsKey(key)
+        }
+        if (skip || gateClosed) {
+            synchronized(gateLock) { if (gateInFlight == key) gateInFlight = null }
+            synchronized(lock) { lock.notifyAll() }
+            return
+        }
+        val evaluation = try {
+            evaluateGate(key)
+        } catch (t: Throwable) {
+            PreviewBlockGateEvaluation(
+                PreviewBlockGateOutcome.Failure(
+                    "porta de fala: ${t.javaClass.simpleName}: ${t.message ?: ""}".trim(),
+                ),
+                0.0,
+            )
+        }
+        synchronized(lock) {
+            synchronized(gateLock) { if (gateInFlight == key) gateInFlight = null }
+            if (!gateClosed && !gateTimedOut.containsKey(key)) {
+                gateResults[key] = evaluation
+                val outcome = evaluation.outcome
+                val reason = (outcome as? PreviewBlockGateOutcome.Failure)?.reason
+                gateLog.add(
+                    PreviewBlockGateInfo(
+                        wsSample = key.ws,
+                        weSample = key.we,
+                        outcome = when (outcome) {
+                            is PreviewBlockGateOutcome.Speech -> "Speech"
+                            is PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
+                            is PreviewBlockGateOutcome.Failure -> "Failure"
+                        },
+                        elapsedS = evaluation.elapsedS,
+                        reason = reason,
+                    ),
+                )
+                if (outcome is PreviewBlockGateOutcome.Failure) {
+                    gateFailures.add(
+                        PreviewDetectorFailure(
+                            key.ws, key.we,
+                            reason ?: "falha na porta de fala (filterVad)",
+                        ),
+                    )
+                }
+                if (outcome is PreviewBlockGateOutcome.NoSpeech) {
+                    for (index in gateBlocks[key].orEmpty()) track.markGateNoSpeech(index)
+                }
+            }
+            lock.notifyAll()
+        }
+    }
+
+    private fun processProbeTask(task: GateTask.Probe) {
+        val active = synchronized(lock) {
+            !gateClosed && !stopped && !eof && track.endSampleLogical == task.blockStart
+        }
+        val evaluation = if (active) {
+            try {
+                evaluatePcm(task.ws, task.we)
+            } catch (t: Throwable) {
+                PreviewBlockGateEvaluation(
+                    PreviewBlockGateOutcome.Failure(
+                        "sonda: ${t.javaClass.simpleName}: ${t.message ?: ""}".trim(),
+                    ),
+                    0.0,
+                )
+            }
+        } else {
+            null
+        }
+        synchronized(lock) {
+            val relNow = (nowMs() - sessionStartMs).coerceAtLeast(0L)
+            val record = previewProbes.firstOrNull { it.seq == task.probeSeq }
+            if (evaluation == null) {
+                record?.outcome = "Descartada"
+                record?.reason = "bloco fechado/encerrado antes da sonda"
+                record?.completedAtMs = relNow
+                val state = openPreview
+                if (state != null && state.blockStart == task.blockStart &&
+                    state.pendingProbeSeq == task.probeSeq
+                ) {
+                    state.probePending = false
+                }
+            } else {
+                val outcome = evaluation.outcome
+                val reason = (outcome as? PreviewBlockGateOutcome.Failure)?.reason
+                record?.outcome = when (outcome) {
+                    is PreviewBlockGateOutcome.Speech -> "Speech"
+                    is PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
+                    is PreviewBlockGateOutcome.Failure -> "Failure"
+                }
+                record?.elapsedS = evaluation.elapsedS
+                record?.reason = reason
+                record?.completedAtMs = relNow
+                val state = openPreview
+                if (!gateClosed && state != null && state.blockStart == task.blockStart &&
+                    state.pendingProbeSeq == task.probeSeq
+                ) {
+                    state.probePending = false
+                    if (state.confirmedAtMs == null) {
+                        when (outcome) {
+                            is PreviewBlockGateOutcome.Speech ->
+                                confirmPreviewLocked(state, relNow, "Speech", null)
+                            is PreviewBlockGateOutcome.Failure ->
+                                confirmPreviewLocked(
+                                    state, relNow, "Failure",
+                                    reason ?: "falha na sonda da prévia",
+                                )
+                            is PreviewBlockGateOutcome.NoSpeech -> {}
+                        }
+                    }
+                }
+            }
+            lock.notifyAll()
+        }
+    }
+
     private fun gateLoop() {
-        var current: GateKey? = null
         try {
             while (!gateClosed) {
-                val key = try {
-                    gateQueue.takeFirst()
+                val task = try {
+                    gateQueue.take()
                 } catch (_: InterruptedException) {
                     if (gateClosed) return
                     continue
                 }
-                if (key == GATE_STOP) {
-                    if (gateClosed) return
-                    continue
-                }
                 if (gateClosed) return
-                current = key
-                val evaluation = try {
-                    evaluateGate(key)
-                } catch (t: Throwable) {
-                    PreviewBlockGateEvaluation(
-                        PreviewBlockGateOutcome.Failure(
-                            "porta de fala: ${t.javaClass.simpleName}: ${t.message ?: ""}".trim(),
-                        ),
-                        0.0,
-                    )
-                }
-                synchronized(lock) {
-                    synchronized(gateLock) { gateQueued.remove(key) }
-                    if (!gateClosed && !gateTimedOut.containsKey(key)) {
-                        gateResults[key] = evaluation
-                        val outcome = evaluation.outcome
-                        val reason = (outcome as? PreviewBlockGateOutcome.Failure)?.reason
-                        gateLog.add(
-                            PreviewBlockGateInfo(
-                                wsSample = key.ws,
-                                weSample = key.we,
-                                outcome = when (outcome) {
-                                    is PreviewBlockGateOutcome.Speech -> "Speech"
-                                    is PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
-                                    is PreviewBlockGateOutcome.Failure -> "Failure"
-                                },
-                                elapsedS = evaluation.elapsedS,
-                                reason = reason,
-                            ),
-                        )
-                        if (outcome is PreviewBlockGateOutcome.Failure) {
-                            gateFailures.add(
-                                PreviewDetectorFailure(
-                                    key.ws, key.we,
-                                    reason ?: "falha na porta de fala (filterVad)",
-                                ),
-                            )
-                        }
-                        if (outcome is PreviewBlockGateOutcome.NoSpeech) {
-                            for (index in gateBlocks[key].orEmpty()) track.markGateNoSpeech(index)
-                        }
-                    }
-                    current = null
-                    lock.notifyAll()
+                when (task) {
+                    is GateTask.Stop -> return
+                    is GateTask.Block -> processBlockTask(task)
+                    is GateTask.Probe -> processProbeTask(task)
                 }
             }
         } catch (_: Throwable) {
-            // ASW7E2 §3.1 — nenhuma exceção escapa da thread da porta; se o
-            // inesperado ocorrer, o bloco conta como fala e os esperadores são
-            // acordados (a espera também tem limite próprio).
-            val pending = current ?: return
-            runCatching {
-                synchronized(lock) {
-                    synchronized(gateLock) { gateQueued.remove(pending) }
-                    if (!gateClosed && !gateResults.containsKey(pending) && !gateTimedOut.containsKey(pending)) {
-                        markGateTimeoutLocked(pending, 0L, "porta de fala: falha interna na thread")
-                    }
-                }
-            }
+            // ASW7E2 §3.1 — nenhuma exceção escapa da thread da porta; os
+            // esperadores são acordados e as esperas têm limite próprio.
+            synchronized(gateLock) { gateInFlight = null }
+            synchronized(lock) { lock.notifyAll() }
         }
     }
 
@@ -627,7 +952,14 @@ class PreviewBlockSession(
         /** ASW7E2 §3.1 — teto de espera pela porta na conclusão (T2)/EOF. */
         const val CONCLUSION_GATE_TIMEOUT_MS: Long = 5_000L
 
-        private val GATE_STOP = GateKey(Long.MIN_VALUE, Long.MIN_VALUE)
+        /** ASW7E4 §2.1 — janela da sonda no bloco aberto (últimos 4 s). */
+        const val PREVIEW_PROBE_WINDOW_MS: Long = 4_000L
+        /** ASW7E4 §2.1 — cadência da sonda (e só com quadro de energia novo). */
+        const val PREVIEW_PROBE_STEP_MS: Long = 500L
+        /** ASW7E4 §2.1 — primeira sonda: meio segundo de bloco aberto. */
+        const val PREVIEW_PROBE_FIRST_MS: Long = 500L
+        /** ASW7E4 §2.1 — falha ou demora da sonda conta como fala após 1 s. */
+        const val PREVIEW_PROBE_TIMEOUT_MS: Long = 1_000L
     }
 }
 
@@ -639,4 +971,35 @@ data class PreviewBlockGateInfo(
     val outcome: String,
     val elapsedS: Double,
     val reason: String?,
+)
+
+/**
+ * ASW7E4 §2.1 — confirmação da fala do bloco aberto pela sonda da prévia.
+ * [atMs] é relativo ao início da sessão; `how` = `Speech`, `Failure` ou `Timeout`.
+ */
+data class PreviewBlockConfirmation(
+    val blockStartSample: Long,
+    val atMs: Long,
+    val how: String,
+    val probes: Int,
+    val reason: String?,
+)
+
+/**
+ * ASW7E4 §2.1 — sonda da prévia do bloco aberto: janela, pedido, tempo e
+ * resultado. `timeoutMs`/`timeoutAtMs` registram a demora que valeu como fala
+ * mesmo que o `filterVad` ainda não tenha voltado.
+ */
+data class PreviewProbeInfo(
+    val probe: Long,
+    val blockStartSample: Long,
+    val wsSample: Long,
+    val weSample: Long,
+    val requestedAtMs: Long,
+    val completedAtMs: Long?,
+    val elapsedS: Double?,
+    val outcome: String?,
+    val reason: String?,
+    val timeoutMs: Long?,
+    val timeoutAtMs: Long?,
 )
