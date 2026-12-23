@@ -71,7 +71,7 @@ também é bloqueado.
 | `ApiKeysSettingsActivity.kt` | Chaves de API: digitação, máscara, importação. |
 | `AdvancedSettingsActivity.kt` | Configurações avançadas: paralelismo e tabela de keywords. |
 | `ModelSettingsActivity.kt` | Servidores/modelos de texto e transcrição. |
-| `LocalAsrModelsActivity.kt` | Tela de modelos locais por categoria: downloads simultâneos, instalação, threads por modelo e tabela de testes. |
+| `LocalAsrModelsActivity.kt` | Tela de modelos locais por categoria: downloads simultâneos, instalação, threads por modelo e tabela de testes. Cards vêm de `LocalAsrModelCards` (Whisper só com a trava ligada por parâmetro). |
 | `ModelControls.kt` | Estilo compartilhado de botões e opções de modelos no instalador, configurações e lote. |
 | `PromptsSettingsActivity.kt` | PROMPTS: abas Histórico/Oitiva, editores System/User independentes, criação por +, importação e atualização R2. |
 | `RemoteSttActivity.kt` | **HOTSPOT**: transcrição remota REST + ao vivo (WS) e Ocorrência; UI e orquestração. |
@@ -134,8 +134,14 @@ também é bloqueado.
 | `SttRequestBuilders.kt` | Contratos de requisição REST/WS por provedor (URL, header, form). |
 | `SttLanguageSettings.kt` | Regras de idioma por provedor STT. |
 | `SttDiarization.kt` | Regras de diarização por provedor/modo. |
-| `LocalAsrCatalog.kt` | Catálogo fechado ASR local/remoto por finalidade: IDs da matriz, títulos e descritores offline/online instalados. |
-| `SttRoutePolicy.kt` | Elegibilidade branco/vermelho/lote sem ping: locais instalados na ordem da matriz + remotos por chave; local nunca exige `/health`. |
+| `LocalAsrCatalog.kt` | Catálogo fechado ASR local/remoto por finalidade: IDs da matriz, títulos e descritores offline/online instalados. INT-1: 8 IDs do Whisper local (4 modelos × branco/vermelho) atrás da única trava `WHISPER_PRODUCT_ENABLED=false` (Só testes ligam por parâmetro); `local.*` desconhecido falha fechado (`UNKNOWN_LOCAL`, backend `unknown-local`, nunca API/servidor/nemotron). |
+| `WhisperLocalCatalog.kt` | INT-1: modelos Whisper local (Tiny/Base/Small/Large V3 Turbo), IDs `local.whisper-*` e `-stream`, títulos iguais nas duas listas, modelo ORT/ggml correspondente e mapeamento ID→modelo. |
+| `WhisperLocalRoutes.kt` | INT-1 §3.3: regra pura das 4 rotas (whisper.cpp/ORT CPU/ORT NPU/ORT HYBRID) por modelo, estados pronta/não instalada/incompatível com motivo, pacotes e compartilhados (QAIRT/Silero/ORT/nativos), escolha sem eleição e sem troca silenciosa. |
+| `WhisperLocalRouteFacts.kt` | INT-1: coleta Android dos fatos das rotas via conferências rápidas (`estadoRapido`/`instalado`/`conferenciaRapida`/`prontoRapido`, ggml por tamanho, QAIRT/nativos/Silero); nunca abre nem altera `active`. |
+| `LocalAsrModelCards.kt` | INT-1 §3.1/§4.2: lista pura de cartões de Modelos locais na matriz base e os 4 itens Whisper por categoria atrás da trava. |
+| `StreamingEmuladoOption.kt` | INT-1 §3.6: estado puro da opção "Streaming emulado" no vermelho (aparece/habilitada/marcada/motivo/texto do "?"), reutilizando `StreamingEmuladoDecision`/`StreamingEmuladoHelp`. |
+| `WhisperPrefsMigration.kt` | INT-1 §3.5: migração pura das chaves antigas `SharedPreferences("whisper")` (`selected_model`, `ort_hardware`, motor, `live_preview_blocks_enabled`) para rota por modelo/emulado; testada, só chamada na INT-5. |
+| `SttRoutePolicy.kt` | Elegibilidade branco/vermelho/lote sem ping: locais instalados na ordem da matriz + remotos por chave; local nunca exige `/health`. INT-1: Whisper só com `includeWhisper=true` (trava única desligada; default idêntico à base). |
 | `SttRunPlan.kt` | Plano imutável por execução: geração, IDs branco/vermelho/lote, idioma, diarização, keywords; local sem URL. |
 | `LocalAsrManifest.kt` | Manifesto R2 v1 verificado contra a âncora do APK: arquivos/pacotes com bytes Long e SHA-256, chaves hostis recusadas. |
 | `LocalAsrDownloadPolicy.kt` | Plano de download sem dupla contagem (compartilhados uma vez), decisões de retomada HTTP e redirecionamento só para a base pública. |
@@ -162,7 +168,7 @@ também é bloqueado.
 | `WhisperApresentacaoObservador.kt` | ADENDO 26 §2: contrato assíncrono segmento→apresentação (identidade job/attempt, emissão × post executado, recusa por destroy/geração, recibo final e fases na mesma origem `compute_inicio`). |
 | `WhisperApresentacaoRegistro.kt` | ADENDO 27 §2: registro do recibo por tentativa — observador + DESTINO preso à identidade (job/attempt/entrada) + reserva de publicação única; nunca `tempSessionDir` nem "último global". |
 | `SttLiveAudioFlow.kt` | Cadência PCM, pausa com silêncio e política de replay por provedor ao vivo. |
-| `SttRefinement.kt` | Ocorrência: captura temporária do microfone vermelho e refinamento reversível offline/REST. |
+| `SttRefinement.kt` | Ocorrência: captura temporária do microfone vermelho e refinamento reversível offline/REST. INT-1: qualquer `local.*` (inclusive desconhecido/Whisper) vai pelo caminho offline, nunca REST. |
 | `TranscriptionReport.kt` | Relatório HTML, log de terminal, nomes e tamanhos. |
 | `DownloadSizeFormat.kt` | Tamanhos de download: base decimal, plano por arquivo e log do download. |
 | `DownloadFileStorage.kt` | Validação de tamanho e ativação de downloads com preservação do arquivo anterior. |
@@ -254,7 +260,7 @@ também é bloqueado.
 | `PreviewBlockOpenPreview.kt` | ASW7E3 §2.1 + ASW7E4 §2.1: motor da prévia do BLOCO ABERTO atrás de `PreviewBlockPreviewEngine` — janela `[início do bloco aberto, áudio atual)` limitada a 20 s e sem áudio de bloco fechado; **trava por bloco**: com a porta Silero ativa a prévia só roda depois que a sonda confirma fala NAQUELE bloco (falha/demora de 1 s conta como fala), a trava fica aberta até o bloco fechar e o bloco seguinte nasce travado; hipótese só com pontuação é tratada como vazia e não aparece; sem `LocalAgreement`/`COMMITTED`/`FORCED`/recuperação de atraso; cada passada aceita substitui a hipótese do mesmo bloco (chave = início em amostras); passada ruim (loop, truncada, vazia com fala ou falha) mantém a hipótese anterior e entra em `passInfos`; conta `avoidedPassCount` (oportunidades barradas pela trava); bloco novo roda sem esperar a cadência; expõe `composeDisplay` para a Activity. Captura/leitura/Parar/governador continuam no `LiveStreamSession` (`previewStepMs`). |
 | `PreviewBlockStopPolicy.kt` | ASW7A §2.5: estimador `max(R1 máx, 500+53*w)` ms e regra do Parar — se (em voo + último) > 2,5 s, divide o bloco aberto nos quadros de menor energia em partes que cabem; a cauda que não cabe fica PARCIAL marcada (T1 ≤ 3 s). |
 | `PreviewBlockAgenda.kt` | ASW7A §2.4 + ASW7E3 §2.2: agenda de um motor — recusa dois decodes simultâneos, conta prévias puladas em favor do bloco, fila máxima; `intervalo_max_tela_ms` só em mudança do texto visível, `intervalo_max_tela_com_fala_ms` pelo relógio de fala (critério ≤ 5 s), número e duração dos encolhimentos; baseline da tela no início da sessão. |
-| `PreviewBlockAdmission.kt` | ASW7A2 §2.2: admissão por rota PURA (modelo × rota × custo medido → disponível/indisponível com motivo e fonte; `custo(20 s) ≤ 0,5×20 s` e `≤ 2,5 s`; 16 pares, 14 `NAO_MEDIDO`; v3Turbo×ORT NPU 1,553 s disponível, v3Turbo×whisper.cpp 68,31 s indisponível), reutilizável pela tela de Configurações. |
+| `PreviewBlockAdmission.kt` | INT-1 §3.4 (ASW7E4/ASW7E3): admissão por rota PURA (modelo × rota × custo medido → disponível/indisponível com motivo e fonte; `custo(20 s) ≤ 0,5×20 s` e `≤ 2,5 s`; 16 pares = 10 medidos/6 `NAO_MEDIDO`; disponíveis: Tiny/Base ORT CPU+NPU, Small ORT NPU, Turbo ORT NPU+HYBRID; indisponíveis: Small CPU 3,442 s, Turbo cpp 68,31 s e CPU 9,299 s); só Turbo×ORT NPU declara sessão inteira, os demais disponíveis dizem "medido só por bloco"; HYBRID anota aquecimento de 7,5 s. |
 | `PreviewBlockSpeechGate.kt` | ASW7E §2.1: porta de fala por bloco já fechado — `PreviewBlockSpeechGate`/`PreviewBlockFilterVadGate` chamam `WhisperNative.filterVad` (modo 1 Silero CPU, nível 1), interpretam `OK|…|N|…`/`ERRO|Silero VAD não encontrou fala` (`NoSpeech` sem decode), qualquer outro erro é `Failure` (conta como fala, texto no recibo) e os WAVs temporários são apagados sempre; `PreviewBlockFilterVadReply` é a leitura pura da resposta. |
 | `PreviewBlockLagGuard.kt` | ASW7A2 §2.3: guarda de atraso PURA (dispara com > 2 blocos abertos ou > 40 s atrás; alterna bloco e prévia; em rota forçada limita o turno a 2,0 s de áudio; contadores de episódios/atraso máximo/prévias por alternância/turnos fatiados para o recibo). |
 | `LiveJson.kt` | ASW4: `asw2JsonEscape` do harness da linha PC, usada pelo diagnóstico do núcleo (`LoopDiag`). |
@@ -301,7 +307,7 @@ também é bloqueado.
 |---|---|
 | `ModelServerStore.kt` | Servidores/modelos configurados (texto e transcrição). |
 | `TranscriptionModelStore.kt` | Modelos de transcrição selecionados e cache em memória do modelo Granite NAR anunciado. |
-| `LocalAsrSettings.kt` | Persistência das escolhas STT separadas (branco/vermelho/lote) e migração transacional do legado; threads 1..64 e fórmula Nemotron `max(1,C-1)`. |
+| `LocalAsrSettings.kt` | Persistência das escolhas STT separadas (branco/vermelho/lote) e migração transacional do legado; threads 1..64 e fórmula Nemotron `max(1,C-1)`. INT-1 §3.5: lê/grava `stt.whisper.<modelo>.route` (uma rota por modelo) e `stt.whisper.emulated` (default true). |
 | `LocalAsrInstallStore.kt` | Estados por pacote do ASR local em JSON atômico (ausente → instalado/inválido), sem UI nem download. |
 | `PromptTemplateStore.kt` | Prompts em uso da ferramenta Ocorrência + prompts legados de partes/qualificação. |
 | `GrokApiSettings.kt` | Preferências e chaves das integrações de API. |
@@ -352,7 +358,7 @@ também é bloqueado.
 | `LocalAsrInstaller.kt` | Instalação transacional por blocos compartilhados: staging validado, motor provado antes da promoção, rename com backup/rollback e GC adiada de runtime mapeado. |
 | `LocalAsrRuntime.kt` | Raízes privadas `asr-local/v1` (downloads/staging/installed/state/benchmark) e marcadores de coleta adiada. |
 | `LocalAsrOperations.kt` | Escopo de aplicação: um job por chave com registro atômico, estado observável e reconexão de tela sem cancelar operações. |
-| `LocalAsrEngines.kt` | Fábrica dos motores sobre blocos instalados, registro do JNI Sherpa, opções HTP/QAIRT e validador real de bloco em staging. |
+| `LocalAsrEngines.kt` | Fábrica dos motores sobre blocos instalados, registro do JNI Sherpa, opções HTP/QAIRT e validador real de bloco em staging. INT-1: `refusalFor` recusa ID do Whisper com mensagem clara até a INT-2. |
 | `LocalAsrHost.kt` | Fiação em escopo de aplicação: runtime/installer/manifesto/operations únicos, download sem instalar e fábrica de benchmark do produto. |
 
 ## Adicionar arquivo novo

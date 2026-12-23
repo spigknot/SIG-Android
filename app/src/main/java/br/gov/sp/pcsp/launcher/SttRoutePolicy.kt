@@ -5,10 +5,15 @@ package br.gov.sp.pcsp.launcher
  * Locais prontos entram na ordem da matriz; remotos entram sob exatamente as
  * mesmas condições de chave de [TranscriptionModelStore]. Nenhum local depende
  * de `/health`.
+ *
+ * INT-1 §3.1: a lista de locais é a da matriz base; os 4 modelos Whisper só
+ * entram quando `includeWhisper = true` (trava única em
+ * [LocalAsrCatalog.WHISPER_PRODUCT_ENABLED], desligada). Com o default, as
+ * listas das telas são idênticas às do commit base.
  */
 object SttRoutePolicy {
     /** ID local (`local.*`) nunca é servidor nem API. */
-    fun isLocalId(id: String): Boolean = id.startsWith("local.")
+    fun isLocalId(id: String): Boolean = id.startsWith(LocalAsrCatalog.LOCAL_PREFIX)
 
     /** Servidor anunciando Nemotron não se confunde com os três `local.n*`. */
     fun isServerNemotron(value: String): Boolean =
@@ -20,29 +25,40 @@ object SttRoutePolicy {
     /** Elegíveis do branco: offline instalados (ordem da matriz), depois remotos. */
     fun eligibleForWhite(
         remote: List<LocalAsrCatalog.Descriptor>,
-        installedLocal: Set<String>
+        installedLocal: Set<String>,
+        includeWhisper: Boolean = LocalAsrCatalog.WHISPER_PRODUCT_ENABLED,
     ): List<LocalAsrCatalog.Descriptor> =
-        LocalAsrCatalog.offlineDescriptors(installedLocal) + remote.filter { it.ready }
+        LocalAsrCatalog.offlineDescriptors(installedLocal, includeWhisper) + remote.filter { it.ready }
 
     /** Elegíveis do vermelho: online instalados (ordem da matriz), depois remotos. */
     fun eligibleForRed(
         remote: List<LocalAsrCatalog.Descriptor>,
-        installedLocal: Set<String>
+        installedLocal: Set<String>,
+        includeWhisper: Boolean = LocalAsrCatalog.WHISPER_PRODUCT_ENABLED,
     ): List<LocalAsrCatalog.Descriptor> =
-        LocalAsrCatalog.onlineDescriptors(installedLocal) + remote.filter { it.ready }
+        LocalAsrCatalog.onlineDescriptors(installedLocal, includeWhisper) + remote.filter { it.ready }
 
     /** Offline instalados na ordem da matriz; só instalado integral entra. */
-    fun eligibleOffline(installedLocal: Set<String>): List<LocalAsrCatalog.Descriptor> =
-        LocalAsrCatalog.offlineDescriptors(installedLocal)
+    fun eligibleOffline(
+        installedLocal: Set<String>,
+        includeWhisper: Boolean = LocalAsrCatalog.WHISPER_PRODUCT_ENABLED,
+    ): List<LocalAsrCatalog.Descriptor> =
+        LocalAsrCatalog.offlineDescriptors(installedLocal, includeWhisper)
 
     /** Online instalados na ordem da matriz; só instalado integral entra. */
-    fun eligibleOnline(installedLocal: Set<String>): List<LocalAsrCatalog.Descriptor> =
-        LocalAsrCatalog.onlineDescriptors(installedLocal)
+    fun eligibleOnline(
+        installedLocal: Set<String>,
+        includeWhisper: Boolean = LocalAsrCatalog.WHISPER_PRODUCT_ENABLED,
+    ): List<LocalAsrCatalog.Descriptor> =
+        LocalAsrCatalog.onlineDescriptors(installedLocal, includeWhisper)
 
     /**
      * IDs locais derivados dos blocos completos da ABI atual.
      * CPU e NPU do Parakeet são IDs separados: cada bloco instalado (com o
      * common) certifica o seu ID, sem depender de backend escolhido.
+     *
+     * Whisper não entra aqui nesta rodada: o catálogo tem os IDs, mas o
+     * instalador/checagem rápida dos pacotes Whisper é da INT-4 (INT-1 §3.2).
      */
     fun quickInstalledModelIds(
         abi: String,

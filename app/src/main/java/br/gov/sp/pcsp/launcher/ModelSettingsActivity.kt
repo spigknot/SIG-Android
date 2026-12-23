@@ -235,7 +235,7 @@ class ModelSettingsActivity : AppCompatActivity() {
         populating = true
         try {
             val validNames = TranscriptionModelStore.remoteNames() +
-                LocalAsrCatalog.OFFLINE_IDS + LocalAsrCatalog.ONLINE_IDS
+                LocalAsrCatalog.offlineIds() + LocalAsrCatalog.onlineIds()
             LocalAsrSettings.ensureMigrated(validNames)
             val state = LocalAsrSettings.readStateRaw()
             val remote = TranscriptionModelStore.remoteDescriptors()

@@ -12,9 +12,14 @@ internal class RefinementEdit(private val before: String, val recover: String = 
         result.trim().takeIf { !cancelled && current == before && it.isNotEmpty() }
 }
 
-/** A rota do branco é congelada no clique; nunca envie à rede por falha local. */
+/** A rota do branco é congelada no clique; nunca envie à rede por falha local.
+ *
+ * INT-1 §3.2 (falha fechada): QUALQUER `local.*`, inclusive um ID desconhecido
+ * ou um Whisper ainda sem motor de produto, vai pelo caminho offline e é
+ * recusado localmente — nunca vira REST/API.
+ */
 internal fun <T> refinementRoute(id: String, offline: (String) -> T, rest: (String) -> T, confirmedId: String? = null): T {
-    if (id in LocalAsrCatalog.OFFLINE_IDS) return offline(id)
+    if (SttRoutePolicy.isLocalId(id) || id in LocalAsrCatalog.OFFLINE_IDS) return offline(id)
     check(id.isNotBlank() && id == confirmedId) { "Envio não confirmado" }
     return rest(id)
 }

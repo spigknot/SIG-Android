@@ -366,6 +366,35 @@ object WhisperOrtPackageInstaller {
         return true
     }
 
+    /** Estado rápido de um pacote já instalado (UI/rotas), sem tocar em [ACTIVE]. */
+    enum class EstadoRapido { PRESENTE, AUSENTE, CORROMPIDO }
+
+    /**
+     * INT-1 §3.3 — conferência rápida da versão do [identity] **sem publicar,
+     * mover ou recuperar o ponteiro [ACTIVE]**: a versão é localizada pela
+     * chave da identidade + descritor e o marcador/fingerprints são conferidos.
+     *
+     * Diferente de [instalado] (presença do marcador) e de [open] (que pode
+     * promover backup do `active`): serve à tela de rotas, que precisa
+     * distinguir presente, ausente e corrompido sem alterar estado.
+     */
+    fun estadoRapido(
+        root: File,
+        identity: WhisperOrtModelPackage.Identity,
+        descriptor: List<WhisperOrtModelCatalog.Entry> = WhisperOrtModelCatalog.active,
+    ): EstadoRapido {
+        if (validateDescriptor(descriptor) != null) return EstadoRapido.CORROMPIDO
+        val fatos = descriptor.map { FileFact(it.name, it.sizeBytes, it.sha256, "") }
+        val chave = versionKey(identity, fatos)
+        val dir = versionDir(root, chave) ?: return EstadoRapido.AUSENTE
+        if (!dir.isDirectory) return EstadoRapido.AUSENTE
+        return if (validateVersionDir(dir, identity, chave, fatos) == null) {
+            EstadoRapido.PRESENTE
+        } else {
+            EstadoRapido.CORROMPIDO
+        }
+    }
+
     /**
      * Adendo 17 §1 — ativa uma versão JÁ INSTALADA, sem novo download.
      *

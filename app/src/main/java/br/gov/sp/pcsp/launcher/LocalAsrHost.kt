@@ -473,7 +473,9 @@ object LocalAsrHost {
         object : LocalAsrBenchmark.Factory {
             override fun offline(
                 routeId: String, modelId: String, backend: String, threads: Int
-            ): OfflineEngine = when (modelId) {
+            ): OfflineEngine {
+                LocalAsrEngines.refusalFor(modelId)?.let { error(it) }
+                return when (modelId) {
                 LocalAsrCatalog.QUALCOMM_CPU_ID, LocalAsrCatalog.QUALCOMM_NPU_ID ->
                     LocalAsrEngines.createQualcomm(
                         context, runtime,
@@ -484,11 +486,13 @@ object LocalAsrHost {
                 LocalAsrCatalog.PARAKEET_PTBR_30S_ID ->
                     LocalAsrEngines.createParakeetPtBr30s(context, runtime, threads)
                 else -> LocalAsrEngines.createTagarela(runtime, threads)
+                }
             }
 
             override fun streaming(
                 routeId: String, modelId: String, threads: Int
             ): LocalAsrBenchmark.StreamingHandle {
+                LocalAsrEngines.refusalFor(modelId)?.let { error(it) }
                 val chunkMs = when (modelId) {
                     LocalAsrCatalog.N320_ID -> 320
                     LocalAsrCatalog.N560_ID -> 560

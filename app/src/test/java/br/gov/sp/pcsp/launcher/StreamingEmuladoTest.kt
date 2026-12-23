@@ -25,7 +25,7 @@ class StreamingEmuladoTest {
         PreviewBlockModel.LARGE_V3_TURBO, PreviewBlockRoute.WHISPER_CPP,
     )
     private val admissaoNaoMedido = PreviewBlockRouteAdmission.decide(
-        PreviewBlockModel.TINY, PreviewBlockRoute.ORT_NPU,
+        PreviewBlockModel.TINY, PreviewBlockRoute.WHISPER_CPP,
     )
 
     @Test

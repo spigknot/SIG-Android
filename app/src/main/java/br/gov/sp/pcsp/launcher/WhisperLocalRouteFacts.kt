@@ -1,0 +1,144 @@
+package br.gov.sp.pcsp.launcher
+
+import android.content.Context
+import android.os.Build
+import java.io.File
+
+/**
+ * INT-1 §3.3 — coleta, no Android, dos FATOS de presença/compatibilidade do
+ * Whisper local para a regra pura [WhisperLocalRoutes].
+ *
+ * Só usa conferências rápidas que já existem:
+ * - modelo ggml: `DownloadFileStorage.isComplete` (tamanho medido no R2);
+ * - pacote ORT: [WhisperOrtPackageInstaller.estadoRapido] (marcador +
+ *   fingerprints da versão da identidade; **não** lê/publica/recupera o
+ *   ponteiro `active`);
+ * - NPU Turbo: [WhisperOrtNpuPacote.conferenciaRapida];
+ * - NPU Tiny/Base/Small: [WhisperNpuFloatPacotes.estado];
+ * - QAIRT: [QairtDependencyManager.isInstalled];
+ * - nativos: [NativeDependencyManager.isInstalled]; Silero:
+ *   [NativeDependencyManager.sileroModelFile].
+ *
+ * Nenhuma descarga, instalação, ativação ou alteração de preferência aqui.
+ */
+object WhisperLocalRouteFacts {
+
+    /** Fatos de todos os modelos (ou de um só, quando [model] é informado). */
+    fun collect(context: Context, model: WhisperLocalModel? = null): WhisperRouteFacts {
+        val states = LinkedHashMap<String, WhisperPackageState>()
+        states[WhisperPackageKind.NATIVE.id] =
+            if (NativeDependencyManager.isInstalled(context)) {
+                WhisperPackageState.PRESENTE
+            } else {
+                WhisperPackageState.AUSENTE
+            }
+        states[WhisperPackageKind.SILERO.id] = sileroState(context)
+        states[WhisperPackageKind.QAIRT.id] = qairtState(context)
+
+        val models = if (model != null) listOf(model) else WhisperLocalModel.entries
+        for (item in models) {
+            states[ggmlKey(item)] = ggmlState(context, item)
+            states[ortKey(item)] = ortState(context, item)
+            states[npuKey(item)] = npuState(context, item)
+        }
+
+        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else null
+        val socManufacturer =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER else null
+        return WhisperRouteFacts(
+            abi = LocalAsrEngines.abi(),
+            sdkInt = Build.VERSION.SDK_INT,
+            socModel = socModel,
+            socManufacturer = socManufacturer,
+            packageStates = states,
+        )
+    }
+
+    /** As quatro rotas do [model] já decididas com os fatos do aparelho. */
+    fun decide(context: Context, model: WhisperLocalModel): List<WhisperRouteDecision> =
+        WhisperLocalRoutes.decideAll(model, collect(context, model))
+
+    private fun ggmlKey(model: WhisperLocalModel): String =
+        "${WhisperPackageKind.GGML.id}:${model.key}"
+
+    private fun ortKey(model: WhisperLocalModel): String =
+        "${WhisperPackageKind.ORT_MODEL.id}:${model.ortModel}"
+
+    private fun npuKey(model: WhisperLocalModel): String =
+        "${WhisperPackageKind.NPU_MODEL.id}:${model.ortModel}"
+
+    private fun ggmlState(context: Context, model: WhisperLocalModel): WhisperPackageState {
+        val dir = context.getExternalFilesDir("whisper_models")
+            ?: File(context.filesDir, "whisper_models")
+        val file = File(dir, model.ggmlFileName)
+        if (!file.isFile) return WhisperPackageState.AUSENTE
+        return if (DownloadFileStorage.isComplete(file, model.ggmlBytes)) {
+            WhisperPackageState.PRESENTE
+        } else {
+            WhisperPackageState.CORROMPIDO
+        }
+    }
+
+    private fun sileroState(context: Context): WhisperPackageState {
+        val file = runCatching { NativeDependencyManager.sileroModelFile(context) }.getOrNull()
+            ?: return WhisperPackageState.AUSENTE
+        if (!file.isFile) return WhisperPackageState.AUSENTE
+        return if (file.length() > 100_000L) {
+            WhisperPackageState.PRESENTE
+        } else {
+            WhisperPackageState.CORROMPIDO
+        }
+    }
+
+    private fun qairtState(context: Context): WhisperPackageState {
+        if (runCatching { QairtDependencyManager.isInstalled(context) }.getOrDefault(false)) {
+            return WhisperPackageState.PRESENTE
+        }
+        val dir = runCatching { QairtDependencyManager.packageDir(context) }.getOrNull()
+            ?: return WhisperPackageState.AUSENTE
+        return if (dir.isDirectory && (dir.listFiles()?.isNotEmpty() == true)) {
+            WhisperPackageState.CORROMPIDO
+        } else {
+            WhisperPackageState.AUSENTE
+        }
+    }
+
+    private fun ortState(context: Context, model: WhisperLocalModel): WhisperPackageState =
+        runCatching {
+            val root = WhisperOrtPackageFlow.raiz(context)
+            val identity = WhisperOrtModelCatalog.identity(model.ortModel)
+            val descriptor = WhisperOrtModelCatalog.conjuntoPara(model.ortModel)
+            when (WhisperOrtPackageInstaller.estadoRapido(root, identity, descriptor)) {
+                WhisperOrtPackageInstaller.EstadoRapido.PRESENTE -> WhisperPackageState.PRESENTE
+                WhisperOrtPackageInstaller.EstadoRapido.AUSENTE -> WhisperPackageState.AUSENTE
+                WhisperOrtPackageInstaller.EstadoRapido.CORROMPIDO -> WhisperPackageState.CORROMPIDO
+            }
+        }.getOrDefault(WhisperPackageState.CORROMPIDO)
+
+    private fun npuState(context: Context, model: WhisperLocalModel): WhisperPackageState {
+        if (model == WhisperLocalModel.V3TURBO) {
+            return runCatching {
+                when (val check = WhisperOrtNpuPacote.conferenciaRapida(context)) {
+                    is WhisperOrtNpuPacote.Conferencia.Ok -> WhisperPackageState.PRESENTE
+                    is WhisperOrtNpuPacote.Conferencia.Reverificar ->
+                        if (check.motivo == "marcador_ausente") {
+                            WhisperPackageState.AUSENTE
+                        } else {
+                            WhisperPackageState.CORROMPIDO
+                        }
+                    is WhisperOrtNpuPacote.Conferencia.Recusar -> WhisperPackageState.CORROMPIDO
+                }
+            }.getOrDefault(WhisperPackageState.CORROMPIDO)
+        }
+        return runCatching {
+            val dir = WhisperNpuFloatPacotes.dirDoModelo(context, model.ortModel)
+            if (dir == null || !dir.isDirectory) {
+                WhisperPackageState.AUSENTE
+            } else if (WhisperNpuFloatPacotes.prontoRapido(context, model.ortModel)) {
+                WhisperPackageState.PRESENTE
+            } else {
+                WhisperPackageState.CORROMPIDO
+            }
+        }.getOrDefault(WhisperPackageState.CORROMPIDO)
+    }
+}

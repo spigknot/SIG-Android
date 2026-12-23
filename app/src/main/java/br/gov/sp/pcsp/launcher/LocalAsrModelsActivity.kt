@@ -36,14 +36,6 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class LocalAsrModelsActivity : AppCompatActivity() {
 
-    private data class PackageCard(
-        val packageId: String,
-        val modelId: String,
-        val title: String,
-        val description: String,
-        val backend: String = ""
-    )
-
     private lateinit var cardsContainer: LinearLayout
     private lateinit var statusText: TextView
     /** ASW4 — seção de perfil de cadência (texto de ajuda e botão seletor). */
@@ -238,45 +230,8 @@ class LocalAsrModelsActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ cards
 
-    private fun cards(): List<PackageCard> = if (category == CATEGORY_STREAMING) {
-        listOf(
-            PackageCard(
-                "nemotron-320ms", LocalAsrCatalog.N320_ID, "Local (Nemotron 320 ms)",
-                "Atualizações mais frequentes. Mais pesado."
-            ),
-            PackageCard(
-                "nemotron-560ms", LocalAsrCatalog.N560_ID, "Local (Nemotron 560 ms)",
-                "Bom equilíbrio entre atualizações e peso no CPU."
-            ),
-            PackageCard(
-                "nemotron-1120ms", LocalAsrCatalog.N1120_ID, "Local (Nemotron 1120 ms)",
-                "Blocos maiores. Mais leve."
-            )
-        )
-    } else {
-        listOf(
-            PackageCard(
-                "qualcomm-cpu", LocalAsrCatalog.QUALCOMM_CPU_ID,
-                LocalAsrCatalog.QUALCOMM_CPU_TITLE,
-                "Transcrição full CPU.", backend = "cpu"
-            ),
-            PackageCard(
-                "qualcomm-npu", LocalAsrCatalog.QUALCOMM_NPU_ID,
-                LocalAsrCatalog.QUALCOMM_NPU_TITLE,
-                "Encode na NPU e decoder na CPU.",
-                backend = "npu"
-            ),
-            PackageCard(
-                "tagarela", LocalAsrCatalog.TAGARELA_ID, "Local (TAGARELA PT-BR)",
-                "Ajustado para pt-BR. Full CPU."
-            ),
-            PackageCard(
-                "parakeet-ptbr-30s", LocalAsrCatalog.PARAKEET_PTBR_30S_ID,
-                LocalAsrCatalog.PARAKEET_PTBR_30S_TITLE,
-                "Ajustado para pt-BR. Full CPU (ONNX Runtime)."
-            )
-        )
-    }
+    private fun cards(): List<LocalAsrModelCard> =
+        LocalAsrModelCards.forCategory(category)
 
     private fun refreshCards() {
         val generation = refreshGeneration.incrementAndGet()
@@ -317,7 +272,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     )
 
     private fun packageUiState(
-        card: PackageCard,
+        card: LocalAsrModelCard,
         existing: Map<String, LocalAsrDownloadPolicy.Existing>
     ): UiState {
         val installer = LocalAsrHost.installer(this)
@@ -357,7 +312,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         )
     }
 
-    private fun inflateCard(card: PackageCard): View {
+    private fun inflateCard(card: LocalAsrModelCard): View {
         val view = LayoutInflater.from(this)
             .inflate(R.layout.item_local_asr_model, cardsContainer, false)
         view.tag = card.packageId
@@ -376,7 +331,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         return view
     }
 
-    private fun currentThreadsFor(card: PackageCard): Int = when {
+    private fun currentThreadsFor(card: LocalAsrModelCard): Int = when {
         isNemotron(card.modelId) -> LocalAsrSettings.nemotronThreads(card.modelId)
         LocalAsrCatalog.isQualcomm(card.modelId) -> LocalAsrSettings.qualcommThreadsFor(card.backend)
         card.modelId == LocalAsrCatalog.PARAKEET_PTBR_30S_ID ->
@@ -384,7 +339,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         else -> LocalAsrSettings.tagarelaThreads()
     }
 
-    private fun applyStates(cards: List<PackageCard>, states: Map<String, UiState>) {
+    private fun applyStates(cards: List<LocalAsrModelCard>, states: Map<String, UiState>) {
         for (card in cards) {
             val state = states[card.packageId] ?: continue
             val root = cardsContainer.findViewWithTag<View>(card.packageId) ?: continue
@@ -472,7 +427,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         LocalAsrHost.existingFiles(this, manifest)
     )
 
-    private fun confirmDownload(card: PackageCard) {
+    private fun confirmDownload(card: LocalAsrModelCard) {
         LocalAsrHost.operations().submitOnce("plan:${card.packageId}") {
             val plan = planFor(card.packageId)
             val required = LocalAsrHost.requiredBytes(applicationContext, plan)
@@ -482,7 +437,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         }
     }
 
-    private fun showDownloadPlan(card: PackageCard, plan: LocalAsrDownloadPolicy.Plan, required: Long) {
+    private fun showDownloadPlan(card: LocalAsrModelCard, plan: LocalAsrDownloadPolicy.Plan, required: Long) {
         val free = statFreeBytes()
         if (free < required) {
             AlertDialog.Builder(this)
@@ -513,7 +468,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         )
     }
 
-    private fun startDownload(card: PackageCard) {
+    private fun startDownload(card: LocalAsrModelCard) {
         val app = applicationContext
         LocalAsrHost.operations().submitPackage("download", card.packageId) {
             val result = LocalAsrHost.downloadPackages(app, listOf(card.packageId)) { _, _ -> }
@@ -528,7 +483,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         Toast.makeText(this, "Já existe uma operação para este pacote.", Toast.LENGTH_SHORT).show()
     }
 
-    private fun startInstall(card: PackageCard) {
+    private fun startInstall(card: LocalAsrModelCard) {
         LocalAsrHost.operations().submitPackage("install", card.packageId) {
             val result = LocalAsrHost.installPackages(this, listOf(card.packageId))
             runOnUiThread {
@@ -545,7 +500,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         } ?: busyPackage()
     }
 
-    private fun confirmDelete(card: PackageCard) {
+    private fun confirmDelete(card: LocalAsrModelCard) {
         AlertDialog.Builder(this)
             .setTitle("Excluir ${card.title}")
             .setMessage("Excluir os arquivos instalados ou baixados (inteiros ou parciais) de ${card.title}? Arquivos compartilhados com outros modelos são mantidos.")
@@ -586,7 +541,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
      * Streaming: maior % no prazo, depois menor p95 relativo. `null` = nada
      * medido salvo; o manual/automático atual fica como está.
      */
-    private fun measuredThreadsFor(card: PackageCard): Int? {
+    private fun measuredThreadsFor(card: LocalAsrModelCard): Int? {
         val store = runCatching { LocalAsrHost.benchmarkStore(applicationContext) }.getOrNull()
             ?: return null
         return if (category == CATEGORY_STREAMING) {
@@ -602,7 +557,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         modelId == LocalAsrCatalog.N320_ID || modelId == LocalAsrCatalog.N560_ID ||
             modelId == LocalAsrCatalog.N1120_ID
 
-    private fun showThreadsPopup(anchor: Button, card: PackageCard) {
+    private fun showThreadsPopup(anchor: Button, card: LocalAsrModelCard) {
         threadsPopup?.dismiss()
         val cores = LocalAsrSettings.cores()
         val maxThreads = (cores * 2).coerceAtLeast(2)
@@ -1294,7 +1249,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_CATEGORY = "local_asr_category"
-        const val CATEGORY_OFFLINE = "OFFLINE"
-        const val CATEGORY_STREAMING = "STREAMING"
+        const val CATEGORY_OFFLINE = LocalAsrModelCards.CATEGORY_OFFLINE
+        const val CATEGORY_STREAMING = LocalAsrModelCards.CATEGORY_STREAMING
     }
 }

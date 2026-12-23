@@ -5,27 +5,34 @@ import java.text.DecimalFormatSymbols
 import java.util.Locale
 
 /**
- * ASW7A2 §2.2 — **admissão de rota** do modo "ao vivo como prévia".
+ * INT-1 §3.4 (base ASW7A2 §2.2) — **admissão de rota** do modo "ao vivo como
+ * prévia" (Streaming emulado).
  *
  * Função PURA, reutilizável pela tela de Configurações: `(modelo, rota, custo
  * medido) → disponível ou indisponível com motivo e fonte`. Não elege padrão
  * nem troca rota silenciosamente; quem chama decide pelo modelo e pela rota
  * que o usuário escolheu.
  *
- * Critério pré-registrado (`PREREGISTRO-ASW7A2.md` §3): um bloco C20-X0 de
- * 20 s só é admitido na rota se houver custo MÁXIMO MEDIDO para (modelo, rota)
- * e ele couber com folga na fala:
+ * Critério pré-registrado (inalterado): um bloco C20-X0 de 20 s só é admitido
+ * na rota se houver custo MÁXIMO MEDIDO para (modelo, rota) e ele couber com
+ * folga na fala:
  * - `custo(20 s) ≤ 0,5 × 20 s = 10 s`; e
  * - `custo(20 s) ≤ 2,5 s` (para que o Parar caiba no orçamento de 2,5 s).
  *
- * Custo não medido = `NAO_MEDIDO`, indisponível com motivo "custo não medido
- * nesta rota". Medidos hoje (fontes declaradas):
- * - `v3Turbo × ORT NPU` = 1,553 s (ASW6B5 §5 — 36 blocos C20-X0 `arquivo`,
- *   ORT NPU W8A16; máximo 1,553 s, mediana 0,672 s) → disponível;
- * - `v3Turbo × whisper.cpp` = 68,31 s (ASW6B5 §2.5 — whisper.cpp Turbo F16
- *   CPU, r8fa/N1-A: 183,481 s de parede em 53,720 s de áudio) → indisponível.
- * Os outros 14 pares (Tiny/Base/Small em todas as rotas e Turbo em ORT
- * CPU/ORTHYBRID) ficam `NAO_MEDIDO`.
+ * Matriz da INT-1 (ASW7E4 §4.3 P8 + ASW7E3 §3.6 + ASW6B5 §5/§2.5):
+ * - Tiny × ORT CPU 0,920 s / ORT NPU 0,514 s → disponíveis, medidos só por bloco;
+ * - Base × ORT CPU 1,476 s / ORT NPU 0,732 s → disponíveis, medidos só por bloco;
+ * - Small × ORT CPU 3,442 s → indisponível (> 2,5 s); Small × ORT NPU 2,001 s →
+ *   disponível, medido só por bloco;
+ * - Large V3 Turbo × whisper.cpp 68,31 s e × ORT CPU 9,299 s → indisponíveis;
+ *   × ORT NPU 1,553 s e × ORT HYBRID 1,509 s → disponíveis, medidos só por bloco.
+ *   O HYBRID tem aquecimento de 7,5 s (risco para sessões curtas, anotado no motivo).
+ * - Não medidos (6 pares): Tiny/Base/Small × whisper.cpp e Tiny/Base/Small × ORT HYBRID.
+ *
+ * **Sessão inteira medida:** só Large V3 Turbo × ORT NPU (ASW7E4 S2 LONG-300S).
+ * Nos demais pares disponíveis o motivo diz "medido só por bloco" (o campo
+ * [PreviewBlockCostMeasurement.sessionMeasured] carrega o fato). Rota fora ou
+ * não medida continua usando o streaming direto.
  *
  * Sem Android, sem I/O e sem relógio.
  */
@@ -81,6 +88,10 @@ data class PreviewBlockCostMeasurement(
     val route: PreviewBlockRoute,
     val cost20sMaxS: Double?,
     val source: String?,
+    /** `true` só quando houve sessão inteira medida (hoje: Turbo × ORT NPU). */
+    val sessionMeasured: Boolean = false,
+    /** Risco/qualificação do custo (ex.: aquecimento do HYBRID). */
+    val note: String? = null,
 )
 
 /** Estado da decisão de admissão. */
@@ -95,6 +106,10 @@ data class PreviewBlockAdmission(
     val reason: String,
     val cost20sMaxS: Double?,
     val source: String?,
+    /** `true` quando a sessão inteira foi medida para (modelo, rota). */
+    val sessionMeasured: Boolean = false,
+    /** Qualificação/risco do custo (ex.: aquecimento do HYBRID). */
+    val note: String? = null,
 ) {
     /** Texto pronto para a tela/recibo: motivo + fonte do custo. */
     fun displayText(): String = if (source.isNullOrBlank()) reason else "$reason (fonte: $source)"
@@ -111,21 +126,83 @@ object PreviewBlockRouteAdmission {
     private val symbols = DecimalFormatSymbols(Locale.forLanguageTag("pt-BR"))
     private val fmt = DecimalFormat("0.###", symbols)
 
-    /** Custo máximo medido por (modelo, rota); lista completa dos 16 pares. */
+    /**
+     * Custo máximo medido por (modelo, rota); lista completa dos 16 pares.
+     * Fontes: ASW7E4 §4.3 (P8 no PJA110), ASW7E3 §3.6 (P8) e ASW6B5 §5/§2.5.
+     */
     val measurements: List<PreviewBlockCostMeasurement> = buildList {
         for (m in PreviewBlockModel.entries) {
             for (r in PreviewBlockRoute.entries) {
-                val (cost, source) = when {
-                    m == PreviewBlockModel.LARGE_V3_TURBO && r == PreviewBlockRoute.ORT_NPU ->
-                        1.553 to "ASW6B5 §5 — coleta C20-X0 arquivo (36 blocos, LARGE V3 TURBO, ORT NPU W8A16): máximo 1,553 s (mediana 0,672 s)"
+                val (cost, source, session, note) = when {
+                    m == PreviewBlockModel.TINY && r == PreviewBlockRoute.ORT_CPU ->
+                        Medida(
+                            0.920,
+                            "ASW7E4 §4.3 — P8, bloco A-025 (19,32 s): 0,920 s; aquecimento A-020 1,477 s",
+                        )
+                    m == PreviewBlockModel.TINY && r == PreviewBlockRoute.ORT_NPU ->
+                        Medida(
+                            0.514,
+                            "ASW7E4 §4.3 — P8, bloco A-025 (19,32 s): 0,514 s; aquecimento A-020 0,946 s",
+                        )
+                    m == PreviewBlockModel.BASE && r == PreviewBlockRoute.ORT_CPU ->
+                        Medida(
+                            1.476,
+                            "ASW7E4 §4.3 — P8, bloco A-025 (19,32 s): 1,476 s; aquecimento A-020 2,125 s",
+                        )
+                    m == PreviewBlockModel.BASE && r == PreviewBlockRoute.ORT_NPU ->
+                        Medida(
+                            0.732,
+                            "ASW7E4 §4.3 — P8, bloco A-025 (19,32 s): 0,732 s; aquecimento A-020 1,194 s",
+                        )
+                    m == PreviewBlockModel.SMALL && r == PreviewBlockRoute.ORT_CPU ->
+                        Medida(
+                            3.442,
+                            "ASW7E4 §4.3 — P8, bloco A-025 (19,32 s): 3,442 s (> 2,5 s; rota encerrada)",
+                        )
+                    m == PreviewBlockModel.SMALL && r == PreviewBlockRoute.ORT_NPU ->
+                        Medida(
+                            2.001,
+                            "ASW7E4 §4.3 — P8, bloco A-025 (19,32 s): 2,001 s; aquecimento fora do cálculo",
+                        )
                     m == PreviewBlockModel.LARGE_V3_TURBO && r == PreviewBlockRoute.WHISPER_CPP ->
-                        68.31 to "ASW6B5 §2.5 — whisper.cpp Turbo F16 CPU (r8fa, N1-A: 183,481 s de parede / 53,720 s de áudio = 3,415× ⇒ 68,31 s por 20 s)"
-                    else -> null to null
+                        Medida(
+                            68.31,
+                            "ASW6B5 §2.5 — whisper.cpp Turbo F16 CPU (r8fa, N1-A: " +
+                                "183,481 s de parede / 53,720 s de áudio = 3,415× ⇒ 68,31 s por 20 s)",
+                        )
+                    m == PreviewBlockModel.LARGE_V3_TURBO && r == PreviewBlockRoute.ORT_CPU ->
+                        Medida(
+                            9.299,
+                            "ASW7E3 §3.6 — P8, blocos 11,855; 9,299; 9,004; 8,358; 8,143 s " +
+                                "(mediana 9,004; máx. 11,855; 5/6; o ponto fixado nesta rodada é 9,299 s)",
+                        )
+                    m == PreviewBlockModel.LARGE_V3_TURBO && r == PreviewBlockRoute.ORT_NPU ->
+                        Medida(
+                            1.553,
+                            "ASW6B5 §5 — coleta C20-X0 arquivo (36 blocos, LARGE V3 TURBO, " +
+                                "ORT NPU W8A16): máximo 1,553 s (mediana 0,672 s); " +
+                                "sessão inteira: ASW7E4 §4.2 S2 (LONG-300S)",
+                            session = true,
+                        )
+                    m == PreviewBlockModel.LARGE_V3_TURBO && r == PreviewBlockRoute.ORT_HYBRID ->
+                        Medida(
+                            1.509,
+                            "ASW7E4 §4.3 — P8, bloco A-025 (19,32 s): 1,509 s; aquecimento A-020 7,533 s",
+                            note = "aquecimento de 7,5 s: sessões curtas pagam esse custo",
+                        )
+                    else -> Medida(null, null)
                 }
-                add(PreviewBlockCostMeasurement(m, r, cost, source))
+                add(PreviewBlockCostMeasurement(m, r, cost, source, session, note))
             }
         }
     }
+
+    private data class Medida(
+        val cost: Double?,
+        val source: String?,
+        val session: Boolean = false,
+        val note: String? = null,
+    )
 
     fun measurementFor(model: PreviewBlockModel, route: PreviewBlockRoute): PreviewBlockCostMeasurement? =
         measurements.firstOrNull { it.model == model && it.route == route }
@@ -137,18 +214,26 @@ object PreviewBlockRouteAdmission {
     fun decide(model: PreviewBlockModel?, route: PreviewBlockRoute?): PreviewBlockAdmission {
         if (model == null || route == null) return decideWithCost(model, route, null, null)
         val measurement = measurementFor(model, route)
-        return decideWithCost(model, route, measurement?.cost20sMaxS, measurement?.source)
+        return decideWithCost(
+            model, route, measurement?.cost20sMaxS, measurement?.source,
+            measurement?.sessionMeasured ?: false, measurement?.note,
+        )
     }
 
     /**
      * Núcleo puro do critério com custo/fonte injetados — usado pelos testes
      * de limite (`custo ≤ 2,5 s` e `custo ≤ 0,5 × 20 s`) e pela decisão real.
+     *
+     * Nos pares disponíveis sem sessão inteira medida, o motivo acrescenta
+     * "medido só por bloco"; [note] (se houver) também entra no motivo.
      */
     internal fun decideWithCost(
         model: PreviewBlockModel?,
         route: PreviewBlockRoute?,
         cost20sMaxS: Double?,
         source: String?,
+        sessionMeasured: Boolean = false,
+        note: String? = null,
     ): PreviewBlockAdmission {
         if (model == null || route == null || cost20sMaxS == null || source.isNullOrBlank()) {
             return PreviewBlockAdmission(
@@ -161,14 +246,22 @@ object PreviewBlockRouteAdmission {
         val limitByDuration = MAX_COST_FRACTION * PROBE_DURATION_S
         val ok = cost <= MAX_COST_S && cost <= limitByDuration
         return if (ok) {
+            val qualificadores = buildList {
+                if (!sessionMeasured) add("medido só por bloco")
+                if (!note.isNullOrBlank()) add(note)
+            }
+            val motivo = "bloco de 20 s custa $costText s nesta rota" +
+                if (qualificadores.isEmpty()) "" else
+                    " (" + qualificadores.joinToString("; ") + ")"
             PreviewBlockAdmission(
                 model, route, PreviewBlockAdmissionStatus.DISPONIVEL, true,
-                "bloco de 20 s custa $costText s nesta rota", cost, source,
+                motivo, cost, source, sessionMeasured, note,
             )
         } else {
             PreviewBlockAdmission(
                 model, route, PreviewBlockAdmissionStatus.INDISPONIVEL, false,
                 "indisponível: bloco de 20 s custa $costText s nesta rota", cost, source,
+                sessionMeasured, note,
             )
         }
     }

@@ -15,6 +15,19 @@ import java.io.File
  */
 object LocalAsrEngines {
 
+    /**
+     * INT-1 §3.2 — o Whisper local tem catálogo e rotas, mas ainda **não** tem
+     * motor de produto (a INT-2 entrega o contrato/adaptador). Qualquer pedido
+     * com ID do Whisper é recusado com mensagem clara, em vez de cair no
+     * motor de outro modelo (o `else` de `createNemotron` viraria 1120 ms).
+     */
+    fun refusalFor(modelId: String?): String? =
+        if (LocalAsrCatalog.isWhisper(modelId)) {
+            "Whisper local ainda não tem motor de produto nesta versão (INT-2): $modelId"
+        } else {
+            null
+        }
+
     fun abi(): String {
         val supported = Build.SUPPORTED_ABIS?.toList().orEmpty()
         return when {
@@ -166,6 +179,7 @@ object LocalAsrEngines {
         threads: Int,
         onPreview: (stable: String, tail: String) -> Unit = { _, _ -> }
     ): NemotronEngine {
+        refusalFor(modelId)?.let { error(it) }
         val encoderBlock = when (modelId) {
             LocalAsrCatalog.N320_ID -> "nemotron-320ms"
             LocalAsrCatalog.N560_ID -> "nemotron-560ms"

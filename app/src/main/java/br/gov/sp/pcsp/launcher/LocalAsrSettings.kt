@@ -1,6 +1,7 @@
 package br.gov.sp.pcsp.launcher
 
 import android.content.Context
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
 import org.json.JSONArray
 
 /** Persistência das escolhas STT separadas (§2): branco, vermelho e lote.
@@ -23,6 +24,13 @@ object LocalAsrSettings {
     const val KEY_PARAKEET_PTBR_30S_THREADS = "stt.parakeet-ptbr-30s.threads"
     const val KEY_NEMOTRON_THREADS_PREFIX = "stt.nemotron."
     const val KEY_SPLIT_VERSION = "stt.split.version"
+
+    /** INT-1 §2/§3.5 — rota escolhida por modelo do Whisper: `stt.whisper.<modelo>.route`. */
+    const val KEY_WHISPER_ROUTE_PREFIX = "stt.whisper."
+    const val KEY_WHISPER_ROUTE_SUFFIX = ".route"
+    /** INT-1 §2/§3.5 — "Streaming emulado" (default `true`, decisão do §2). */
+    const val KEY_WHISPER_EMULATED = "stt.whisper.emulated"
+    const val WHISPER_EMULATED_DEFAULT = true
 
     // v2: separação Parakeet CPU/NPU — quem já estava em v1 com o ID legado
     // `local.qualcomm` precisa remigrar para `local.qualcomm-cpu`/`-npu`.
@@ -354,4 +362,60 @@ object LocalAsrSettings {
      */
     fun nemotronThreads(routeId: String): Int =
         effectiveNemotronThreads(routeId, cores(), nemotronThreadsStored(routeId))
+
+    // ---- INT-1 §3.5 — Whisper local: rota por modelo e "Streaming emulado" ----
+
+    /** Chave estável da rota do [model] (`stt.whisper.<modelo>.route`). */
+    fun whisperRouteKey(model: WhisperLocalModel): String =
+        KEY_WHISPER_ROUTE_PREFIX + model.key + KEY_WHISPER_ROUTE_SUFFIX
+
+    /** Converte o valor gravado no id conhecido de rota; inválido/ausente = `null`. */
+    fun parseWhisperRoute(raw: String?): PreviewBlockRoute? =
+        PreviewBlockRoute.entries.firstOrNull { it.id == raw }
+
+    /**
+     * Rota gravada do modelo, como texto cru (para a regra pura distinguir
+     * "não escolhida" de "gravada e inválida"). `null` = nenhuma escolha.
+     */
+    fun whisperRouteId(model: WhisperLocalModel): String? =
+        preferences().getString(whisperRouteKey(model), null)
+
+    /** Rota conhecida gravada do modelo; `null` se ausente ou não reconhecida. */
+    fun whisperRoute(model: WhisperLocalModel): PreviewBlockRoute? =
+        parseWhisperRoute(whisperRouteId(model))
+
+    /**
+     * Grava a rota do modelo; `null` apaga a escolha. Valor fora das quatro
+     * rotas é recusado (nada gravado) — nunca elege outra rota.
+     */
+    fun setWhisperRoute(model: WhisperLocalModel, routeId: String?): Boolean {
+        val prefs = preferences()
+        if (routeId == null) {
+            prefs.edit().remove(whisperRouteKey(model)).apply()
+            return true
+        }
+        if (parseWhisperRoute(routeId) == null) return false
+        prefs.edit().putString(whisperRouteKey(model), routeId).apply()
+        return true
+    }
+
+    /** Preferência efetiva do "Streaming emulado": ausente = default `true`. */
+    fun whisperEmulated(stored: Boolean?): Boolean = stored ?: WHISPER_EMULATED_DEFAULT
+
+    /** Valor gravado do "Streaming emulado"; `null` = ausente (vale o default). */
+    fun whisperEmulatedStored(): Boolean? {
+        val prefs = preferences()
+        return if (prefs.contains(KEY_WHISPER_EMULATED)) {
+            prefs.getBoolean(KEY_WHISPER_EMULATED, WHISPER_EMULATED_DEFAULT)
+        } else {
+            null
+        }
+    }
+
+    /** Valor efetivo lido das preferências (default `true`). */
+    fun whisperEmulated(): Boolean = whisperEmulated(whisperEmulatedStored())
+
+    fun setWhisperEmulated(value: Boolean) {
+        preferences().edit().putBoolean(KEY_WHISPER_EMULATED, value).apply()
+    }
 }
