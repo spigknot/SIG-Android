@@ -48,9 +48,12 @@ interface PreviewSink {
  *   aceito (a sessão nunca segura o microfone);
  * - [setPaused] liga/desliga a pausa: áudio pausado não entra na sessão e os
  *   blocos seguem contíguos;
- * - [stop] devolve o T1 (uma vez);
- * - [cancel] interrompe captura e conclusão com terminal honesto;
- * - [setPreviewSink] liga o sink de atualizações;
+ * - [stop] devolve o T1 (uma vez) sem cancelar a conclusão em curso; o texto
+ *   completo chega pelo T2;
+ * - [requestCancel] pede o cancelamento SEM bloquear (seguro na thread da
+ *   tela) e [cancel] é a variante que espera o terminal;
+ * - [setPreviewSink] liga o sink de atualizações; quem chega depois recebe o
+ *   texto atual e os terminais já emitidos, uma vez cada;
  * - [close] libera motor, arquivos temporários e reserva; idempotente.
  */
 interface LocalAsrLive : Closeable {
@@ -58,6 +61,10 @@ interface LocalAsrLive : Closeable {
     fun setPaused(paused: Boolean)
     fun stop(): TranscriptionOutcome
     fun cancel(): TranscriptionOutcome
+
+    /** INT-2A §2.11 — pedido de cancelamento não bloqueante (thread da tela). */
+    fun requestCancel()
+
     fun setPreviewSink(sink: PreviewSink?)
     override fun close()
 }

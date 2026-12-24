@@ -115,7 +115,7 @@ class LocalAsrLiveSession(
     }
 
     /** Sinalização não bloqueante: nunca fecha uma sessão durante chamada JNI. */
-    fun requestCancel() = synchronized(lock) {
+    override fun requestCancel() = synchronized(lock) {
         producerClosed = true
         cancelRequested = true
         lock.notifyAll()
@@ -158,34 +158,42 @@ class LocalAsrLiveSession(
             }
             result = synchronized(lock) { failure ?: if (cancelRequested) TranscriptionOutcome.cancelled() else null }
                 ?: engine.finish()
-        } catch (error: Exception) {
-            result = TranscriptionOutcome.failure("stream", error.message ?: error.javaClass.simpleName)
-        } catch (error: LinkageError) {
-            result = TranscriptionOutcome.failure("stream", error.message ?: error.javaClass.simpleName)
-        }
-        val finalOutcome = synchronized(lock) {
-            (if (cancelRequested) TranscriptionOutcome.cancelled() else result) ?: TranscriptionOutcome.cancelled()
-        }
-        // INT-2 §2.2 — T1/T2 no MESMO thread; no Nemotron T1 é o terminal e
-        // T1/T2 saem com o mesmo texto. O motor só fecha depois das atualizações.
-        runCatching {
-            val s = sink
-            if (s != null) {
-                s.onConclusionPending(finalOutcome)
-                s.onConclusionFinished(finalOutcome, finalOutcome.text, 0L)
+        } catch (error: Throwable) {
+            // INT-2A §2.6 — qualquer Error/Throwable (OutOfMemoryError inclusive)
+            // vira terminal honesto; o finally libera motor, reserva e acorda quem
+            // espera em stop()/cancel()/close().
+            result = synchronized(lock) {
+                if (cancelRequested) TranscriptionOutcome.cancelled()
+                else TranscriptionOutcome.failure("stream", error.message ?: error.javaClass.simpleName)
             }
-        }
-        runCatching { engine.close() }
-        reservation?.close()
-        synchronized(lock) {
-            producerClosed = true
-            queue.clear()
-            runCatching { spool?.close() }
-            spoolFile?.delete()
-        }
-        synchronized(lock) {
-            outcome = finalOutcome
-            terminal.countDown()
+        } finally {
+            val finalOutcome = synchronized(lock) {
+                (if (cancelRequested) TranscriptionOutcome.cancelled() else result)
+                    ?: TranscriptionOutcome.cancelled()
+            }
+            // INT-2 §2.2 — T1/T2 no MESMO thread; no Nemotron T1 é o terminal e
+            // T1/T2 saem com o mesmo texto. O motor só fecha depois das atualizações.
+            runCatching {
+                val s = sink
+                if (s != null) {
+                    s.onConclusionPending(finalOutcome)
+                    s.onConclusionFinished(finalOutcome, finalOutcome.text, 0L)
+                }
+            }
+            runCatching { engine.close() }
+            runCatching { reservation?.close() }
+            runCatching {
+                synchronized(lock) {
+                    producerClosed = true
+                    queue.clear()
+                    runCatching { spool?.close() }
+                    spoolFile?.delete()
+                }
+            }
+            synchronized(lock) {
+                outcome = finalOutcome
+                terminal.countDown()
+            }
         }
     }
 

@@ -2,18 +2,30 @@ package br.gov.sp.pcsp.launcher
 
 import java.io.File
 
-/** Resultado tipado de uma transcricao local. Texto de erro nunca e transcricao. */
+/** Resultado tipado de uma transcricao local. Texto de erro nunca e transcricao.
+ *
+ * INT-2A §2.9 — `partial` e `pendingConclusion` carregam o estado REAL do ao
+ * vivo: um trecho parcial não pode chegar à tela como sucesso pleno, e T1 com
+ * conclusão pendente precisa dizer isso (o texto completo chega no T2). Os
+ * campos têm default, então os construtores antigos continuam válidos.
+ */
 data class TranscriptionOutcome(
     val status: Status,
     val text: String = "",
     val phase: String = "",
-    val message: String = ""
+    val message: String = "",
+    val partial: Boolean = false,
+    val pendingConclusion: Boolean = false
 ) {
     enum class Status { SUCCESS, NO_SPEECH, CANCELLED, FAILURE }
 
     companion object {
-        fun success(text: String) = TranscriptionOutcome(Status.SUCCESS, text.trim())
-        fun noSpeech() = TranscriptionOutcome(Status.NO_SPEECH)
+        fun success(text: String, pendingConclusion: Boolean = false) =
+            TranscriptionOutcome(Status.SUCCESS, text.trim(), pendingConclusion = pendingConclusion)
+        fun partial(text: String, pendingConclusion: Boolean = false) =
+            TranscriptionOutcome(Status.SUCCESS, text.trim(), partial = true, pendingConclusion = pendingConclusion)
+        fun noSpeech(pendingConclusion: Boolean = false) =
+            TranscriptionOutcome(Status.NO_SPEECH, pendingConclusion = pendingConclusion)
         fun cancelled() = TranscriptionOutcome(Status.CANCELLED)
         fun failure(phase: String, message: String) =
             TranscriptionOutcome(Status.FAILURE, "", phase, message)

@@ -48,12 +48,18 @@ interface WhisperLiveDecoder {
     val windowRoute: String
     /** Rótulo do decode de bloco/arquivo: `ORT/arquivo` ou `cpp/arquivo`. */
     val blockRoute: String
+    /**
+     * INT-2A §2.1/§2.12 — rota do bloco decodificado na CONCLUSÃO, que lê o
+     * WAV da sessão. No original: `ORT/sessao-wav` no ORT e `cpp/arquivo` no
+     * whisper.cpp.
+     */
+    val conclusionRoute: String
+        get() = if (windowRoute == "ORT") "ORT/sessao-wav" else blockRoute
     fun decodeWindow(pcm: ByteArray, wsSample: Long, weSample: Long, cancel: () -> Boolean): LiveChunkResult
     fun decodeBlock(pcm: ByteArray, blockIndex: Int, cancel: () -> Boolean): PreviewBlockDecode
 }
 
-/** Resultado terminal publicado pelo controlador (T1 e T2). */
-data class WhisperLiveTerminal(
+/** Resultado terminal publicado pelo controlador (T1 e T2). */data class WhisperLiveTerminal(
     val terminal: JobTerminalState,
     val outcome: TranscriptionOutcome,
     val finalText: String,
@@ -107,6 +113,13 @@ class WhisperLiveController(
     private val publishFinal: (String, JobTerminalState, String) -> WhisperLivePublishInfo =
         { _, _, _ -> WhisperLivePublishInfo() },
     private val jobStartedAtMs: Long = clockMs(),
+    /** INT-2A §2.3 — a tela saiu (Destroy/Finish); encerra também a conclusão. */
+    private val isScreenExit: () -> Boolean = { false },    /** INT-2A §2.12 — logs do original (`Log.i/w/e`), injetados pelo chamador. */
+    private val logInfo: (String) -> Unit = {},
+    private val logWarn: (String) -> Unit = {},
+    private val logError: (String, Throwable) -> Unit = { _, _ -> },
+    /** INT-2A §2.12 — relógio de parede do nome do WAV da sessão. */
+    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     data class StreamingFlags(
         val pedido: Boolean = false,
@@ -178,11 +191,21 @@ class WhisperLiveController(
     private var captureThread: Thread? = null
     private var blockDecoderError: String? = null
     private val emittedBlocks = HashSet<Int>()
+    /** INT-2A §2.4 — Parar pedido antes de a sessão existir; aplicado ao nascer. */
+    @Volatile private var pendingStopAtMs: Long = -1L
 
     /** Pede o Parar (mesma lógica do botão na bancada). */
     fun requestStop(nowMs: Long) {
         stopRequested = true
-        val sessao = session ?: return
+        val sessao = session
+        if (sessao == null) {
+            pendingStopAtMs = nowMs
+            return
+        }
+        applyStop(sessao, nowMs)
+    }
+
+    private fun applyStop(sessao: LiveStreamSession, nowMs: Long) {
         val stopRes = sessao.requestStop(nowMs)
         if (previewBlocksMode) {
             stopClickAtMs = nowMs
@@ -216,10 +239,39 @@ class WhisperLiveController(
         session?.cancel()
     }
 
+    /** INT-2A §2.11 — mesma sinalização, com o nome não bloqueante da interface. */
+    fun requestCancel() = cancel()
+
+    /**
+     * INT-2A §2.3 — saída da tela: `isScreenExit` explícito (Destroy/Finish) OU
+     * a captura desligada sem Parar/Cancelar pedido. O Parar fecha a entrada de
+     * áudio marcando `stopRequested`, então não é confundido com saída de tela.
+     */
+    private fun screenLeft(): Boolean =
+        isScreenExit() || (!shouldCapture() && !stopRequested && !cancelled && !externallyCancelled())
+
+    /**
+     * INT-2A §2.2 — estado atual para o `stop()` que estourou o limite do T1:
+     * devolve o texto pronto até aqui, sem cancelar nada; o T2 continua vindo.
+     */
+    fun currentOutcome(pendingConclusion: Boolean): TranscriptionOutcome {
+        val pb = blocks
+        if (pb != null) {
+            val end = previewBlocksEndSample.takeIf { it > 0L } ?: (session?.capturedSamples() ?: 0L)
+            val texto = runCatching { pb.exportText(end) }.getOrDefault(finalText)
+            val estado = runCatching { pb.terminal(end) }.getOrNull() ?: JobTerminalState.PARTIAL
+            return outcomeOf(estado, texto, pendingConclusion)
+        }
+        val texto = finalText
+        val estado = t1?.terminal ?: JobTerminalState.PARTIAL
+        return outcomeOf(estado, texto, pendingConclusion)
+    }
+
     /** Executa a sessão inteira (captura, blocos, T1 e conclusão/T2). */
     fun execute(): WhisperLiveResult {
         if (!liveSessionGate.claim()) {
             val text = "Sessão anterior ainda decodificando (sem segundo decodificador)."
+            logWarn("ASW4B: já existe sessão do contrato decodificando; recusando a nova.")
             event("live_stream_refused", -1, "\"reason\":\"${jsonEscape(text)}\"")
             val t = WhisperLiveTerminal(
                 terminal = JobTerminalState.ERROR,
@@ -244,6 +296,10 @@ class WhisperLiveController(
 
     private fun executeClaimed(): WhisperLiveResult {
         val spoolOrfaos = LiveSpoolOrphans.sweep(workDir)
+        logInfo(
+            "live_spool_orphans origem=sessao removidos=${spoolOrfaos.removed.size} " +
+                "falhas=${spoolOrfaos.failed.size} nomes=${spoolOrfaos.removed}"
+        )
         val sessao = LiveStreamSession(
             generation = sessionGeneration.toInt().coerceAtLeast(1),
             profile = profile,
@@ -261,11 +317,14 @@ class WhisperLiveController(
             runCatching {
                 PreviewBlockSession(
                     cacheDir = workDir,
-                    sessionId = "gen${sessionGeneration}-${clockMs()}",
+                    sessionId = "gen${sessionGeneration}-${wallClockMs()}",
                     speechRule = previewSpeechRule,
                     gate = speechGate,
                 )
-            }.getOrElse { null }
+            }.getOrElse { t ->
+                logWarn("ASW7A: não foi possível abrir a sessão de blocos: ${t.message}")
+                null
+            }
         } else null
         blocks = previewBlocks
         previewBlocksStopped = false
@@ -276,6 +335,14 @@ class WhisperLiveController(
         inFlightEstimateMs = 0.0
         stopClickAtMs = -1L
         blockDecoderError = blockStartupError
+        // INT-2A §2.4 — Parar/Cancelar pedidos antes de a sessão nascer são
+        // cumpridos aqui: o áudio já aceito continua entrando, o que vier depois
+        // não entra, e o cancelamento encerra a captura.
+        if (stopRequested) {
+            val at = pendingStopAtMs.takeIf { it >= 0L } ?: clockMs()
+            pendingStopAtMs = -1L
+            applyStop(sessao, at)
+        }
 
         event(
             "live_stream_session_start", -1,
@@ -321,7 +388,7 @@ class WhisperLiveController(
             val buf = ByteArray(8192)
             var carried = -1
             try {
-                while (captureActive.get() && shouldCapture() && !cancelled && !externallyCancelled()) {
+                while (captureActive.get() && shouldCapture() && !isScreenExit() && !cancelled && !externallyCancelled()) {
                     val n = try {
                         source.read(buf)
                     } catch (t: Throwable) {
@@ -378,7 +445,7 @@ class WhisperLiveController(
                         val from = rec.decodedUntilSample
                         val to = rec.inFlightEndSample.takeIf { it > from && it <= rec.weSample } ?: rec.weSample
                         val pad = if (to == rec.weSample) rec.padSamples else 0L
-                        return decodeBlock(sessao, rec, decoder, blockRoute, from, to, pad)
+                        return decodeStoredBlock(pb, rec, decoder, from, to, pad)
                     }
                 }
                 val previewEngine = PreviewBlockOpenPreview(
@@ -500,7 +567,7 @@ class WhisperLiveController(
                     sourceEof = { sourceEof.get() },
                     sourceFailed = { sourceFailed.get() },
                     isUserCancelled = { cancelled || externallyCancelled() },
-                    isScreenExit = { false },
+                    isScreenExit = { screenLeft() },
                     stopEndSample = { stopEndSample.takeIf { it >= 0L } },
                     stopRemainingMs = { stopRemainingMs },
                     startupError = blockDecoderError,
@@ -517,7 +584,7 @@ class WhisperLiveController(
                 sessao.cancel()
             } else {
                 while (!sessao.isFinalized()) {
-                    if (cancelled || externallyCancelled()) {
+                    if (cancelled || externallyCancelled() || screenLeft()) {
                         sessao.cancel()
                         break
                     }
@@ -591,6 +658,7 @@ class WhisperLiveController(
                 }
             }
         } catch (t: Throwable) {
+            logError("ASW4B: sessão ao vivo falhou", t)
             sessao.noteSourceFailure()
         } finally {
             captureActive.set(false)
@@ -645,7 +713,7 @@ class WhisperLiveController(
             val capturaMs = sessao.capturedSamples() * 1000L / 16_000L
             val t1Terminal = WhisperLiveTerminal(
                 terminal = terminal,
-                outcome = outcomeOf(terminal, textoFinal),
+                outcome = outcomeOf(terminal, textoFinal, previewBlocksConclusaoPendente),
                 finalText = textoFinal,
                 pendingConclusion = previewBlocksConclusaoPendente,
                 capturedSamples = sessao.capturedSamples(),
@@ -694,7 +762,7 @@ class WhisperLiveController(
                 }
                 val t2Terminal = WhisperLiveTerminal(
                     terminal = terminalReal,
-                    outcome = outcomeOf(terminalReal, textoReal),
+                    outcome = outcomeOf(terminalReal, textoReal, pendingConclusion = false),
                     finalText = textoReal,
                     pendingConclusion = false,
                     capturedSamples = sessao.capturedSamples(),
@@ -753,9 +821,11 @@ class WhisperLiveController(
     private fun outcomeOf(
         terminal: JobTerminalState,
         text: String,
+        pendingConclusion: Boolean = false,
     ): TranscriptionOutcome = when (terminal) {
-        JobTerminalState.SUCCESS, JobTerminalState.PARTIAL -> TranscriptionOutcome.success(text)
-        JobTerminalState.NO_SPEECH -> TranscriptionOutcome.noSpeech()
+        JobTerminalState.SUCCESS -> TranscriptionOutcome.success(text, pendingConclusion)
+        JobTerminalState.PARTIAL -> TranscriptionOutcome.partial(text, pendingConclusion)
+        JobTerminalState.NO_SPEECH -> TranscriptionOutcome.noSpeech(pendingConclusion)
         JobTerminalState.CANCELLED -> TranscriptionOutcome.cancelled()
         JobTerminalState.ERROR -> TranscriptionOutcome.failure("terminal", "erro no terminal")
     }
@@ -880,19 +950,60 @@ class WhisperLiveController(
                 route = blockRoute,
             )
         }
+        return decodeBlockPcm(pcm, block.index, decoder, blockRoute, forceRoute = false, t0 = t0)
+    }
+
+    /**
+     * INT-2A §2.1 — bloco da CONCLUSÃO lido do WAV da sessão, como no
+     * original (`pb.readSessionAudioPcm`), e não do buffer de histórico que
+     * `finalize()` já descartou. Falha de leitura vira `IO_FAILED` em
+     * `wav-sessao`; a rota vem do decoder (`ORT/sessao-wav` ou `cpp/arquivo`).
+     */
+    private fun decodeStoredBlock(
+        pb: PreviewBlockSession,
+        block: PreviewBlockRecord,
+        decoder: WhisperLiveDecoder,
+        fromSample: Long,
+        toSample: Long,
+        padSamples: Long,
+    ): PreviewBlockDecode {
+        val t0 = clockMs()
+        val pcm = pb.readSessionAudioPcm(fromSample, toSample, padSamples)
+            ?: return PreviewBlockDecode(
+                PreviewBlockDecodeKind.IO_FAILED,
+                error = "PCM da sessão indisponível [$fromSample,$toSample)",
+                route = "wav-sessao",
+            )
+        return decodeBlockPcm(pcm, block.index, decoder, decoder.conclusionRoute, forceRoute = true, t0 = t0)
+    }
+
+    private fun decodeBlockPcm(
+        pcm: ByteArray,
+        blockIndex: Int,
+        decoder: WhisperLiveDecoder,
+        route: String,
+        forceRoute: Boolean,
+        t0: Long,
+    ): PreviewBlockDecode {
         return try {
-            val r = decoder.decodeBlock(pcm, block.index) { cancelled || externallyCancelled() }
+            val r = decoder.decodeBlock(pcm, blockIndex) {
+                cancelled || externallyCancelled() || isScreenExit()
+            }
             val s = (clockMs() - t0) / 1000.0
-            if (r.route.isNullOrBlank()) r.copy(route = blockRoute, decodeS = s) else r.copy(decodeS = s)
+            when {
+                forceRoute -> r.copy(route = route, decodeS = s)
+                r.route.isNullOrBlank() -> r.copy(route = route, decodeS = s)
+                else -> r.copy(decodeS = s)
+            }
         } catch (io: IOException) {
             PreviewBlockDecode(
                 PreviewBlockDecodeKind.IO_FAILED, error = io.message ?: io.javaClass.simpleName,
-                decodeS = (clockMs() - t0) / 1000.0, route = blockRoute,
+                decodeS = (clockMs() - t0) / 1000.0, route = route,
             )
         } catch (t: Throwable) {
             PreviewBlockDecode(
                 PreviewBlockDecodeKind.FAILED, error = "${t.javaClass.simpleName}: ${t.message}",
-                decodeS = (clockMs() - t0) / 1000.0, route = blockRoute,
+                decodeS = (clockMs() - t0) / 1000.0, route = route,
             )
         }
     }

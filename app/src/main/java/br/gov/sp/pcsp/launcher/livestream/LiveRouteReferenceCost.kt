@@ -93,46 +93,95 @@ object LiveRouteReferenceCost {
         partial = true,
     )
 
-    /** Hardware que caracteriza a NPU/HTP nas labels do seletor (inclui "NPU W8A16"). */
+    /**
+     * Hardware que caracteriza a NPU/HTP nas labels do seletor (inclui "NPU W8A16").
+     */
     private fun isHybrid(h: String): Boolean =
         h.lowercase().contains("hybrid") || h.contains("→") || h.contains("->") ||
             h.lowercase().contains("htp-cpu") || h.lowercase().contains("npu-cpu") ||
             h.lowercase().contains("npu→cpu")
 
+    /**
+     * INT-2A §2.8 — chave canônica do MODELO para consulta de custo e benchmark.
+     *
+     * O nome de tela não é identidade: `v3Turbo`, `Large V3 Turbo`,
+     * `whisper-large-v3-turbo` e os IDs do catálogo do Whisper
+     * (`local.whisper-v3turbo-stream`) apontam para a mesma chave. Modelos de
+     * outra família (ex.: `local.n560` do Nemotron) mantêm a própria chave e
+     * NUNCA casam com o Whisper.
+     */
+    fun modelKey(label: String?): String {
+        val m = label?.trim()?.lowercase().orEmpty()
+        return when {
+            m.isEmpty() -> ""
+            m.contains("v3turbo") || m.contains("v3 turbo") || m.contains("v3-turbo") ||
+                m.contains("large-v3-turbo") || m.contains("large v3 turbo") ||
+                m.contains("largev3turbo") -> "v3turbo"
+            m.contains("tiny") -> "tiny"
+            m.contains("small") -> "small"
+            m.contains("base") -> "base"
+            else -> m
+        }
+    }
+
+    /**
+     * INT-2A §2.8 — chave canônica da ROTA. Aceita o id do enum
+     * (`ort-npu`), o rótulo da tela (`NPU W8A16`, `ORT CPU`) e o nome do
+     * benchmark (`local.n560` fica com a própria chave e nunca casa com ORT).
+     */
+    fun routeKey(label: String?): String {
+        val raw = label?.trim()?.lowercase().orEmpty()
+        if (raw.isEmpty()) return ""
+        val h = raw
+        return when {
+            h == "ort-cpu" || h == "ort-npu" || h == "ort-hybrid" || h == "whisper.cpp" -> h
+            isHybrid(h) -> "ort-hybrid"
+            h.contains("ort") && isPureNpu(h) -> "ort-npu"
+            h.contains("ort") && (h.contains("cpu") || h.contains("x86")) -> "ort-cpu"
+            isPureNpu(h) -> "ort-npu"
+            h.contains("whisper.cpp") || h.contains("whisper-cpp") || h == "cpp" -> "whisper.cpp"
+            h.contains("cpu") -> "ort-cpu"
+            else -> h
+        }
+    }
+
+    /**
+     * INT-2A §2.8 — só vale benchmark do MESMO modelo e da MESMA rota. Um
+     * benchmark do Nemotron (`local.n560` + `local.n560`) nunca é aceito para o
+     * Whisper, nem o de uma rota serve a outra.
+     */
+    fun benchmarkMatches(
+        pointModelId: String?,
+        pointRouteId: String?,
+        modelKey: String,
+        routeKey: String,
+    ): Boolean {
+        val m = modelKey(pointModelId)
+        val r = routeKey(pointRouteId)
+        return m.isNotEmpty() && r.isNotEmpty() && m == modelKey && r == routeKey
+    }
+
+    /** `true` quando a rota é a NPU/HTP pura (sem HYBRID), com ou sem prefixo ORT. */
     private fun isPureNpu(h: String): Boolean {
         val v = h.lowercase()
         return !isHybrid(v) && (v.contains("npu") || v.contains("htp") || v.contains("qnn") || v.contains("w8a16"))
     }
 
     /**
-     * Modelo normalizado. Os rótulos do seletor são `v3Turbo`/`small`; o
-     * catálogo ORT e os relatórios usam `whisper-large-v3-turbo`/`whisper-small`.
-     * `tiny`/`base` NÃO entram em nenhuma rota medida (`NAO_MEDIDO`).
-     */
-    private fun normalizeModel(label: String?): String {
-        val m = label?.trim()?.lowercase().orEmpty()
-        return when {
-            m.isEmpty() -> ""
-            m == "v3turbo" || m.contains("large-v3-turbo") || m.contains("largev3turbo") -> "v3turbo"
-            m.contains("small") -> "small"
-            else -> m.trim()
-        }
-    }
-
-    /**
-     * Entrada da tabela para o par (modelo, hardware); `null` = `NAO_MEDIDO`.
-     * A ordem importa: `small` + NPU e `v3Turbo` + NPU são os casos medidos;
-     * `v3Turbo` + HYBRID só vale como R2 parcial; CPU/NPU→CPU e `tiny`/`base`
-     * ficam `NAO_MEDIDO`.
+     * Entrada da tabela para o par (modelo, rota); `null` = `NAO_MEDIDO`.
+     * Consulta por chaves canônicas (modelo + rota), nunca pelo nome da tela:
+     * `v3Turbo`/`Large V3 Turbo` e `ort-npu`/`NPU W8A16` são o mesmo par R1;
+     * `v3Turbo` + `ort-hybrid` é o R2 parcial; `small` + `ort-npu` é o SMALL;
+     * CPU/NPU→CPU e `tiny`/`base` ficam `NAO_MEDIDO`.
      */
     fun entryFor(modelLabel: String?, hardware: String?): Entry? {
-        val m = normalizeModel(modelLabel)
-        val h = hardware?.trim()?.lowercase().orEmpty()
-        if (m.isEmpty() || h.isEmpty()) return null
+        val m = modelKey(modelLabel)
+        val r = routeKey(hardware)
+        if (m.isEmpty() || r.isEmpty()) return null
         return when {
-            m == "v3turbo" && isPureNpu(h) -> R1
-            m == "small" && isPureNpu(h) -> SMALL_NPU
-            m == "v3turbo" && isHybrid(h) -> R2_HYBRID
+            m == "v3turbo" && r == "ort-npu" -> R1
+            m == "small" && r == "ort-npu" -> SMALL_NPU
+            m == "v3turbo" && r == "ort-hybrid" -> R2_HYBRID
             else -> null
         }
     }
