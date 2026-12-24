@@ -83,12 +83,12 @@ class LocalAsrLiveSession(
             spoolFile?.delete()
         }
     }
-    fun producerClose() = synchronized(lock) {
+    override fun producerClose() = synchronized(lock) {
         producerClosed = true
         lock.notifyAll()
     }
 
-    fun producerFailed(error: Exception) = synchronized(lock) {
+    override fun producerFailed(error: Exception) = synchronized(lock) {
         if (!cancelRequested && failure == null) failLocked("captura", error)
     }
 

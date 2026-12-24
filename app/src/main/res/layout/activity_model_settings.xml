@@ -19,6 +19,7 @@
             <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/local_asr_card" android:padding="14dp">
                 <Spinner android:id="@+id/stt_rest_selector" android:layout_width="match_parent" android:layout_height="wrap_content" android:contentDescription="Transcrição REST / offline, microfone branco" />
                 <TextView android:id="@+id/stt_rest_unavailable" style="@style/SettingsError" android:layout_marginTop="6dp" android:text="Modelo indisponível — selecione outro" android:visibility="gone" />
+                <TextView android:id="@+id/stt_rest_route" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:textColor="#FF9AA9AD" android:textSize="12sp" android:visibility="gone" />
                 <Button android:id="@+id/stt_add_offline" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:minHeight="0dp" android:text="+ Adicionar modelo local" android:textAllCaps="false" />
             </LinearLayout>
 
@@ -26,6 +27,11 @@
             <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:background="@drawable/local_asr_card" android:padding="14dp">
                 <Spinner android:id="@+id/stt_stream_selector" android:layout_width="match_parent" android:layout_height="wrap_content" android:contentDescription="Transcrição streaming / WebSocket, microfone vermelho" />
                 <TextView android:id="@+id/stt_stream_unavailable" style="@style/SettingsError" android:layout_marginTop="6dp" android:text="Modelo indisponível — selecione outro" android:visibility="gone" />
+                <TextView android:id="@+id/stt_stream_route" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:textColor="#FF9AA9AD" android:textSize="12sp" android:visibility="gone" />
+                <LinearLayout android:id="@+id/stt_whisper_emulated_row" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:gravity="center_vertical" android:orientation="horizontal" android:visibility="gone">
+                    <CheckBox android:id="@+id/stt_whisper_emulated" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Streaming emulado" />
+                    <Button android:id="@+id/stt_whisper_emulated_help" android:layout_width="wrap_content" android:layout_height="wrap_content" android:minWidth="0dp" android:minHeight="0dp" android:paddingStart="10dp" android:paddingEnd="10dp" android:text="?" android:textAllCaps="false" />
+                </LinearLayout>
                 <Button android:id="@+id/stt_add_stream" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:minHeight="0dp" android:text="+ Adicionar modelo local" android:textAllCaps="false" />
             </LinearLayout>
 

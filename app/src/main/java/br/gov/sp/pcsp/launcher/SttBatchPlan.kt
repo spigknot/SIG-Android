@@ -23,17 +23,29 @@ object SttBatchPlan {
 
     /** Resultado de uma celula. */
     sealed interface CellResult {
+        /**
+         * INT-3 §3.2 — `partial`/`note` são a marca de resultado parcial (texto
+         * com fala faltando). Parcial NUNCA vira completo no relatório.
+         */
         data class Success(
             val text: String,
             val bytesSent: Long = 0L,
-            val sentName: String? = null
+            val sentName: String? = null,
+            val partial: Boolean = false,
+            val note: String = "",
         ) : CellResult
         data class Failure(val detail: String) : CellResult
         data object Pending : CellResult
     }
 
     /** Celula no formato do relatorio Windows: texto + erro por modelo. */
-    data class HtmlCell(val text: String = "", val error: String = "", val pending: Boolean = false)
+    data class HtmlCell(
+        val text: String = "",
+        val error: String = "",
+        val pending: Boolean = false,
+        val partial: Boolean = false,
+        val note: String = "",
+    )
 
     /** Linha do relatorio: nome original, nome enviado e uma celula por modelo. */
     data class HtmlJob(
@@ -50,6 +62,7 @@ object SttBatchPlan {
     /** Motivo do problema de uma celula (regras de `domain_models.py`). */
     fun problemReason(cell: HtmlCell, sentName: String?): String {
         val clean = cell.text.trim()
+        if (cell.partial) return ""
         if (cell.error.isNotBlank()) return REASON_ERROR
         if (clean.isEmpty()) return REASON_EMPTY
         if (!sentName.isNullOrBlank()) {
@@ -59,8 +72,16 @@ object SttBatchPlan {
         return ""
     }
 
+    /** Marca textual de parcial usada nos relatórios TXT/HTML. */
+    fun partialMarker(note: String): String =
+        "[PARCIAL: ${note.trim().ifBlank { "texto incompleto" }}]"
+
     fun cellResultToHtml(result: CellResult): HtmlCell = when (result) {
-        is CellResult.Success -> HtmlCell(text = result.text)
+        is CellResult.Success -> HtmlCell(
+            text = result.text,
+            partial = result.partial,
+            note = result.note,
+        )
         is CellResult.Failure -> HtmlCell(error = result.detail)
         CellResult.Pending -> HtmlCell(pending = true)
     }
@@ -87,7 +108,7 @@ object SttBatchPlan {
         fun row(inputIndex: Int): List<CellResult> = models.map { cell(inputIndex, it.modelId) }
 
         private fun isValid(result: CellResult): Boolean = result is CellResult.Success &&
-            problemReason(cellResultToHtml(result), result.sentName).isEmpty()
+            (result.partial || problemReason(cellResultToHtml(result), result.sentName).isEmpty())
 
         fun validCell(inputIndex: Int, modelId: String): CellResult.Success? =
             (cell(inputIndex, modelId) as? CellResult.Success)?.takeIf(::isValid)
@@ -95,6 +116,18 @@ object SttBatchPlan {
         fun singleText(): String? = if (inputs.size == 1 && models.size == 1) {
             validCell(0, models.single().modelId)?.text
         } else null
+
+        /** Quantos resultados parciais existem no lote (para a tela/relatório). */
+        fun partialCount(): Int =
+            synchronized(lock) { cells.values.count { it is CellResult.Success && it.partial } }
+
+        /** Motivos/intervalos dos parciais, na ordem de registro (sem texto). */
+        fun partialNotes(): List<String> =
+            synchronized(lock) {
+                cells.values.filterIsInstance<CellResult.Success>()
+                    .filter { it.partial }
+                    .map { it.note.trim().ifBlank { "resultado parcial" } }
+            }
 
         /** Uma passagem pela matriz alimenta o consolidado e os TXT individuais. */
         fun exportText(directory: java.io.File): String = buildString {
@@ -105,10 +138,15 @@ object SttBatchPlan {
                     val base = TranscriptionReport.safeBaseName(inputs[index])
                     val target = TranscriptionReport.uniqueFile(directory, "${base}__${model.routeId.replace('/', '_')}.txt")
                     val text = cell.text.trim()
-                    target.writeText("$text\n", Charsets.UTF_8)
+                    val marker = if (cell.partial) partialMarker(cell.note) else ""
+                    target.writeText(
+                        if (marker.isEmpty()) "$text\n" else "$text\n$marker\n",
+                        Charsets.UTF_8,
+                    )
                     if (!header) append("Arquivo: ${inputs[index]}\n")
                     header = true
-                    append("${model.title}:\n$text\n\n")
+                    append(if (marker.isEmpty()) "${model.title}:\n$text\n\n"
+                    else "${model.title} (${partialMarker(cell.note)}):\n$text\n\n")
                 }
             }
         }
@@ -116,9 +154,10 @@ object SttBatchPlan {
         fun rowStatus(inputIndex: Int): RowStatus {
             val row = row(inputIndex)
             val successes = row.count(::isValid)
+            val hasPartial = row.any { it is CellResult.Success && it.partial }
             return when {
                 row.isEmpty() -> RowStatus.EMPTY
-                successes == row.size -> RowStatus.COMPLETE
+                successes == row.size && !hasPartial -> RowStatus.COMPLETE
                 successes > 0 -> RowStatus.PARTIAL
                 row.any { it is CellResult.Pending } -> RowStatus.PENDING
                 row.any { it is CellResult.Failure || it is CellResult.Success && it.text.isNotBlank() } -> RowStatus.ERROR
@@ -130,10 +169,12 @@ object SttBatchPlan {
             val row = row(inputIndex)
             val done = row.count { it !is CellResult.Pending }
             val successes = row.count(::isValid)
+            val hasPartial = row.any { it is CellResult.Success && it.partial }
             return when {
                 models.isEmpty() -> "Erro"
-                successes == models.size -> "OK"
+                successes == models.size && !hasPartial -> "OK"
                 successes > 0 && done == models.size -> "Parcial $successes/${models.size}"
+                successes > 0 && hasPartial -> "Parcial $successes/${models.size}"
                 done == models.size && models.isNotEmpty() -> "Erro"
                 done > 0 -> "Transcrevendo $done/${models.size}"
                 else -> "Aguardando"

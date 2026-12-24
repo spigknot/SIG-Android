@@ -418,4 +418,12 @@ object LocalAsrSettings {
     fun setWhisperEmulated(value: Boolean) {
         preferences().edit().putBoolean(KEY_WHISPER_EMULATED, value).apply()
     }
+
+    /** INT-3 §3.1 — wrappers da tela de Configurações (chamada validada). */
+    fun selectWhisperRoute(model: WhisperLocalModel, routeId: String?): Boolean =
+        setWhisperRoute(model, routeId)
+
+    fun selectWhisperEmulated(value: Boolean) {
+        setWhisperEmulated(value)
+    }
 }

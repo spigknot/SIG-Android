@@ -21,8 +21,11 @@ object LocalAsrEngines {
      * com ID do Whisper é recusado com mensagem clara, em vez de cair no
      * motor de outro modelo (o `else` de `createNemotron` viraria 1120 ms).
      */
-    fun refusalFor(modelId: String?): String? =
-        if (LocalAsrCatalog.isWhisper(modelId)) {
+    fun refusalFor(
+        modelId: String?,
+        whisperEnabled: Boolean = LocalAsrCatalog.WHISPER_PRODUCT_ENABLED,
+    ): String? =
+        if (LocalAsrCatalog.isWhisper(modelId) && !whisperEnabled) {
             "Whisper local ainda não tem motor de produto nesta versão (INT-2): $modelId"
         } else {
             null
@@ -446,7 +449,10 @@ object LocalAsrEngines {
     fun installedModelIdsQuick(
         @Suppress("UNUSED_PARAMETER") runtime: LocalAsrRuntime,
         installer: LocalAsrInstaller,
-        manifest: LocalAsrManifest.Manifest
+        manifest: LocalAsrManifest.Manifest,
+        /** INT-3 §3.5 — modelos Whisper com ao menos uma rota pronta no aparelho. */
+        whisperReadyModels: Set<WhisperLocalModel> = emptySet(),
+        includeWhisper: Boolean = LocalAsrCatalog.WHISPER_PRODUCT_ENABLED,
     ): Set<String> {
         val result = mutableSetOf<String>()
         if (installer.packageInstalledQuick("qualcomm-cpu", manifest)) {
@@ -464,6 +470,12 @@ object LocalAsrEngines {
         if (installer.packageInstalledQuick("nemotron-320ms", manifest)) result += LocalAsrCatalog.N320_ID
         if (installer.packageInstalledQuick("nemotron-560ms", manifest)) result += LocalAsrCatalog.N560_ID
         if (installer.packageInstalledQuick("nemotron-1120ms", manifest)) result += LocalAsrCatalog.N1120_ID
+        if (includeWhisper) {
+            for (model in whisperReadyModels) {
+                result += model.offlineId
+                result += model.streamId
+            }
+        }
         return result
     }
 

@@ -6,6 +6,7 @@ import br.gov.sp.pcsp.launcher.livestream.LiveRouteReferenceCost
 import br.gov.sp.pcsp.launcher.livestream.LiveThermalAndroid
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecode
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecodeKind
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockFilterVadGate
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechGate
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechRule
@@ -303,6 +304,27 @@ class WhisperLiveSession internal constructor(
 
     override fun setPaused(paused: Boolean) = source.setPaused(paused)
 
+    /**
+     * INT-3 §3.3 — fim do produtor de entrada: só fecha a entrada (o áudio já
+     * aceito continua na fonte para o Parar/conclusão); não finaliza a sessão.
+     */
+    override fun producerClose() {
+        synchronized(acceptLock) { accepting = false }
+    }
+
+    /**
+     * INT-3 §3.3 — falha do produtor: terminal tipado de falha para a tela
+     * (não vira sucesso parcial); a reserva/modelo são liberados pelo worker.
+     */
+    override fun producerFailed(error: Exception) {
+        val failure = TranscriptionOutcome.failure(
+            "captura", error.message ?: error.javaClass.simpleName,
+        )
+        runCatching { recordT1(failure) }
+        runCatching { recordT2(failure, "", 0L) }
+        runCatching { requestCancel() }
+    }
+
     override fun setPreviewSink(sink: PreviewSink?) = synchronized(sinkLock) {
         if (this.sink === sink && (sink == null || replayFor === sink)) return@synchronized
         this.sink = sink
@@ -538,11 +560,31 @@ object WhisperLiveSessions {
         threads: Int = WhisperOrtRoute.threadsEfetivos(app),
         decoderOverride: WhisperLiveDecoder? = null,
         cancelled: () -> Boolean = { false },
+        /** INT-3 §3.4 — rota forçada para esta sessão (retry na CPU), sem gravar preferência. */
+        routeOverride: PreviewBlockRoute? = null,
     ): Open {
         val model = WhisperLocalCatalog.modelFor(modelId)
             ?: return Open.Refused("modelo Whisper local desconhecido: $modelId")
+        if (!WhisperLanguages.supported(language)) {
+            return Open.Refused("idioma não suportado pelo Whisper: $language (use pt, en ou es)")
+        }
         val facts = WhisperLocalRouteFacts.collect(app, model)
-        val resolved = resolveRoute(model, facts, LocalAsrSettings.whisperRouteId(model))
+        val resolved = if (routeOverride != null) {
+            val decision = WhisperLocalRoutes.decide(model, routeOverride, facts)
+            if (decision.status == WhisperRouteStatus.PRONTA) {
+                WhisperLiveRouteResolution.Ready(
+                    routeOverride,
+                    WhisperLocalRoutes.screenName(routeOverride),
+                    "rota forçada para esta sessão: ${WhisperLocalRoutes.screenName(routeOverride)}",
+                )
+            } else {
+                WhisperLiveRouteResolution.Refused(
+                    "rota ${WhisperLocalRoutes.screenName(routeOverride)} indisponível: ${decision.reason}",
+                )
+            }
+        } else {
+            resolveRoute(model, facts, LocalAsrSettings.whisperRouteId(model))
+        }
         if (resolved is WhisperLiveRouteResolution.Refused) return Open.Refused(resolved.reason)
         val ready = resolved as WhisperLiveRouteResolution.Ready
         val lease = try {

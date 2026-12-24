@@ -63,7 +63,10 @@ object SttRoutePolicy {
     fun quickInstalledModelIds(
         abi: String,
         sherpaRuntimeReady: Boolean,
-        installedBlocks: Set<String>
+        installedBlocks: Set<String>,
+        /** INT-3 §3.5 — modelos Whisper com ao menos uma rota pronta no aparelho. */
+        whisperReadyModels: Set<WhisperLocalModel> = emptySet(),
+        includeWhisper: Boolean = LocalAsrCatalog.WHISPER_PRODUCT_ENABLED,
     ): Set<String> {
         val sherpaReady = sherpaRuntimeReady && "sherpa-runtime-$abi" in installedBlocks
         val result = mutableSetOf<String>()
@@ -81,6 +84,12 @@ object SttRoutePolicy {
             if ("nemotron-320ms" in installedBlocks) result += LocalAsrCatalog.N320_ID
             if ("nemotron-560ms" in installedBlocks) result += LocalAsrCatalog.N560_ID
             if ("nemotron-1120ms" in installedBlocks) result += LocalAsrCatalog.N1120_ID
+        }
+        if (includeWhisper) {
+            for (model in whisperReadyModels) {
+                result += model.offlineId
+                result += model.streamId
+            }
         }
         return result
     }

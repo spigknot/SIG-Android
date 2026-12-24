@@ -8,8 +8,8 @@ import java.nio.ByteOrder
 
 /** Só publica sobre a mesma edição. Repetir a estrela não perde o original. */
 internal class RefinementEdit(private val before: String, val recover: String = before) {
-    fun accept(result: String, current: String, cancelled: Boolean): String? =
-        result.trim().takeIf { !cancelled && current == before && it.isNotEmpty() }
+    fun accept(result: String, current: String, cancelled: Boolean, partial: Boolean = false): String? =
+        result.trim().takeIf { !cancelled && !partial && current == before && it.isNotEmpty() }
 }
 
 /** A rota do branco é congelada no clique; nunca envie à rede por falha local.
@@ -19,7 +19,10 @@ internal class RefinementEdit(private val before: String, val recover: String = 
  * recusado localmente — nunca vira REST/API.
  */
 internal fun <T> refinementRoute(id: String, offline: (String) -> T, rest: (String) -> T, confirmedId: String? = null): T {
-    if (SttRoutePolicy.isLocalId(id) || id in LocalAsrCatalog.OFFLINE_IDS) return offline(id)
+    // INT-3 §3.5 — qualquer `local.*` (inclusive Whisper e um ID local
+    // desconhecido) vai pelo caminho offline e é recusado localmente; nunca
+    // vira REST/API. A consulta ao catálogo substitui a lista fixa.
+    if (SttRoutePolicy.isLocalId(id) || id in LocalAsrCatalog.offlineIds(LocalAsrCatalog.runtimeEnabled())) return offline(id)
     check(id.isNotBlank() && id == confirmedId) { "Envio não confirmado" }
     return rest(id)
 }

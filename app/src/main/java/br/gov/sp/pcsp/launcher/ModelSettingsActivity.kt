@@ -11,6 +11,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.ImageButton
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -18,6 +19,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AlertDialog
 import java.io.File
 import java.util.concurrent.Executors
 import okhttp3.Call
@@ -42,8 +44,18 @@ class ModelSettingsActivity : AppCompatActivity() {
     private lateinit var streamSelector: Spinner
     private lateinit var restUnavailable: TextView
     private lateinit var streamUnavailable: TextView
+    private lateinit var restRouteLabel: TextView
+    private lateinit var streamRouteLabel: TextView
+    private lateinit var emulatedRow: View
+    private lateinit var emulatedCheck: CheckBox
+    private lateinit var emulatedHelp: Button
     private var sttInstalled: Set<String> = emptySet()
     private var sttInventoryReady = false
+    private var whisperOn = false
+    private var whisperFacts: Map<WhisperLocalModel, WhisperRouteFacts> = emptyMap()
+    private var whisperReady: Set<WhisperLocalModel> = emptySet()
+    private var emulatedPopulating = false
+    private var lastEmulatedHelp: String = ""
     @Volatile private var sttGeneration = 0
     private val sttExecutor = Executors.newSingleThreadExecutor()
     private lateinit var historyControls: TextModelControls
@@ -83,10 +95,23 @@ class ModelSettingsActivity : AppCompatActivity() {
         streamSelector = findViewById(R.id.stt_stream_selector)
         restUnavailable = findViewById(R.id.stt_rest_unavailable)
         streamUnavailable = findViewById(R.id.stt_stream_unavailable)
+        restRouteLabel = findViewById(R.id.stt_rest_route)
+        streamRouteLabel = findViewById(R.id.stt_stream_route)
+        emulatedRow = findViewById(R.id.stt_whisper_emulated_row)
+        emulatedCheck = findViewById(R.id.stt_whisper_emulated)
+        emulatedHelp = findViewById(R.id.stt_whisper_emulated_help)
+        emulatedCheck.setOnCheckedChangeListener { _, checked ->
+            if (!emulatedPopulating) {
+                LocalAsrSettings.selectWhisperEmulated(checked)
+                refreshWhisperControls(LocalAsrSettings.readStateRaw())
+            }
+        }
+        emulatedHelp.setOnClickListener { showEmulatedHelp() }
         restSelector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (populating) return
                 val descriptor = currentWhite.getOrNull(position) ?: return
+                if (handleWhisperSelection(descriptor.id, white = true)) return
                 if (descriptor.id == LocalAsrCatalog.QUALCOMM_NPU_ID) {
                     val eligibility = npuEligibilityNow()
                     if (!eligibility.eligible) {
@@ -107,6 +132,7 @@ class ModelSettingsActivity : AppCompatActivity() {
                     return
                 }
                 LocalAsrSettings.setRestId(descriptor.id)
+                refreshWhisperControls(LocalAsrSettings.readStateRaw())
             }
 
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
@@ -115,7 +141,9 @@ class ModelSettingsActivity : AppCompatActivity() {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (populating) return
                 val descriptor = currentRed.getOrNull(position) ?: return
+                if (handleWhisperSelection(descriptor.id, white = false)) return
                 LocalAsrSettings.setStreamId(descriptor.id)
+                refreshWhisperControls(LocalAsrSettings.readStateRaw())
             }
 
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
@@ -204,15 +232,32 @@ class ModelSettingsActivity : AppCompatActivity() {
     /** Recalcula instalados fora da UI e repopula os seletores com guarda de geracao. */
     private fun refreshSttSelectorsAsync() {
         val generation = ++sttGeneration
+        val pkg = packageName
         sttExecutor.execute {
+            val enabled = LocalAsrCatalog.runtimeEnabled(pkg)
+            val facts = if (enabled) WhisperLocalModel.entries.associateWith { model ->
+                runCatching { WhisperLocalRouteFacts.collect(this, model) }
+                    .getOrElse { WhisperRouteFacts("", 0, null, null) }
+            } else emptyMap()
+            val ready = if (enabled) {
+                WhisperLocalModel.entries.filter { model ->
+                    facts[model]?.let { f ->
+                        WhisperLocalRoutes.decideAll(model, f).any { it.status == WhisperRouteStatus.PRONTA }
+                    } == true
+                }.toSet()
+            } else emptySet()
             val installed = runCatching {
                 val runtime = LocalAsrHost.runtime(this)
                 LocalAsrEngines.installedModelIdsQuick(
-                    runtime, LocalAsrHost.installer(this), LocalAsrHost.manifest(this)
+                    runtime, LocalAsrHost.installer(this), LocalAsrHost.manifest(this),
+                    whisperReadyModels = ready, includeWhisper = enabled,
                 )
             }.getOrDefault(emptySet())
             runOnUiThread {
                 if (generation == sttGeneration && !isFinishing && !isDestroyed) {
+                    whisperOn = enabled
+                    whisperFacts = facts
+                    whisperReady = ready
                     sttInstalled = installed
                     sttInventoryReady = true
                     populateSttSelectors()
@@ -235,12 +280,12 @@ class ModelSettingsActivity : AppCompatActivity() {
         populating = true
         try {
             val validNames = TranscriptionModelStore.remoteNames() +
-                LocalAsrCatalog.offlineIds() + LocalAsrCatalog.onlineIds()
+                LocalAsrCatalog.offlineIds(whisperOn) + LocalAsrCatalog.onlineIds(whisperOn)
             LocalAsrSettings.ensureMigrated(validNames)
             val state = LocalAsrSettings.readStateRaw()
             val remote = TranscriptionModelStore.remoteDescriptors()
-            currentWhite = SttRoutePolicy.eligibleForWhite(remote, sttInstalled)
-            currentRed = SttRoutePolicy.eligibleForRed(remote, sttInstalled)
+            currentWhite = SttRoutePolicy.eligibleForWhite(remote, sttInstalled, whisperOn)
+            currentRed = SttRoutePolicy.eligibleForRed(remote, sttInstalled, whisperOn)
             val whiteLabels = if (!sttInventoryReady) {
                 listOf("Carregando modelos locais…")
             } else {
@@ -255,13 +300,169 @@ class ModelSettingsActivity : AppCompatActivity() {
             streamSelector.adapter = modelSpinnerAdapter(this, redLabels)
             val whiteIndex = currentWhite.indexOfFirst { it.id == state.restId }
             val redIndex = currentRed.indexOfFirst { it.id == state.streamId }
+            restUnavailable.text = "Modelo indisponível — selecione outro"
+            streamUnavailable.text = "Modelo indisponível — selecione outro"
             restUnavailable.visibility = if (sttInventoryReady && whiteIndex < 0) View.VISIBLE else View.GONE
             streamUnavailable.visibility = if (sttInventoryReady && redIndex < 0) View.VISIBLE else View.GONE
             if (whiteIndex >= 0) restSelector.setSelection(whiteIndex)
             if (redIndex >= 0) streamSelector.setSelection(redIndex)
+            refreshWhisperControls(state)
         } finally {
             populating = wasPopulating
         }
+    }
+
+    private fun handleWhisperSelection(id: String, white: Boolean): Boolean {
+        if (!whisperOn || !LocalAsrCatalog.isWhisper(id)) return false
+        val model = LocalAsrCatalog.whisperModelFor(id)
+        val facts = model?.let { whisperFacts[it] }
+        if (model == null || facts == null) {
+            Toast.makeText(this, "Modelo indisponível: Whisper local desconhecido ($id)", Toast.LENGTH_LONG).show()
+            populateSttSelectors()
+            return true
+        }
+        val stored = LocalAsrSettings.whisperRouteId(model)
+        return when (val action = WhisperSelectorPolicy.select(id, facts, stored, true)) {
+            is WhisperSelectorPolicy.SelectionAction.Applied -> {
+                if (white) LocalAsrSettings.setRestId(id) else LocalAsrSettings.setStreamId(id)
+                populateSttSelectors()
+                true
+            }
+            is WhisperSelectorPolicy.SelectionAction.AskRoute -> {
+                showRouteChooser(id, white, model, action.options, action.reason, unavailable = false)
+                true
+            }
+            is WhisperSelectorPolicy.SelectionAction.Unavailable -> {
+                val options = WhisperSelectorPolicy.readyOptions(model, facts)
+                if (options.isNotEmpty()) {
+                    showRouteChooser(id, white, model, options, action.reason, unavailable = true)
+                } else {
+                    Toast.makeText(this, action.reason, Toast.LENGTH_LONG).show()
+                    populateSttSelectors()
+                }
+                true
+            }
+        }
+    }
+
+    private fun showRouteChooser(
+        id: String,
+        white: Boolean,
+        model: WhisperLocalModel,
+        options: List<WhisperSelectorPolicy.RouteOption>,
+        reason: String,
+        unavailable: Boolean,
+    ) {
+        val labels = options.map { it.label }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(if (unavailable) "Rota indisponível — escolha outra" else "Escolha a rota de ${model.title}")
+            .setMessage(reason.ifBlank { "Mais de uma rota pronta; escolha explicitamente." })
+            .setItems(labels) { _, which ->
+                val option = options[which]
+                LocalAsrSettings.selectWhisperRoute(model, option.route.id)
+                if (white) LocalAsrSettings.setRestId(id) else LocalAsrSettings.setStreamId(id)
+                populateSttSelectors()
+            }
+            .setNegativeButton("Cancelar") { _, _ -> populateSttSelectors() }
+            .setOnCancelListener { populateSttSelectors() }
+            .show()
+    }
+
+    private fun refreshWhisperControls(state: LocalAsrSettings.State) {
+        val whiteModel = if (whisperOn) LocalAsrCatalog.whisperModelFor(state.restId) else null
+        val redModel = if (whisperOn) LocalAsrCatalog.whisperModelFor(state.streamId) else null
+        applyWhisperDisplay(
+            state.restId, whiteModel, restRouteLabel, restUnavailable, white = true,
+        )
+        applyWhisperDisplay(
+            state.streamId, redModel, streamRouteLabel, streamUnavailable, white = false,
+        )
+        updateEmulatedOption(state.streamId, redModel)
+    }
+
+    private fun applyWhisperDisplay(
+        id: String,
+        model: WhisperLocalModel?,
+        routeView: TextView,
+        unavailable: TextView,
+        white: Boolean,
+    ) {
+        if (!whisperOn || model == null) {
+            routeView.visibility = View.GONE
+            if (whisperOn && id.startsWith("local.whisper")) {
+                unavailable.text = "Modelo indisponível: modelo Whisper local desconhecido: $id"
+                unavailable.visibility = View.VISIBLE
+            }
+            return
+        }
+        val facts = whisperFacts[model]
+        if (facts == null) {
+            routeView.visibility = View.GONE
+            unavailable.text = "Modelo indisponível: fatos do aparelho indisponíveis"
+            unavailable.visibility = View.VISIBLE
+            return
+        }
+        val stored = LocalAsrSettings.whisperRouteId(model)
+        when (val c = WhisperSelectorPolicy.choice(model, facts, stored)) {
+            is WhisperSelectorPolicy.RouteChoice.Ready -> {
+                routeView.text = "Rota: ${c.label}"
+                routeView.visibility = View.VISIBLE
+                unavailable.visibility = View.GONE
+            }
+            is WhisperSelectorPolicy.RouteChoice.Choose -> {
+                routeView.text = "Escolha uma rota para ${model.title}"
+                routeView.visibility = View.VISIBLE
+                unavailable.text = "Rota não escolhida: ${c.reason}"
+                unavailable.visibility = View.VISIBLE
+            }
+            is WhisperSelectorPolicy.RouteChoice.Unavailable -> {
+                routeView.visibility = View.GONE
+                unavailable.text = "Modelo indisponível: ${c.reason}"
+                unavailable.visibility = View.VISIBLE
+            }
+        }
+        if (!white) {
+            // id já resolvido por apply
+        }
+    }
+
+    private fun updateEmulatedOption(selectedId: String, model: WhisperLocalModel?) {
+        if (!whisperOn || model == null) {
+            emulatedRow.visibility = View.GONE
+            lastEmulatedHelp = ""
+            return
+        }
+        val facts = whisperFacts[model]
+        val route = facts?.let {
+            when (val c = WhisperSelectorPolicy.choice(model, it, LocalAsrSettings.whisperRouteId(model))) {
+                is WhisperSelectorPolicy.RouteChoice.Ready -> c.route
+                else -> null
+            }
+        }
+        val state = StreamingEmuladoOption.state(
+            selectedModelId = selectedId,
+            route = route,
+            storedPreference = LocalAsrSettings.whisperEmulatedStored(),
+            whisperEnabled = whisperOn,
+        )
+        emulatedRow.visibility = if (state.visivel) View.VISIBLE else View.GONE
+        lastEmulatedHelp = state.ajuda
+        emulatedPopulating = true
+        try {
+            emulatedCheck.isEnabled = state.habilitada
+            emulatedCheck.isChecked = state.marcada
+            emulatedCheck.alpha = if (state.habilitada) 1f else 0.55f
+        } finally {
+            emulatedPopulating = false
+        }
+    }
+
+    private fun showEmulatedHelp() {
+        AlertDialog.Builder(this)
+            .setTitle("Streaming emulado")
+            .setMessage(lastEmulatedHelp.ifBlank { StreamingEmuladoHelp.text(null) })
+            .setPositiveButton("Fechar", null)
+            .show()
     }
 
     /** Marcador rapido de bloco (sem hash de GB na UI) para o ID Qualcomm escolhido. */

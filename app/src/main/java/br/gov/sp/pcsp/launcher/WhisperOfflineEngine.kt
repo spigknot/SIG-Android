@@ -540,6 +540,9 @@ object WhisperOfflineEngines {
         if (cancelled()) return Open.Refused("abertura cancelada")
         val model = WhisperLocalCatalog.modelFor(modelId)
             ?: return Open.Refused("modelo Whisper local desconhecido: $modelId")
+        if (!WhisperLanguages.supported(language)) {
+            return Open.Refused("idioma não suportado pelo Whisper: $language (use pt, en ou es)")
+        }
         val facts = WhisperLocalRouteFacts.collect(app, model)
         if (cancelled()) return Open.Refused("abertura cancelada")
         val decision = WhisperLocalRoutes.decide(model, route, facts)

@@ -81,6 +81,48 @@ interface LocalAsrLive : Closeable {
     /** INT-2A §2.11 — pedido de cancelamento não bloqueante (thread da tela). */
     fun requestCancel()
 
+    /**
+     * INT-3 §3.3 — falha do produtor de entrada (microfone/replay). Nemotron e
+     * Whisper compartilham a mesma interface; o motor decide o terminal.
+     */
+    fun producerFailed(error: Exception) {}
+
+    /** INT-3 §3.3 — o produtor terminou de oferecer amostras (não fecha o motor). */
+    fun producerClose() {}
+
     fun setPreviewSink(sink: PreviewSink?)
     override fun close()
+}
+
+/**
+ * INT-3 §3.3 — decisão pura do texto no microfone vermelho.
+ *
+ * O retorno do Parar (T1) NUNCA carrega texto gravável: no streaming direto o
+ * T1 pode ser apenas a marca `[PARCIAL …]` e o texto em conclusão. O T2 é a
+ * ÚNICA fonte do texto final; parcial continua marcado como parcial.
+ */
+object WhisperRedLivePolicy {
+    data class Pending(val statusText: String = "Em conclusão…")
+
+    data class Saved(
+        val text: String,
+        val partial: Boolean,
+        val warning: String,
+    )
+
+    /** O que fazer com o retorno do Parar: só sinalizar conclusão. */
+    @Suppress("UNUSED_PARAMETER")
+    fun fromStop(outcome: TranscriptionOutcome): Pending = Pending()
+
+    /** Texto final só no T2; `null` para cancelamento/falha (sem gravação). */
+    fun fromFinal(outcome: TranscriptionOutcome, finalText: String): Saved? = when (outcome.status) {
+        TranscriptionOutcome.Status.CANCELLED, TranscriptionOutcome.Status.FAILURE -> null
+        else -> {
+            val text = finalText.trim().ifEmpty { outcome.text.trim() }
+            val warning = if (outcome.partial) {
+                "Transcrição parcial: " + outcome.message.ifBlank { "texto incompleto" }
+            } else ""
+            Saved(text = text, partial = outcome.partial, warning = warning)
+        }
+    }
 }

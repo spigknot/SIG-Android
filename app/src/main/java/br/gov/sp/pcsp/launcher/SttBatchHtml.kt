@@ -91,12 +91,13 @@ object SttBatchHtml {
                 if (problems.any { it.isEmpty() }) {
                     val cells = mutableListOf("<td>${escape(job.originalName)}</td>")
                     transcripts.forEachIndexed { index, transcript ->
-                        cells += if (job.cells.getOrNull(index)?.pending == true) {
-                            "<td><em>Não executado</em></td>"
-                        } else if (problems[index].isEmpty()) {
-                            "<td>${escape(transcript)}</td>"
-                        } else {
-                            "<td><em>Falhou</em></td>"
+                        val cell = job.cells.getOrNull(index)
+                        cells += when {
+                            cell?.pending == true -> "<td><em>Não executado</em></td>"
+                            !problems[index].isEmpty() -> "<td><em>Falhou</em></td>"
+                            cell?.partial == true -> "<td>${escape(transcript)}<br><em>" +
+                                escape(SttBatchPlan.partialMarker(cell.note)) + "</em></td>"
+                            else -> "<td>${escape(transcript)}</td>"
                         }
                     }
                     validRows += "<tr>" + cells.joinToString("") + "</tr>"
@@ -127,9 +128,16 @@ object SttBatchHtml {
                     "<td>${escape(details)}</td>" +
                     "</tr>"
             } else {
+                val cell = job.cells.firstOrNull()
+                val body = if (cell?.partial == true) {
+                    escape(transcript) + "<br><em>" +
+                        escape(SttBatchPlan.partialMarker(cell.note)) + "</em>"
+                } else {
+                    escape(transcript)
+                }
                 validRows += "<tr>" +
                     "<td>${escape(job.originalName)}</td>" +
-                    "<td>${escape(transcript)}</td>" +
+                    "<td>$body</td>" +
                     "</tr>"
             }
         }

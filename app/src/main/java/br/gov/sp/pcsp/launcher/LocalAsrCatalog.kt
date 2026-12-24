@@ -101,6 +101,17 @@ object LocalAsrCatalog {
     /** `true` para um dos 8 IDs conhecidos do Whisper local (offline ou vermelho). */
     fun isWhisper(id: String?): Boolean = WhisperLocalCatalog.isWhisperId(id)
 
+    /**
+     * INT-3 §3.1 — trava de produto em TEMPO DE EXECUÇÃO.
+     *
+     * No app normal continua desligada: só a variante de aceite
+     * (`applicationId` com sufixo `.asracceptance`) liga o Whisper, e os testes
+     * podem forçar `override`. A constante [WHISPER_PRODUCT_ENABLED] segue
+     * `false` (o apk de produção não muda de comportamento).
+     */
+    fun runtimeEnabled(packageName: String? = null, override: Boolean? = null): Boolean =
+        override ?: (packageName?.endsWith(".asracceptance") == true)
+
     /** Modelo Whisper correspondente ao ID; `null` se o ID não for do Whisper. */
     fun whisperModelFor(id: String?): WhisperLocalModel? = WhisperLocalCatalog.modelFor(id)
 
