@@ -16,6 +16,9 @@ class Asw7dLivePathProofTest {
 
     private fun root() = listOf(File("src/main"), File("app/src/main")).first { it.isDirectory }
     private fun activity() = File(root(), "java/br/gov/sp/pcsp/launcher/WhisperActivity.kt").readText()
+    /** INT-2: a orquestração da sessão ao vivo saiu da Activity para o controlador. */
+    private fun controller() =
+        File(root(), "java/br/gov/sp/pcsp/launcher/WhisperLiveController.kt").readText()
     private fun session() = File(root(), "java/br/gov/sp/pcsp/launcher/PreviewBlockSession.kt").readText()
     private fun orchestrator() =
         File(root(), "java/br/gov/sp/pcsp/launcher/livestream/PreviewBlockOrchestrator.kt").readText()
@@ -23,28 +26,31 @@ class Asw7dLivePathProofTest {
     @Test
     fun trilhaDeBlocosSoNasceComOModoLigado() {
         val src = activity()
-        assertTrue(src.contains("val previewBlocks: br.gov.sp.pcsp.launcher.PreviewBlockSession? = if (previewBlocksMode) {"))
+        val ctl = controller()
+        assertTrue(ctl.contains("val previewBlocks: PreviewBlockSession? = if (previewBlocksMode) {"))
         // Segmentador e WAV não são criados na Activity; só a sessão de blocos os cria.
         assertFalse(src.contains("PreviewBlockSegmenter("))
         assertFalse(src.contains("WhisperSessionAudio.open("))
         assertTrue(session().contains("PreviewBlockSegmenter("))
         assertTrue(session().contains("WhisperSessionAudio.open("))
-        // A publicação antiga está no else; a de blocos só roda com previewBlocks != null
-        // e agora é chamada pelo hook do seam de orquestração (Activity mantém só a UI).
-        assertTrue(src.contains("} else {\n            terminal = terminalPrevioContrato"))
-        assertTrue(src.contains("publishLiveStreamText(sessionGeneration, sessao)\n        }"))
-        assertTrue(src.contains("override fun onPublishBlocksText() {\n                        publishPreviewBlocksText"))
+        // A publicação antiga está no else do controlador; a de blocos só roda
+        // com previewBlocks != null e é chamada pelo hook do seam de orquestração.
+        assertTrue(ctl.contains("} else {"))
+        assertTrue(ctl.contains("terminal = terminalPrevioContrato"))
+        assertTrue(ctl.contains("publishDirect(sessao)"))
+        assertTrue(ctl.contains("override fun onPublishBlocksText()"))
         assertTrue(orchestrator().contains("hooks.onPublishBlocksText()"))
     }
 
     @Test
     fun agendaEPublicacaoNovasSaoGuardadasPorPreviewBlocks() {
         val src = activity()
+        val ctl = controller()
         val orch = orchestrator()
         // A agenda só é consultada no caminho de blocos; o seam puro a controla
-        // e a Activity apenas injeta a sessão/motores no orquestrador.
-        assertTrue(src.contains("PreviewBlockOrchestrator("))
-        assertTrue(src.contains("if (previewBlocks != null) {"))
+        // e o controlador injeta a sessão/motores no orquestrador.
+        assertTrue(ctl.contains("PreviewBlockOrchestrator("))
+        assertTrue(ctl.contains("if (previewBlocks != null) {"))
         assertTrue(orch.contains("session.agenda.beginDecode"))
         assertTrue(orch.contains("session.agenda.endDecode()"))
         // O patch de estilo só é ativado pela publicação do modo; os demais
@@ -52,13 +58,13 @@ class Asw7dLivePathProofTest {
         assertTrue(src.contains("styleOnlyChange = LiveTranscriptRenderer.styleChangeOnly(liveLastPreviewStyle, next)"))
         val apply = src.substringAfter("private fun applyLivePatch(")
         assertTrue(apply.contains("styleOnlyChange: Boolean = false"))
-        // Parada: a condição nova é `liveStreamLabEnabled || livePreviewBlocksMode` —
-        // com o modo desmarcado, equivale à antiga `liveStreamLabEnabled`.
-        assertTrue(src.contains("if (liveStreamLabEnabled || livePreviewBlocksMode)"))
+        // Parada: a Activity delega ao controlador; o modo decide o Parar dos blocos.
+        assertTrue(src.contains("liveController?.requestStop("))
+        assertTrue(ctl.contains("if (previewBlocksMode) {"))
         // Recibo: campos aditivos do modo; o caminho sem prévia continua publicando
         // pelo contrato ASW-LA2 e com o texto final de sempre.
-        assertTrue(src.contains("streaming_emulado_pedido"))
-        assertTrue(src.contains("publishLiveStreamText(sessionGeneration, sessao)"))
+        assertTrue(ctl.contains("streaming_emulado_pedido"))
+        assertTrue(ctl.contains("publishDirect(sessao)"))
     }
 
     @Test
@@ -72,7 +78,7 @@ class Asw7dLivePathProofTest {
         // sem o modo, nada de `filterVad`/Silero no caminho antigo.
         assertTrue(src.contains("if (previewBlocksMode && PreviewSpeechRuleSettings.usesBlockGate(previewSpeechRule))"))
         assertTrue(src.contains("PreviewBlockFilterVadGate("))
-        assertTrue(src.contains("gate = previewGate"))
+        assertTrue(src.contains("speechGate = previewGate"))
         assertFalse(src.contains("openPreviewSileroVadIfMode"))
         assertFalse(src.contains("vadStream"))
         assertFalse(src.contains("WhisperSileroVadStream"))

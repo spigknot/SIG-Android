@@ -68,7 +68,7 @@ object WhisperOrtPackageInstaller {
         val versionKey: String,
         val directory: File,
         val files: List<FileFact>,
-    ) {
+    ) : java.io.Closeable {
         /** Arquivo pelo nome, exigindo que pertença ao pacote validado. */
         fun file(name: String): File {
             require(files.any { it.name == name }) { "$name não faz parte do pacote validado" }
@@ -80,6 +80,54 @@ object WhisperOrtPackageInstaller {
         val decoderWithPast: File get() = file("decoder_with_past_model_int8.onnx")
         val vocab: File get() = file("vocab.json")
         val generationConfig: File get() = file("generation_config.json")
+
+        /** Liberação do registro de uso (só `openVersion` registra um handle). */
+        internal var onClose: (() -> Unit)? = null
+        private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            onClose?.invoke()
+            onClose = null
+        }
+    }
+
+    /** Handle de versão em uso: `openVersion` registra e o fechamento libera. */
+    private class UseCounter {
+        val count = java.util.concurrent.atomic.AtomicInteger(1)
+    }
+
+    private val uses = java.util.concurrent.ConcurrentHashMap<String, UseCounter>()
+
+    private fun rootKey(root: File): String {
+        val canonico = runCatching { root.canonicalFile }.getOrElse { root.absoluteFile }
+        return canonico.path.replace('\\', '/')
+    }
+
+    private fun useKey(root: File, chave: String): String = rootKey(root) + "|" + chave
+
+    /** Quantos handles `openVersion` abertos apontam para [versionKey] em [root]. */
+    fun inUseCount(root: File, versionKey: String): Int = synchronized(uses) {
+        uses[useKey(root, versionKey)]?.count?.get() ?: 0
+    }
+
+    /** Chaves com pelo menos um handle vivo em [root]. */
+    fun inUseVersions(root: File): Set<String> = synchronized(uses) {
+        val prefixo = rootKey(root) + "|"
+        uses.entries.filter { it.key.startsWith(prefixo) && it.value.count.get() > 0 }
+            .map { it.key.removePrefix(prefixo) }.toSet()
+    }
+
+    private fun registerUse(root: File, chave: String): () -> Unit {
+        val k = useKey(root, chave)
+        val counter = synchronized(uses) {
+            uses[k]?.also { it.count.incrementAndGet() } ?: UseCounter().also { uses[k] = it }
+        }
+        return {
+            synchronized(uses) {
+                if (counter.count.decrementAndGet() <= 0) uses.remove(k, counter)
+            }
+        }
     }
 
     /** Resultado de instalação/abertura. */
@@ -349,6 +397,55 @@ object WhisperOrtPackageInstaller {
     }
 
     /**
+     * INT-2 §4.2 — abre a versão de [identity] **pela chave**, sem depender do
+     * ponteiro `active`.
+     *
+     * Localiza `versions/<versionKey>` pela identidade + descritor, valida o
+     * marcador (versão do formato, identidade, chave, conjunto, tamanho, SHA
+     * declarado e fingerprints) e devolve [Validated]. Não lê, não recupera, não
+     * publica e não apaga `active`; recusa tipada (`SEM_VERSAO`/`VERSAO_INVALIDA`)
+     * sem fallback para o ativo nem para outro modelo.
+     *
+     * O handle devolvido registra a versão como EM USO: [retire]/GC recusam
+     * apagá-la enquanto o handle não é fechado ([Validated.close]). Fechar é
+     * idempotente.
+     */
+    fun openVersion(
+        root: File,
+        identity: WhisperOrtModelPackage.Identity,
+        descriptor: List<WhisperOrtModelCatalog.Entry> = WhisperOrtModelCatalog.active,
+    ): Outcome {
+        validateDescriptor(descriptor)?.let { return Outcome.Refused("DESCRITOR", it) }
+        val fatos = descriptor.map { FileFact(it.name, it.sizeBytes, it.sha256, "") }
+        val chave = versionKey(identity, fatos)
+        val diretorio = versionDir(root, chave)
+            ?: return Outcome.Refused("SEM_VERSAO", "modelo ${identity.model} sem versão instalada")
+        if (!diretorio.isDirectory) {
+            return Outcome.Refused("SEM_VERSAO", "versão $chave ausente em ${diretorio.path}")
+        }
+        val confere = validateVersionDir(diretorio, identity, chave, fatos)
+        if (confere != null) {
+            return Outcome.Refused("VERSAO_INVALIDA", "versão $chave não confere: $confere")
+        }
+        val marcador = runCatching {
+            org.json.JSONObject(File(diretorio, MARKER).readText(Charsets.UTF_8))
+        }.getOrNull() ?: return Outcome.Refused("VERSAO_INVALIDA", "marcador ilegível na versão $chave")
+        val lista = marcador.optJSONArray("files")
+            ?: return Outcome.Refused("VERSAO_INVALIDA", "marcador sem arquivos na versão $chave")
+        val fatosMarcador = ArrayList<FileFact>(lista.length())
+        for (i in 0 until lista.length()) {
+            val item = lista.getJSONObject(i)
+            fatosMarcador += FileFact(
+                item.optString("name"), item.optLong("size", -1L),
+                item.optString("sha256"), item.optString("fingerprint"),
+            )
+        }
+        val aberto = Validated(identity, chave, diretorio, fatosMarcador)
+        aberto.onClose = registerUse(root, chave)
+        return Outcome.Ready(aberto)
+    }
+
+    /**
      * Adendo 17 §1 — `true` quando [identity] tem versão íntegra em disco,
      * mesmo sem ser a ativa.
      *
@@ -447,6 +544,7 @@ object WhisperOrtPackageInstaller {
             if (!isSafeVersionKey(root, ativa)) return false
         }
         if (versionKey in inUse) return false
+        if (inUseCount(root, versionKey) > 0) return false
         val dir = versionDir(root, versionKey) ?: return false
         return if (dir.isDirectory) dir.deleteRecursively() else false
     }

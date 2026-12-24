@@ -123,7 +123,9 @@ class Asw7dPreviewScreenVirtualClockTest {
         // A publicação da prévia saiu do bloco `outcome.applied` e é chamada pelo
         // seam de orquestração em toda passada (inclusive k_commit=0); a Activity
         // mantém só a publicação/UI no hook.
-        assertTrue(src.contains("override fun onPublishBlocksText() {\n                        publishPreviewBlocksText"))
+        val ctl = File(root, "java/br/gov/sp/pcsp/launcher/WhisperLiveController.kt").readText()
+        assertTrue(ctl.contains("override fun onPublishBlocksText()"))
+        assertTrue(src.contains("private fun applyPreviewBlocksDisplay("))
         assertTrue(orch.contains("hooks.onPublishBlocksText()"))
         assertTrue(src.contains("styleOnlyChange = LiveTranscriptRenderer.styleChangeOnly(liveLastPreviewStyle, next)"))
         val applyBlock = src.substringAfter("private fun applyLivePatch(")

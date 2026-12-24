@@ -17,7 +17,8 @@ class LocalAsrLiveSession(
     private val queueCapacity: Int = 16,
     private val startThread: Boolean = true,
     private val reservation: LocalAsrOperations.Lease? = null
-) {
+) : LocalAsrLive {
+    @Volatile private var sink: PreviewSink? = null
     private val lock = java.lang.Object()
     private val manualOwner = Any()
     private val queue = ArrayDeque<ShortArray>()
@@ -39,7 +40,7 @@ class LocalAsrLiveSession(
     }
 
     /** Retorna true apenas após a fila ou o spool aceitar todas as amostras. */
-    fun offer(pcm: ShortArray): Boolean = synchronized(lock) {
+    override fun offer(pcm: ShortArray): Boolean = synchronized(lock) {
         if (paused || producerClosed || cancelRequested || failure != null || pcm.isEmpty()) {
             return@synchronized false
         }
@@ -69,7 +70,19 @@ class LocalAsrLiveSession(
         }
     }
 
-    fun setPaused(value: Boolean) = synchronized(lock) { paused = value }
+    override fun setPaused(value: Boolean) = synchronized(lock) { paused = value }
+    override fun setPreviewSink(sink: PreviewSink?) { this.sink = sink }
+    override fun stop(): TranscriptionOutcome = stopAndFinish()
+    override fun cancel(): TranscriptionOutcome = cancelAndDiscard()
+
+    override fun close() {
+        requestCancel()
+        if (startThread) awaitOwner()
+        synchronized(lock) {
+            runCatching { spool?.close() }
+            spoolFile?.delete()
+        }
+    }
     fun producerClose() = synchronized(lock) {
         producerClosed = true
         lock.notifyAll()
@@ -131,7 +144,7 @@ class LocalAsrLiveSession(
     }
 
     private fun decodeLoop() {
-        var result: TranscriptionOutcome
+        var result: TranscriptionOutcome? = null
         try {
             while (true) {
                 val chunk = synchronized(lock) {
@@ -149,18 +162,29 @@ class LocalAsrLiveSession(
             result = TranscriptionOutcome.failure("stream", error.message ?: error.javaClass.simpleName)
         } catch (error: LinkageError) {
             result = TranscriptionOutcome.failure("stream", error.message ?: error.javaClass.simpleName)
-        } finally {
-            runCatching { engine.close() }
-            reservation?.close()
-            synchronized(lock) {
-                producerClosed = true
-                queue.clear()
-                runCatching { spool?.close() }
-                spoolFile?.delete()
+        }
+        val finalOutcome = synchronized(lock) {
+            (if (cancelRequested) TranscriptionOutcome.cancelled() else result) ?: TranscriptionOutcome.cancelled()
+        }
+        // INT-2 §2.2 — T1/T2 no MESMO thread; no Nemotron T1 é o terminal e
+        // T1/T2 saem com o mesmo texto. O motor só fecha depois das atualizações.
+        runCatching {
+            val s = sink
+            if (s != null) {
+                s.onConclusionPending(finalOutcome)
+                s.onConclusionFinished(finalOutcome, finalOutcome.text, 0L)
             }
         }
+        runCatching { engine.close() }
+        reservation?.close()
         synchronized(lock) {
-            outcome = if (cancelRequested) TranscriptionOutcome.cancelled() else result
+            producerClosed = true
+            queue.clear()
+            runCatching { spool?.close() }
+            spoolFile?.delete()
+        }
+        synchronized(lock) {
+            outcome = finalOutcome
             terminal.countDown()
         }
     }

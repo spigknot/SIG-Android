@@ -359,7 +359,7 @@ class Asw7ePortaDeFalaTest {
         val session = File(root, "java/br/gov/sp/pcsp/launcher/PreviewBlockSession.kt").readText()
         val iIf = activity.indexOf("if (previewBlocksMode && PreviewSpeechRuleSettings.usesBlockGate(previewSpeechRule))")
         val iGate = activity.indexOf("PreviewBlockFilterVadGate(")
-        val iArg = activity.indexOf("gate = previewGate")
+        val iArg = activity.indexOf("speechGate = previewGate")
         assertTrue("porta criada atrás do modo ligado", iIf > 0 && iGate > iIf)
         assertTrue("sessão recebe a porta", iArg > iGate)
         assertTrue(activity.contains("PreviewDetectorAvailability.combine(rota, previewDetectorAvailability(probeFilterVad))"))

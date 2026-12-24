@@ -382,6 +382,15 @@ object WhisperOrtRoute {
      * de arquivo): carrega `libonnxruntime.so`/`libonnxruntime4j_jni.so` por
      * caminho absoluto ANTES de abrir/criar a sessão ORT; falha devolve erro
      * claro (sem `UnsatisfiedLinkError` tardio no worker). */
+    /**
+     * Decoder preparado + pacote aberto que o sustenta (a bancada usa `open`;
+     * o produto usa `openVersion` e passa o mesmo handle).
+     */
+    internal data class LivePrepared(
+        val decoder: (ByteArray, () -> Boolean) -> LiveChunkResult,
+        val pkg: WhisperOrtPackageInstaller.Validated,
+    )
+
     internal fun prepareLive(
         app: Context,
         selection: LiveSelection,
@@ -390,17 +399,41 @@ object WhisperOrtRoute {
         // mostrar o efetivo (composição multirrota), nunca o pedido.
         onRotaEfetiva: ((String) -> Unit)? = null,
     ): (ByteArray, () -> Boolean) -> LiveChunkResult =
-        prepareLiveDecoder(app, selection, onPartialText, onRotaEfetiva, aoVivo = true)
+        prepareLiveWithPackage(app, selection, onPartialText, onRotaEfetiva, aoVivo = true).decoder
+
+    /**
+     * Bancada: abre o pacote pelo caminho de sempre (`open`/`active`) e devolve
+     * o decoder junto do pacote, para o decode de bloco usar a MESMA versão.
+     */
+    internal fun prepareLiveWithPackage(
+        app: Context,
+        selection: LiveSelection,
+        onPartialText: ((String) -> Unit)? = null,
+        onRotaEfetiva: ((String) -> Unit)? = null,
+        aoVivo: Boolean = true,
+    ): LivePrepared {
+        val opened = WhisperOrtPackageInstaller.open(File(app.filesDir, "ort-model"),
+            WhisperOrtModelCatalog.identity(selection.model), WhisperOrtModelCatalog.conjuntoPara(selection.model))
+        val pkg = when (opened) {
+            is WhisperOrtPackageInstaller.Outcome.Ready -> opened.validated
+            is WhisperOrtPackageInstaller.Outcome.Refused -> error("Prepare o pacote Onnx RT de ${selection.model} pela transcrição de arquivo: ${opened.detail}")
+        }
+        return LivePrepared(prepareLiveDecoder(app, selection, pkg, onPartialText, onRotaEfetiva, aoVivo), pkg)
+    }
 
     /**
      * ASW6B §2.2 — mesmo preparo/decode do ao vivo, com o `aoVivo` escolhido
      * pelo chamador de laboratório: `true` = teto de 7,5 tok/s + guarda de
      * loop (caminho vivo); `false` = caminho de arquivo do produto (sem teto
      * nem guarda). Nada mais difere entre os dois.
+     *
+     * INT-2 §2.1 — recebe o pacote **já aberto** (`openVersion` no produto,
+     * `open` na bancada); não lê/altera o `active` aqui.
      */
     internal fun prepareLiveDecoder(
         app: Context,
         selection: LiveSelection,
+        pkg: WhisperOrtPackageInstaller.Validated,
         onPartialText: ((String) -> Unit)? = null,
         onRotaEfetiva: ((String) -> Unit)? = null,
         aoVivo: Boolean = true,
@@ -413,12 +446,6 @@ object WhisperOrtRoute {
         val ids = WhisperOrtModelCatalog.taskIdsPara(model)
         val prompt = requireNotNull(WhisperOrtPrompt.forLanguageWithTimestamps(selection.language, ids.transcribe)) {
             "Selecione português, inglês ou espanhol para Onnx RT ao vivo."
-        }
-        val opened = WhisperOrtPackageInstaller.open(File(app.filesDir, "ort-model"),
-            WhisperOrtModelCatalog.identity(model), WhisperOrtModelCatalog.conjuntoPara(model))
-        val pkg = when (opened) {
-            is WhisperOrtPackageInstaller.Outcome.Ready -> opened.validated
-            is WhisperOrtPackageInstaller.Outcome.Refused -> error("Prepare o pacote Onnx RT de $model pela transcrição de arquivo: ${opened.detail}")
         }
         WhisperOrtHtpRota.iniciar(app)
         val route = rotaParaModelo(model, selection.hardware)

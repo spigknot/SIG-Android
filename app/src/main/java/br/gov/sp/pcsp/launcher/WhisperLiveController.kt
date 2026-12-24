@@ -1,0 +1,1088 @@
+package br.gov.sp.pcsp.launcher
+
+import br.gov.sp.pcsp.launcher.livestream.LiveCadenceProfile
+import br.gov.sp.pcsp.launcher.livestream.LiveDecodeFailure
+import br.gov.sp.pcsp.launcher.livestream.LiveDecodePhase
+import br.gov.sp.pcsp.launcher.livestream.LivePassOutcome
+import br.gov.sp.pcsp.launcher.livestream.LivePassPlan
+import br.gov.sp.pcsp.launcher.livestream.LivePcmWindowGate
+import br.gov.sp.pcsp.launcher.livestream.LivePcmWindowRead
+import br.gov.sp.pcsp.launcher.livestream.LiveRouteCost
+import br.gov.sp.pcsp.launcher.livestream.LiveSpoolOrphans
+import br.gov.sp.pcsp.launcher.livestream.LiveStopReceipt
+import br.gov.sp.pcsp.launcher.livestream.LiveStreamClock
+import br.gov.sp.pcsp.launcher.livestream.LiveStreamSession
+import br.gov.sp.pcsp.launcher.livestream.LiveStreamTrace
+import br.gov.sp.pcsp.launcher.livestream.LiveThermalReading
+import br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode
+import br.gov.sp.pcsp.launcher.livestream.LiveWindowDecoder
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecode
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecodeKind
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockEngine
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockOpenPreview
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockOrchestrator
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRecord
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechGate
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechRule
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockState
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockStopPolicy
+import br.gov.sp.pcsp.launcher.livestream.PreviewPassDecode
+import br.gov.sp.pcsp.launcher.livestream.SegmentTime
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * INT-2 §2.3 — decodificadores injetados no controlador ao vivo do Whisper.
+ *
+ * O controlador NÃO conhece ORT nem whisper.cpp: lê as janelas/blocos do
+ * áudio e chama o decoder da rota explícita. A bancada injeta os caminhos
+ * existentes (`ortDecoder`/`transcribeLiveChunk`/`decodeBlock*`); o produto
+ * injeta a rota resolvida por [WhisperLocalRoutes] (`openVersion` no ORT).
+ */
+interface WhisperLiveDecoder {
+    /** Rótulo da rota para os recibos: `ORT` ou `cpp`. */
+    val windowRoute: String
+    /** Rótulo do decode de bloco/arquivo: `ORT/arquivo` ou `cpp/arquivo`. */
+    val blockRoute: String
+    fun decodeWindow(pcm: ByteArray, wsSample: Long, weSample: Long, cancel: () -> Boolean): LiveChunkResult
+    fun decodeBlock(pcm: ByteArray, blockIndex: Int, cancel: () -> Boolean): PreviewBlockDecode
+}
+
+/** Resultado terminal publicado pelo controlador (T1 e T2). */
+data class WhisperLiveTerminal(
+    val terminal: JobTerminalState,
+    val outcome: TranscriptionOutcome,
+    val finalText: String,
+    val pendingConclusion: Boolean,
+    val capturedSamples: Long,
+    val durationMs: Long,
+)
+
+/** Campos do recibo do terminal que dependem do ledger/camada externa. */
+data class WhisperLivePublishInfo(
+    val publicado: Boolean = false,
+    val auditVazio: Boolean = false,
+    val werElegivel: Boolean = false,
+)
+
+/**
+ * INT-2 §2.3 — controlador ao vivo do Whisper, extraído de
+ * `WhisperActivity.runLiveStreamLabPath` sem `Activity`, `View`, `Toast` nem
+ * texto de tela.
+ *
+ * A bancada e o produto usam ESTA classe: a bancada injeta a fonte de captura,
+ * o relógio monotônico, a leitura térmica, os decodificadores e a porta de fala
+ * já usados no caminho atual; o produto injeta os mesmos parâmetros através de
+ * [WhisperLiveSession]. Eventos de recibo e atualizações de tela saem por
+ * [Hooks]/[event]; nenhuma decisão de UI vive aqui.
+ */
+class WhisperLiveController(
+    private val source: LivePcmSource,
+    private val liveSettings: LiveJobSettings,
+    private val sessionGeneration: Long,
+    private val tokenReserva: Long,
+    private val clockMs: () -> Long,
+    private val thermal: () -> LiveThermalReading,
+    private val routeCost: LiveRouteCost,
+    private val profile: LiveCadenceProfile,
+    private val previewSpeechRule: PreviewBlockSpeechRule,
+    private val speechGate: PreviewBlockSpeechGate?,
+    private val workDir: File,
+    private val decoder: WhisperLiveDecoder,
+    private val previewBlocksMode: Boolean,
+    private val event: (String, Int, String) -> Unit = { _, _, _ -> },
+    private val hooks: Hooks = Hooks(),
+    private val blockReadFailure: (Int) -> Boolean = { false },
+    private val shouldCapture: () -> Boolean = { true },
+    private val externallyCancelled: () -> Boolean = { false },
+    private val preemptNative: (() -> Unit)? = null,
+    private val schedulePreempt: (Long, () -> Unit) -> Unit = { _, _ -> },
+    private val streamingFlags: StreamingFlags = StreamingFlags(),
+    private val streamingKey: String = br.gov.sp.pcsp.launcher.livestream.LiveStreamingLab.stateLabel(false),
+    private val blockStartupError: String? = null,
+    private val publishFinal: (String, JobTerminalState, String) -> WhisperLivePublishInfo =
+        { _, _, _ -> WhisperLivePublishInfo() },
+    private val jobStartedAtMs: Long = clockMs(),
+) {
+    data class StreamingFlags(
+        val pedido: Boolean = false,
+        val liberado: Boolean = false,
+        val bloqueadoPelaRota: Boolean = false,
+        val motivo: String = "",
+    )
+
+    open class Hooks {
+        /** Texto da tela composto por [PreviewModeDisplay] (modo blocos). */
+        open fun onDisplayText(display: PreviewModeDisplay.Composed, inConclusion: Boolean) {}
+        /** Texto da tela do contrato ASW-LA2 (modo direto). */
+        open fun onDirectText(session: LiveStreamSession, composed: PreviewModeDisplay.Composed) {}
+        /** Bloco final (resolvido), em ordem de áudio. */
+        open fun onFinalBlock(record: PreviewBlockRecord, terminal: BlockTerminal) {}
+        /** T1: uma vez ao parar, antes da conclusão. */
+        open fun onT1(terminal: WhisperLiveTerminal) {}
+        /** Texto final da trilha final (terminal T1/T2) para a tela. */
+        open fun onFinalText(text: String, concluded: Boolean) {}
+        /** Depois de `live_stream_terminal`, antes da conclusão: recibo terminal do chamador. */
+        open fun onTerminalSummary(session: LiveStreamSession, terminal: WhisperLiveTerminal) {}
+        /** T2: uma vez com o texto final completo. */
+        open fun onT2(terminal: WhisperLiveTerminal) {}
+    }
+
+    private val startedAt = jobStartedAtMs
+    private val previewLagGuard = br.gov.sp.pcsp.launcher.livestream.PreviewBlockLagGuard()
+    private val chunkIndexSeq = AtomicInteger(0)
+    private val falhaDecode = AtomicReference<LiveDecodeFailure?>(null)
+    private val preemptado = AtomicBoolean(false)
+    private var eofDrained = false
+    private var previewBlocksStopped = false
+    private var previewBlocksEndSample = 0L
+
+    @Volatile var stopClickAtMs: Long = -1L
+        private set
+    @Volatile var stopEndSample: Long = -1L
+        private set
+    @Volatile var stopRemainingMs: Double = 0.0
+        private set
+    @Volatile var inFlightStartedAtMs: Long = 0L
+        private set
+    @Volatile var inFlightEstimateMs: Double = 0.0
+        private set
+
+    @Volatile var session: LiveStreamSession? = null
+        private set
+    @Volatile var blocks: PreviewBlockSession? = null
+        private set
+    @Volatile var previewEngine: PreviewBlockOpenPreview? = null
+        private set
+    @Volatile var orchestrator: PreviewBlockOrchestrator? = null
+        private set
+    @Volatile var cancelled: Boolean = false
+        private set
+    @Volatile var stopRequested: Boolean = false
+        private set
+    @Volatile var finalText: String = ""
+        private set
+    @Volatile var t1: WhisperLiveTerminal? = null
+        private set
+    @Volatile var t2: WhisperLiveTerminal? = null
+        private set
+    @Volatile var readerReason: String = "stopped"
+        private set
+    @Volatile var decodeWindowsCount: Int = 0
+        private set
+
+    private var captureThread: Thread? = null
+    private var blockDecoderError: String? = null
+    private val emittedBlocks = HashSet<Int>()
+
+    /** Pede o Parar (mesma lógica do botão na bancada). */
+    fun requestStop(nowMs: Long) {
+        stopRequested = true
+        val sessao = session ?: return
+        val stopRes = sessao.requestStop(nowMs)
+        if (previewBlocksMode) {
+            stopClickAtMs = nowMs
+            stopEndSample = stopRes.finalAudioEndSample
+            val emVoo = inFlightStartedAtMs > 0L
+            stopRemainingMs = if (emVoo) {
+                (inFlightEstimateMs - (nowMs - inFlightStartedAtMs)).coerceAtLeast(0.0)
+            } else 0.0
+            if (preemptNative != null && !emVoo) {
+                schedulePreempt(260L) {
+                    val s = session
+                    if (s != null && s.shouldPreempt(clockMs()) && !s.isFinalApplied() && inFlightStartedAtMs <= 0L) {
+                        preemptNative.invoke()
+                    }
+                }
+            }
+        } else if (preemptNative != null) {
+            schedulePreempt(260L) {
+                val s = session
+                if (s != null && s.shouldPreempt(clockMs()) && !s.isFinalApplied()) {
+                    preemptNative.invoke()
+                }
+            }
+        }
+    }
+
+    /** Cancelamento explícito (usuário/tela): interrompe captura e conclusão. */
+    fun cancel() {
+        cancelled = true
+        blocks?.markCancelled()
+        session?.cancel()
+    }
+
+    /** Executa a sessão inteira (captura, blocos, T1 e conclusão/T2). */
+    fun execute(): WhisperLiveResult {
+        if (!liveSessionGate.claim()) {
+            val text = "Sessão anterior ainda decodificando (sem segundo decodificador)."
+            event("live_stream_refused", -1, "\"reason\":\"${jsonEscape(text)}\"")
+            val t = WhisperLiveTerminal(
+                terminal = JobTerminalState.ERROR,
+                outcome = TranscriptionOutcome.failure("sessao", text),
+                finalText = "",
+                pendingConclusion = false,
+                capturedSamples = 0L,
+                durationMs = 0L,
+            )
+            t1 = t
+            t2 = t
+            hooks.onT1(t)
+            hooks.onT2(t)
+            return WhisperLiveResult(t, t, 0L)
+        }
+        try {
+            return executeClaimed()
+        } finally {
+            liveSessionGate.release()
+        }
+    }
+
+    private fun executeClaimed(): WhisperLiveResult {
+        val spoolOrfaos = LiveSpoolOrphans.sweep(workDir)
+        val sessao = LiveStreamSession(
+            generation = sessionGeneration.toInt().coerceAtLeast(1),
+            profile = profile,
+            route = routeCost,
+            agenda = br.gov.sp.pcsp.launcher.livestream.LiveStreamAgenda.PROFILE,
+            level = "SEGMENT",
+            phaseMs = 0L,
+            tailPadMs = 300L,
+            buffer = br.gov.sp.pcsp.launcher.livestream.LiveRollingAudioBuffer(spoolDir = workDir),
+            initialTdecHatS = if (routeCost.decodeMsPerWindow > 0L) routeCost.decodeMsPerWindow / 1000.0 else 0.55,
+        )
+        sessao.attach(LiveStreamClock { clockMs() }, thermal)
+        session = sessao
+        val previewBlocks: PreviewBlockSession? = if (previewBlocksMode) {
+            runCatching {
+                PreviewBlockSession(
+                    cacheDir = workDir,
+                    sessionId = "gen${sessionGeneration}-${clockMs()}",
+                    speechRule = previewSpeechRule,
+                    gate = speechGate,
+                )
+            }.getOrElse { null }
+        } else null
+        blocks = previewBlocks
+        previewBlocksStopped = false
+        previewBlocksEndSample = 0L
+        stopEndSample = -1L
+        stopRemainingMs = 0.0
+        inFlightStartedAtMs = 0L
+        inFlightEstimateMs = 0.0
+        stopClickAtMs = -1L
+        blockDecoderError = blockStartupError
+
+        event(
+            "live_stream_session_start", -1,
+            "\"agenda\":\"PROFILE\",\"perfil\":\"${profile.wire}\"," +
+                "\"rota\":\"${if (decoder.windowRoute == "ORT") "ORT" else "cpp"}\"," +
+                "\"rota_ms\":${routeCost.decodeMsPerWindow},\"origem_rota\":\"${routeCost.source}\"," +
+                "\"chave\":\"${jsonEscape(streamingKey)}\""
+        )
+        event(
+            "live_spool_orphans_removed", -1,
+            "\"origem\":\"sessao\",\"removidos\":${spoolOrfaos.removed.size}," +
+                "\"falhas\":${spoolOrfaos.failed.size}"
+        )
+
+        val captureActive = AtomicBoolean(true)
+        val sourceEof = AtomicBoolean(false)
+        val sourceFailed = AtomicBoolean(false)
+        val readerReasonRef = AtomicReference("stopped")
+        readerReason = "stopped"
+        val decoderRoute = decoder.windowRoute
+        val blockRoute = decoder.blockRoute
+
+        val decodificador = LiveWindowDecoder { wsSample, weSample, _level, padSamples ->
+            decodeWindow(sessao, wsSample, weSample, padSamples, decoderRoute, decoder)
+        }
+
+        fun registrarFalha(f: LiveDecodeFailure) {
+            event("live_stream_decode_failure", -1, f.toJson().toString())
+        }
+
+        fun registrarReciboPassada(trace: LiveStreamTrace) {
+            event("live_stream_pass_receipt", trace.passIndex, trace.toJson().toString())
+        }
+
+        fun falhasJson(s: LiveStreamSession): String =
+            s.decodeFailures().joinToString(",", "[", "]") { it.toJson().toString() }
+
+        var previewBlocksEngine: PreviewBlockOpenPreview? = null
+        var previewOrchestrator: PreviewBlockOrchestrator? = null
+        val previewBlocksOpenFailed = previewBlocksMode && previewBlocks == null
+
+        captureThread = Thread {
+            val buf = ByteArray(8192)
+            var carried = -1
+            try {
+                while (captureActive.get() && shouldCapture() && !cancelled && !externallyCancelled()) {
+                    val n = try {
+                        source.read(buf)
+                    } catch (t: Throwable) {
+                        readerReasonRef.set("source-error")
+                        sourceFailed.set(true)
+                        break
+                    }
+                    if (n < 0) {
+                        readerReasonRef.set("eof")
+                        sourceEof.set(true)
+                        break
+                    }
+                    if (n == 0) {
+                        Thread.yield()
+                        continue
+                    }
+                    var data: ByteArray = buf
+                    var total: Int = n
+                    if (carried >= 0) {
+                        val merged = ByteArray(n + 1)
+                        merged[0] = carried.toByte()
+                        System.arraycopy(buf, 0, merged, 1, n)
+                        data = merged
+                        total = n + 1
+                    }
+                    carried = if (total % 2 != 0) data[total - 1].toInt() and 0xFF else -1
+                    val even = total - (total % 2)
+                    if (even > 0) {
+                        val evenBytes = data.copyOf(even)
+                        runCatching { sessao.writePcm16(evenBytes) }
+                        previewBlocks?.onCapturePcm(evenBytes)
+                    }
+                }
+            } finally {
+                readerReason = readerReasonRef.get()
+                runCatching { source.close() }
+            }
+        }.also { it.start() }
+
+        try {
+            if (previewBlocks != null) {
+                val pb = previewBlocks
+                val blockEngine = object : PreviewBlockEngine {
+                    override fun decodeLiveBlock(record: PreviewBlockRecord): PreviewBlockDecode {
+                        val rec = record
+                        val from = rec.decodedUntilSample
+                        val upTo = rec.inFlightEndSample.takeIf { it > from && it <= rec.weSample } ?: rec.weSample
+                        val pad = if (upTo == rec.weSample) rec.padSamples else 0L
+                        return decodeBlock(sessao, rec, decoder, blockRoute, from, upTo, pad)
+                    }
+
+                    override fun decodeStoredBlock(record: PreviewBlockRecord): PreviewBlockDecode {
+                        val rec = record
+                        val from = rec.decodedUntilSample
+                        val to = rec.inFlightEndSample.takeIf { it > from && it <= rec.weSample } ?: rec.weSample
+                        val pad = if (to == rec.weSample) rec.padSamples else 0L
+                        return decodeBlock(sessao, rec, decoder, blockRoute, from, to, pad)
+                    }
+                }
+                val previewEngine = PreviewBlockOpenPreview(
+                    session = pb,
+                    capture = sessao,
+                    cadenceStepMs = { sessao.previewStepMs() },
+                    clockMs = { clockMs() },
+                )
+                previewBlocksEngine = previewEngine
+                this.previewEngine = previewEngine
+                val hooksOrch = object : PreviewBlockOrchestrator.Hooks() {
+                    override fun onPreviewRequested(plan: LivePassPlan) {
+                        event(
+                            "live_stream_pass_request", plan.passIndex,
+                            "\"ws\":${plan.wsSample / 16},\"we\":${plan.weSample / 16}," +
+                                "\"reason\":\"${plan.reason.name}\",\"scheduled_ms\":${plan.scheduledMs}," +
+                                "\"pad_samples\":${plan.padSamples}"
+                        )
+                    }
+                    override fun onPreviewFailure(failure: LiveDecodeFailure) { registrarFalha(failure) }
+                    override fun onPreviewTrace(trace: LiveStreamTrace) { registrarReciboPassada(trace) }
+                    override fun onPreviewOutcome(plan: LivePassPlan, outcome: LivePassOutcome?) {
+                        if (outcome?.applied == true) {
+                            decodeWindowsCount += 1
+                            event(
+                                "live_stream_pass", plan.passIndex,
+                                "\"ws\":${plan.wsSample / 16},\"we\":${plan.weSample / 16}," +
+                                    "\"reason\":\"${plan.reason.name}\",\"k_commit\":${outcome.result?.kCommit ?: 0}," +
+                                    "\"forced\":${outcome.result?.forced ?: false}," +
+                                    "\"partial\":${outcome.result?.partial ?: false}," +
+                                    "\"committed_chars\":0," +
+                                    "\"provisional_chars\":${outcome.previewHypothesis.length}," +
+                                    "\"preview_aceita\":${outcome.previewAccepted}," +
+                                    "\"preview_motivo\":\"${jsonEscape(outcome.previewReason ?: "")}\"," +
+                                    "\"preview_hipotese_chars\":${outcome.previewHypothesis.length}," +
+                                    "\"reused_inflight\":${outcome.reusedInflight}"
+                            )
+                        } else if (outcome?.previewAccepted == false) {
+                            event(
+                                "live_preview_pass_ruim", plan.passIndex,
+                                "\"ws\":${plan.wsSample / 16},\"we\":${plan.weSample / 16}," +
+                                    "\"reason\":\"${plan.reason.name}\"," +
+                                    "\"motivo\":\"${jsonEscape(outcome.previewReason ?: "")}\"," +
+                                    "\"hipotese_chars\":${outcome.previewHypothesis.length}"
+                            )
+                        }
+                    }
+                    override fun onBlockStart(rec: PreviewBlockRecord, from: Long, upTo: Long, estimateMs: Double) {
+                        inFlightEstimateMs = estimateMs
+                        inFlightStartedAtMs = clockMs()
+                    }
+                    override fun onBlockEnd() {
+                        inFlightStartedAtMs = 0L
+                        inFlightEstimateMs = 0.0
+                    }
+                    override fun onBlockDecoded(
+                        rec: PreviewBlockRecord,
+                        from: Long, upTo: Long,
+                        decode: PreviewBlockDecode,
+                        after: PreviewBlockRecord,
+                        gate: PreviewBlockGateOutcome?,
+                        wallMs: Long,
+                    ) {
+                        val gateLabel = when (gate) {
+                            is PreviewBlockGateOutcome.Speech -> "Speech"
+                            is PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
+                            is PreviewBlockGateOutcome.Failure -> "Failure"
+                            null -> "-"
+                        }
+                        event(
+                            "live_preview_block", rec.index,
+                            "\"ws\":${from / 16},\"we\":${upTo / 16}," +
+                                "\"bloco_ws\":${rec.wsSample / 16},\"bloco_we\":${rec.weSample / 16}," +
+                                "\"fatiado\":${upTo < rec.weSample}," +
+                                "\"close\":\"${rec.close.name}\",\"state\":\"${after.state.name}\"," +
+                                "\"attempts\":${after.attempts},\"decode_s\":${after.decodeS}," +
+                                "\"wall_ms\":$wallMs,\"route\":\"${decode.route ?: "-"}\"," +
+                                "\"gate\":\"$gateLabel\"," +
+                                "\"loop_abortado\":${after.loopAborted},\"truncado\":${after.truncado}," +
+                                "\"error\":\"${jsonEscape(after.error ?: "")}\""
+                        )
+                        publishResolvedBlocks(pb)
+                    }
+                    override fun onConclusionBlockDecoded(
+                        rec: PreviewBlockRecord,
+                        from: Long, to: Long,
+                        decode: PreviewBlockDecode,
+                        after: PreviewBlockRecord,
+                        wallMs: Long,
+                    ) {
+                        event(
+                            "live_preview_block_conclusao", rec.index,
+                            "\"ws\":${from / 16},\"we\":${to / 16}," +
+                                "\"state\":\"${after.state.name}\",\"decode_s\":${after.decodeS}," +
+                                "\"route\":\"${decode.route ?: "-"}\"," +
+                                "\"error\":\"${jsonEscape(after.error ?: "")}\""
+                        )
+                        publishResolvedBlocks(pb)
+                    }
+                    override fun onPublishBlocksText() {
+                        hooks.onDisplayText(previewEngine.composeDisplay(), false)
+                    }
+                    override fun onPublishConclusionText() {
+                        hooks.onDisplayText(previewEngine.composeDisplay(inConclusion = true), true)
+                    }
+                }
+                val orchestrator = PreviewBlockOrchestrator(
+                    session = pb,
+                    preview = previewEngine,
+                    blockEngine = blockEngine,
+                    previewDecoder = { plan, _ ->
+                        val decode = decodificador.decode(plan.wsSample, plan.weSample, plan.level, plan.padSamples)
+                        val falha = falhaDecode.getAndSet(null)
+                        val preempt = preemptado.getAndSet(false)
+                        PreviewPassDecode(decode = decode, failure = falha, preempted = preempt)
+                    },
+                    clockMs = { clockMs() },
+                    hooks = hooksOrch,
+                    sourceEof = { sourceEof.get() },
+                    sourceFailed = { sourceFailed.get() },
+                    isUserCancelled = { cancelled || externallyCancelled() },
+                    isScreenExit = { false },
+                    stopEndSample = { stopEndSample.takeIf { it >= 0L } },
+                    stopRemainingMs = { stopRemainingMs },
+                    startupError = blockDecoderError,
+                    lagGuard = previewLagGuard,
+                )
+                previewOrchestrator = orchestrator
+                this.orchestrator = orchestrator
+                orchestrator.runLoop()
+                previewBlocksStopped = orchestrator.stopped
+                previewBlocksEndSample = orchestrator.endSample
+            } else if (previewBlocksMode && previewBlocksOpenFailed) {
+                previewBlocksStopped = true
+                previewBlocksEndSample = sessao.capturedSamples()
+                sessao.cancel()
+            } else {
+                while (!sessao.isFinalized()) {
+                    if (cancelled || externallyCancelled()) {
+                        sessao.cancel()
+                        break
+                    }
+                    if (sourceFailed.get() && !sessao.isStopRequested()) {
+                        sessao.noteSourceFailure()
+                        sessao.requestStop(clockMs())
+                    }
+                    val plan = sessao.onTick()
+                    if (plan != null) {
+                        event(
+                            "live_stream_pass_request", plan.passIndex,
+                            "\"ws\":${plan.wsSample / 16},\"we\":${plan.weSample / 16}," +
+                                "\"reason\":\"${plan.reason.name}\",\"scheduled_ms\":${plan.scheduledMs}," +
+                                "\"pad_samples\":${plan.padSamples}"
+                        )
+                        val tracesAntes = sessao.traces.size
+                        val decodeStart = clockMs()
+                        val decode = decodificador.decode(plan.wsSample, plan.weSample, plan.level, plan.padSamples)
+                        val falha = falhaDecode.getAndSet(null)
+                        val outcome = if (falha != null) {
+                            registrarFalha(falha)
+                            sessao.onPassFailed(plan, falha)
+                        } else {
+                            sessao.onPassCompleted(
+                                plan, decode,
+                                preempted = preemptado.getAndSet(false),
+                                decodeStartedAtMs = decodeStart,
+                            )
+                        }
+                        for (i in tracesAntes until sessao.traces.size) registrarReciboPassada(sessao.traces[i])
+                        if (outcome?.applied == true) {
+                            decodeWindowsCount += 1
+                            publishDirect(sessao)
+                            event(
+                                "live_stream_pass", plan.passIndex,
+                                "\"ws\":${plan.wsSample / 16},\"we\":${plan.weSample / 16}," +
+                                    "\"reason\":\"${plan.reason.name}\",\"k_commit\":${outcome.result?.kCommit ?: 0}," +
+                                    "\"forced\":${outcome.result?.forced ?: false}," +
+                                    "\"partial\":${outcome.result?.partial ?: false}," +
+                                    "\"committed_chars\":${sessao.committedText().length}," +
+                                    "\"provisional_chars\":${sessao.provisionalText().length}," +
+                                    "\"reused_inflight\":${outcome.reusedInflight}"
+                            )
+                        }
+                        continue
+                    }
+                    if (sessao.isStopRequested() && sessao.isFinalApplied()) break
+                    if (sourceEof.get() && !sessao.isStopRequested() && !eofDrained) {
+                        eofDrained = true
+                        sessao.beginEofDrain()
+                        var guard = 0
+                        while (guard++ < 2000 && !sessao.isStopRequested()) {
+                            val dp = sessao.nextDrainPlan() ?: break
+                            val tracesAntes = sessao.traces.size
+                            val decodeStart = clockMs()
+                            val decode = decodificador.decode(dp.wsSample, dp.weSample, dp.level, dp.padSamples)
+                            val falha = falhaDecode.getAndSet(null)
+                            if (falha != null) {
+                                registrarFalha(falha)
+                                sessao.failDrain(dp, falha)
+                            } else {
+                                sessao.completeDrain(dp, decode, decodeStartedAtMs = decodeStart)
+                            }
+                            for (i in tracesAntes until sessao.traces.size) registrarReciboPassada(sessao.traces[i])
+                            publishDirect(sessao)
+                        }
+                        if (sessao.isStopRequested() && !sessao.isFinalApplied()) continue
+                        break
+                    }
+                    Thread.sleep(50)
+                }
+            }
+        } catch (t: Throwable) {
+            sessao.noteSourceFailure()
+        } finally {
+            captureActive.set(false)
+            runCatching { captureThread?.join(1500) }
+            captureThread = null
+        }
+
+        try {
+            val receipt = sessao.finalize()
+            val terminalPrevioContrato = sessao.terminalOrNull() ?: JobTerminalState.ERROR
+            val terminal: JobTerminalState
+            val textoFinal: String
+            val previewBlocksConclusaoPendente: Boolean
+            if (previewBlocks != null) {
+                if (!previewBlocksStopped) previewBlocks.markCancelled()
+                if (previewBlocksEndSample <= 0L) previewBlocksEndSample = sessao.capturedSamples()
+                val end = previewBlocksEndSample
+                terminal = previewBlocks.terminal(end)
+                textoFinal = previewBlocks.exportText(end)
+                previewBlocksConclusaoPendente = previewBlocks.conclusionPending()
+                finalText = textoFinal
+                if (previewBlocksConclusaoPendente) {
+                    previewBlocksEngine?.let {
+                        hooks.onDisplayText(it.composeDisplay(inConclusion = true), true)
+                    }
+                } else {
+                    publishBlocksTerminal(previewBlocks, textoFinal)
+                }
+            } else {
+                terminal = terminalPrevioContrato
+                textoFinal = if (terminal == JobTerminalState.CANCELLED) sessao.committedText() else sessao.finalText()
+                previewBlocksConclusaoPendente = false
+                finalText = textoFinal
+                publishDirect(sessao)
+            }
+            if (textoFinal.isNotBlank() && tokenReserva > 0L) {
+                // O ledger pode ser no-op quando o chamador não o informa.
+            }
+            val statusNativo = when (terminal) {
+                JobTerminalState.SUCCESS, JobTerminalState.PARTIAL, JobTerminalState.NO_SPEECH -> "ok"
+                JobTerminalState.CANCELLED -> "cancelled"
+                JobTerminalState.ERROR -> "error"
+            }
+            val pub = runCatching { publishFinal(textoFinal, terminal, statusNativo) }
+                .getOrElse { WhisperLivePublishInfo() }
+            val statusResumo = when (terminal) {
+                JobTerminalState.SUCCESS -> WhisperResumoStatus.CONCLUIDO
+                JobTerminalState.PARTIAL, JobTerminalState.NO_SPEECH -> WhisperResumoStatus.PARCIAL
+                JobTerminalState.CANCELLED -> WhisperResumoStatus.CANCELADO
+                JobTerminalState.ERROR -> WhisperResumoStatus.ERRO
+            }
+            val capturaMs = sessao.capturedSamples() * 1000L / 16_000L
+            val t1Terminal = WhisperLiveTerminal(
+                terminal = terminal,
+                outcome = outcomeOf(terminal, textoFinal),
+                finalText = textoFinal,
+                pendingConclusion = previewBlocksConclusaoPendente,
+                capturedSamples = sessao.capturedSamples(),
+                durationMs = clockMs() - startedAt,
+            )
+            t1 = t1Terminal
+            // publica blocos já resolvidos antes de T1 (ordem de áudio)
+            previewBlocks?.let { publishResolvedBlocks(it) }
+            hooks.onT1(t1Terminal)
+            publishBlocksOrTerminalReceipts(
+                sessao, previewBlocks, terminal, textoFinal, previewBlocksConclusaoPendente,
+                receipt, pub, statusResumo, t1Terminal, terminalPrevioContrato,
+            )
+            if (previewBlocks != null) {
+                val pb = previewBlocks
+                val end = previewBlocksEndSample
+                var concluidos = 0
+                var interrupcao: String? = null
+                var conclusaoErro: String? = null
+                if (pb.conclusionPending()) {
+                    val conclusion = previewOrchestrator?.runConclusion()
+                        ?: PreviewBlockOrchestrator.ConclusionResult(0, null, null)
+                    concluidos = conclusion.decodes
+                    interrupcao = conclusion.interruption
+                    conclusaoErro = conclusion.error
+                }
+                if (pb.conclusionPending()) {
+                    val motivo = interrupcao ?: conclusaoErro ?: "conclusão interrompida"
+                    pb.abortConclusion(motivo, cancelled = interrupcao != null || conclusaoErro == null)
+                }
+                val terminalReal = pb.terminal(end)
+                val textoReal = pb.exportText(end)
+                finalText = textoReal
+                publishResolvedBlocks(pb)
+                publishBlocksTerminal(pb, textoReal)
+                val t2Ms = if (stopClickAtMs > 0L) clockMs() - stopClickAtMs else 0L
+                if (pb.track.takeFinalComplete()) {
+                    event(
+                        "preview_final_completo", -1,
+                        "\"terminal_real\":\"${terminalReal.wire}\",\"texto_chars\":${textoReal.length}," +
+                            "\"t2_ms\":$t2Ms,\"conclusao_decodes\":$concluidos," +
+                            "\"interrompido\":\"${jsonEscape(interrupcao ?: "")}\"," +
+                            "\"erro_conclusao\":\"${jsonEscape(conclusaoErro ?: "")}\"," +
+                            "\"terminal_t1\":\"${terminal.wire}\",\"conclusao_pendente_t1\":$previewBlocksConclusaoPendente"
+                    )
+                }
+                val t2Terminal = WhisperLiveTerminal(
+                    terminal = terminalReal,
+                    outcome = outcomeOf(terminalReal, textoReal),
+                    finalText = textoReal,
+                    pendingConclusion = false,
+                    capturedSamples = sessao.capturedSamples(),
+                    durationMs = clockMs() - startedAt,
+                )
+                t2 = t2Terminal
+                hooks.onT2(t2Terminal)
+                return WhisperLiveResult(t1Terminal, t2Terminal, capturaMs)
+            } else {
+                val t2Terminal = t1Terminal.copy(pendingConclusion = false)
+                t2 = t2Terminal
+                hooks.onT2(t2Terminal)
+                return WhisperLiveResult(t1Terminal, t2Terminal, capturaMs)
+            }
+        } finally {
+            runCatching { previewBlocks?.close() }
+        }
+    }
+
+    private fun publishResolvedBlocks(pb: PreviewBlockSession) {
+        val resolved = pb.track.blocks.filter { PreviewModeDisplay.isResolved(it.state) }
+        for (b in resolved.sortedBy { it.wsSample }) {
+            if (!emittedBlocks.add(b.index)) continue
+            val terminal = when (b.state) {
+                PreviewBlockState.SUCCESS -> BlockTerminal.SUCCESS
+                PreviewBlockState.NO_SPEECH -> BlockTerminal.NO_SPEECH
+                PreviewBlockState.PARTIAL -> BlockTerminal.PARTIAL
+                PreviewBlockState.FAILED -> BlockTerminal.FAILED
+                PreviewBlockState.CANCELLED -> BlockTerminal.CANCELLED
+                else -> continue
+            }
+            hooks.onFinalBlock(b, terminal)
+        }
+    }
+
+    private fun publishBlocksTerminal(pb: PreviewBlockSession, textoFinal: String) {
+        hooks.onFinalText(textoFinal, false)
+    }
+
+    private fun publishDirect(sessao: LiveStreamSession) {
+        val display = sessao.displayText()
+        val committed = runCatching { sessao.committedText() }.getOrDefault("")
+        val provisional = runCatching { sessao.provisionalText() }.getOrDefault("")
+        val composed = PreviewModeDisplay.Composed(
+            fullText = display,
+            finalText = committed,
+            provisionalText = provisional,
+            finalEndOffset = committed.length.coerceAtMost(display.length),
+            provisionalStartOffset = if (provisional.isEmpty()) display.length else
+                (committed.length.coerceAtMost(display.length)),
+            provisionalEndOffset = display.length,
+        )
+        hooks.onDirectText(sessao, composed)
+    }
+
+    private fun outcomeOf(
+        terminal: JobTerminalState,
+        text: String,
+    ): TranscriptionOutcome = when (terminal) {
+        JobTerminalState.SUCCESS, JobTerminalState.PARTIAL -> TranscriptionOutcome.success(text)
+        JobTerminalState.NO_SPEECH -> TranscriptionOutcome.noSpeech()
+        JobTerminalState.CANCELLED -> TranscriptionOutcome.cancelled()
+        JobTerminalState.ERROR -> TranscriptionOutcome.failure("terminal", "erro no terminal")
+    }
+
+    private fun decodeWindow(
+        sessao: LiveStreamSession,
+        wsSample: Long,
+        weSample: Long,
+        padSamples: Long,
+        rotaDecode: String,
+        decoder: WhisperLiveDecoder,
+    ): br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode {
+        falhaDecode.set(null)
+        preemptado.set(false)
+        val leitura = sessao.readWindowPcmDetailed(wsSample, weSample, padSamples)
+        val pcmBytes = leitura.bytes
+        if (!LivePcmWindowGate.usable(leitura)) {
+            val msg = LivePcmWindowGate.failureMessage(leitura)
+            falhaDecode.set(
+                LiveDecodeFailure(
+                    exceptionType = "PcmWindowUnavailable",
+                    phase = LiveDecodePhase.PCM,
+                    route = rotaDecode,
+                    message = msg,
+                    windowStartSample = wsSample,
+                    windowEndSample = weSample,
+                    padSamples = padSamples,
+                    recoverable = true,
+                ).withPcmRead(leitura)
+            )
+            return br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode(pcmRead = leitura)
+        }
+        val cancelar = {
+            val p = sessao.isStopRequested() &&
+                (cancelled || externallyCancelled() || sessao.shouldPreempt(clockMs()))
+            if (p && !(cancelled || externallyCancelled())) preemptado.set(true)
+            p
+        }
+        val result: LiveChunkResult = try {
+            decoder.decodeWindow(pcmBytes, wsSample, weSample, cancelar)
+        } catch (t: Throwable) {
+            falhaDecode.set(
+                LiveDecodeFailure(
+                    exceptionType = t::class.java.simpleName,
+                    phase = LiveDecodePhase.infer(t),
+                    route = rotaDecode,
+                    message = t.message ?: "",
+                    windowStartSample = wsSample,
+                    windowEndSample = weSample,
+                    padSamples = padSamples,
+                ).withPcmRead(leitura)
+            )
+            LiveChunkResult.Failed(t.message ?: "erro no decoder")
+        }
+        return when (result) {
+            is LiveChunkResult.Success -> {
+                val words = result.text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+                br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode(
+                    words = words,
+                    segments = result.segments.map { SegmentTime(it.text, it.t0Ms.toDouble(), it.t1Ms.toDouble()) },
+                    wordTimes = emptyList(),
+                    telemetry = result.telemetry,
+                    pcmRead = leitura,
+                )
+            }
+            is LiveChunkResult.NoSpeech -> br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode(
+                telemetry = result.telemetry, pcmRead = leitura,
+            )
+            is LiveChunkResult.Cancelled -> {
+                if (!preemptado.get()) {
+                    falhaDecode.set(
+                        LiveDecodeFailure(
+                            exceptionType = "LiveChunkResult.Cancelled",
+                            phase = LiveDecodePhase.DECODER,
+                            route = rotaDecode,
+                            message = result.reason,
+                            windowStartSample = wsSample,
+                            windowEndSample = weSample,
+                            padSamples = padSamples,
+                            recoverable = true,
+                        ).withPcmRead(leitura)
+                    )
+                }
+                br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode(pcmRead = leitura)
+            }
+            is LiveChunkResult.Failed -> {
+                if (falhaDecode.get() == null) {
+                    falhaDecode.set(
+                        LiveDecodeFailure(
+                            exceptionType = "LiveChunkResult.Failed",
+                            phase = LiveDecodePhase.infer(result.reason),
+                            route = rotaDecode,
+                            message = result.reason,
+                            windowStartSample = wsSample,
+                            windowEndSample = weSample,
+                            padSamples = padSamples,
+                        ).withPcmRead(leitura)
+                    )
+                }
+                br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode(pcmRead = leitura)
+            }
+        }
+    }
+
+    private fun decodeBlock(
+        sessao: LiveStreamSession,
+        block: PreviewBlockRecord,
+        decoder: WhisperLiveDecoder,
+        blockRoute: String,
+        fromSample: Long,
+        toSample: Long,
+        padSamples: Long,
+    ): PreviewBlockDecode {
+        val t0 = clockMs()
+        val pcm = try {
+            readBlockPcm(sessao, fromSample, toSample, padSamples, block.index)
+        } catch (io: IOException) {
+            return PreviewBlockDecode(
+                PreviewBlockDecodeKind.IO_FAILED,
+                error = io.message ?: io.javaClass.simpleName,
+                decodeS = (clockMs() - t0) / 1000.0,
+                route = blockRoute,
+            )
+        }
+        return try {
+            val r = decoder.decodeBlock(pcm, block.index) { cancelled || externallyCancelled() }
+            val s = (clockMs() - t0) / 1000.0
+            if (r.route.isNullOrBlank()) r.copy(route = blockRoute, decodeS = s) else r.copy(decodeS = s)
+        } catch (io: IOException) {
+            PreviewBlockDecode(
+                PreviewBlockDecodeKind.IO_FAILED, error = io.message ?: io.javaClass.simpleName,
+                decodeS = (clockMs() - t0) / 1000.0, route = blockRoute,
+            )
+        } catch (t: Throwable) {
+            PreviewBlockDecode(
+                PreviewBlockDecodeKind.FAILED, error = "${t.javaClass.simpleName}: ${t.message}",
+                decodeS = (clockMs() - t0) / 1000.0, route = blockRoute,
+            )
+        }
+    }
+
+    private fun readBlockPcm(
+        sessao: LiveStreamSession,
+        fromSample: Long,
+        toSample: Long,
+        padSamples: Long,
+        blockIndex: Int,
+    ): ByteArray {
+        if (blockReadFailure(blockIndex)) {
+            throw IOException("falha de I/O injetada no bloco $blockIndex (lab)")
+        }
+        val leitura = sessao.readWindowPcmDetailed(fromSample, toSample, padSamples)
+        if (!LivePcmWindowGate.usable(leitura)) {
+            throw IOException(
+                "PCM do bloco indisponível: " + LivePcmWindowGate.failureMessage(leitura)
+            )
+        }
+        return leitura.bytes
+    }
+
+    private fun publishBlocksOrTerminalReceipts(
+        sessao: LiveStreamSession,
+        previewBlocks: PreviewBlockSession?,
+        terminal: JobTerminalState,
+        textoFinal: String,
+        previewBlocksConclusaoPendente: Boolean,
+        receipt: LiveStopReceipt,
+        pub: WhisperLivePublishInfo,
+        statusResumo: WhisperResumoStatus,
+        t1Terminal: WhisperLiveTerminal,
+        terminalPrevioContrato: JobTerminalState,
+    ) {
+        val liveSettings = liveSettings
+        if (previewBlocks != null) {
+            val pb = previewBlocks
+            val t1Ms = if (stopClickAtMs > 0L) clockMs() - stopClickAtMs else 0L
+            val parcial = pb.track.blocks.count {
+                it.state == PreviewBlockState.PARTIAL || it.state == PreviewBlockState.FAILED
+            }
+            val blocosJson = pb.track.blocks.joinToString(",", "[", "]") { b ->
+                "{" +
+                    "\"i\":${b.index},\"ws\":${b.wsSample},\"we\":${b.weSample}," +
+                    "\"close\":\"${b.close.name}\",\"state\":\"${b.state.name}\"," +
+                    "\"attempts\":${b.attempts},\"pad_samples\":${b.padSamples}," +
+                    "\"decode_s\":${b.decodeS},\"route\":\"${jsonEscape(b.route ?: "")}\"," +
+                    "\"loop_abortado\":${b.loopAborted},\"truncado\":${b.truncado}," +
+                    "\"text_chars\":${b.text.length},\"error\":\"${jsonEscape(b.error ?: "")}\"}"
+            }
+            val detectorJson = PreviewDetectorReceipt.fields(pb.detectorFailures())
+            val gateJson = pb.gateInfos().joinToString(",", "[", "]") { g ->
+                "{" +
+                    "\"ws\":${g.wsSample / 16L},\"we\":${g.weSample / 16L}," +
+                    "\"outcome\":\"${g.outcome}\",\"ms\":${g.elapsedS * 1000.0}," +
+                    "\"reason\":\"${jsonEscape(g.reason ?: "")}\"}"
+            }
+            pb.agenda.finishScreen()
+            val previaInfos = previewEngine?.passInfos().orEmpty()
+            val previaInfosJson = previaInfos.joinToString(",", "[", "]") { p ->
+                "{" +
+                    "\"pass\":${p.pass},\"ws\":${p.wsSample / 16},\"we\":${p.weSample / 16}," +
+                    "\"bloco_ws\":${p.blockStartSample / 16},\"aceita\":${p.accepted}," +
+                    "\"motivo\":\"${jsonEscape(p.reason)}\",\"text_chars\":${p.textChars}," +
+                    "\"hipotese_chars\":${p.hypothesisChars},\"decode_s\":${p.decodeS}}"
+            }
+            val previaAceitas = previaInfos.count { it.accepted }
+            val sondaInfos = pb.previewProbeInfos()
+            val sondaJson = sondaInfos.joinToString(",", "[", "]") { s ->
+                "{" +
+                    "\"sonda\":${s.probe},\"bloco_ws\":${s.blockStartSample / 16L}," +
+                    "\"ws\":${s.wsSample / 16L},\"we\":${s.weSample / 16L}," +
+                    "\"pedida_ms\":${s.requestedAtMs}," +
+                    "\"concluida_ms\":${s.completedAtMs ?: -1L}," +
+                    "\"ms\":${s.elapsedS ?: -1.0}," +
+                    "\"resultado\":\"${jsonEscape(s.outcome ?: "Pendente")}\"," +
+                    "\"motivo\":\"${jsonEscape(s.reason ?: "")}\"," +
+                    "\"timeout_ms\":${s.timeoutMs ?: -1L}," +
+                    "\"timeout_em_ms\":${s.timeoutAtMs ?: -1L}}"
+            }
+            val confirmJson = pb.previewConfirmations().joinToString(",", "[", "]") { c ->
+                "{" +
+                    "\"bloco_ws\":${c.blockStartSample / 16L},\"confirmado_ms\":${c.atMs}," +
+                    "\"como\":\"${c.how}\",\"sondas\":${c.probes}," +
+                    "\"motivo\":\"${jsonEscape(c.reason ?: "")}\"}"
+            }
+            event(
+                "live_preview_blocks_terminal", -1,
+                "\"terminal\":\"${terminal.wire}\",\"regra_fala\":\"${pb.rule.name}\"," +
+                    "$detectorJson,\"porta\":$gateJson,\"blocos\":${pb.track.blocks.size}," +
+                    "\"parciais\":$parcial,\"t1_ms\":$t1Ms," +
+                    "\"fase_previa\":\"${terminalPrevioContrato.wire}\"," +
+                    "\"fila_max\":${pb.agenda.maxPendingQueue}," +
+                    "\"previas_puladas\":${pb.agenda.skippedPreviewCount}," +
+                    "\"intervalo_max_tela_ms\":${pb.agenda.maxScreenGapMs}," +
+                    "\"intervalo_max_tela_com_fala_ms\":${pb.agenda.maxScreenSpeechGapMs}," +
+                    "\"tela_encolheu_n\":${pb.agenda.screenShrinkCount}," +
+                    "\"tela_encolhida_ms\":${pb.agenda.screenShrinkTotalMs}," +
+                    "\"tela_encolhida_max_ms\":${pb.agenda.screenShrinkMaxMs}," +
+                    "\"previa_passadas\":${previaInfos.size}," +
+                    "\"previa_aceitas\":$previaAceitas," +
+                    "\"previa_ruins\":${previaInfos.size - previaAceitas}," +
+                    "\"previa_decode_ms\":${pb.agenda.previewDecodeTotalMs}," +
+                    "\"previa_infos\":$previaInfosJson," +
+                    "\"previa_sondas\":${sondaInfos.size}," +
+                    "\"previa_sonda_falhas\":${sondaInfos.count { it.outcome == "Failure" }}," +
+                    "\"previa_sonda_timeouts\":${sondaInfos.count { it.timeoutMs != null }}," +
+                    "\"previa_sonda_infos\":$sondaJson," +
+                    "\"previa_confirmacoes\":$confirmJson," +
+                    "\"previa_passadas_evitadas\":${previewEngine?.avoidedPassCount() ?: 0}," +
+                    "\"overlap_decodes\":${pb.agenda.overlapDetected}," +
+                    "\"audio_error\":\"${jsonEscape(pb.audioErrorOrNull ?: "")}\"," +
+                    "\"texto_chars\":${textoFinal.length}," +
+                    "\"stop_plan_split\":${pb.stopPlan?.split ?: false}," +
+                    "\"conclusao_pendente\":$previewBlocksConclusaoPendente," +
+                    "\"abertos_t1\":${pb.track.unresolvedCount()}," +
+                    "\"guarda_atraso_episodios\":${previewLagGuard.lagEpisodes}," +
+                    "\"atraso_max_ms\":${previewLagGuard.maxObservedLagMs}," +
+                    "\"previas_por_alternancia\":${previewLagGuard.previewTurnsByGuard}," +
+                    "\"turnos_fatiados\":${previewLagGuard.slicedBlockTurns}," +
+                    "\"blocos_detalhe\":$blocosJson"
+            )
+        }
+        val cadenciaJson = sessao.cadence.entries.joinToString(",", "[", "]") { e ->
+            val o = org.json.JSONObject()
+            o.put("pass", e.passIndex)
+            o.put("profile", e.profile)
+            o.put("step_ms", e.stepMs)
+            o.put("adjusted_by", e.adjustedBy ?: org.json.JSONObject.NULL)
+            o.put("reason", e.reason)
+            o.put("skin_c", e.skinC ?: org.json.JSONObject.NULL)
+            o.put("thermal_status", e.thermalStatus)
+            o.put("headroom", e.headroom ?: org.json.JSONObject.NULL)
+            o.toString()
+        }
+        val detectorTerminalJson = PreviewDetectorReceipt.fields(
+            previewBlocks?.detectorFailures() ?: emptyList()
+        )
+        event(
+            "live_stream_terminal", -1,
+            "\"terminal\":\"${terminal.wire}\",\"terminal_count\":${receipt.terminalCount}," +
+                "$detectorTerminalJson," +
+                "\"streaming_emulado_pedido\":${streamingFlags.pedido}," +
+                "\"streaming_emulado_liberado\":${streamingFlags.liberado}," +
+                "\"streaming_emulado_bloqueado_pela_rota\":${streamingFlags.bloqueadoPelaRota}," +
+                "\"streaming_emulado_motivo\":\"${jsonEscape(streamingFlags.motivo)}\"," +
+                "\"committed_words\":${receipt.committedWords},\"forced_words\":${receipt.forcedWords}," +
+                "\"unresolved\":${receipt.unresolvedDropped},\"loop_held\":${receipt.loopHeld}," +
+                "\"presence_held\":${receipt.presenceHeld},\"ceiling_separated\":${receipt.ceilingSeparated}," +
+                "\"closure_tail\":${receipt.closureTail},\"coverage_gaps\":${receipt.coverageGap}," +
+                "\"lost_samples\":${receipt.lostSamples},\"inflight_at_click\":${receipt.inflightAtClick}," +
+                "\"inflight_reused\":${receipt.inflightReused},\"inflight_reason\":\"${receipt.inflightReason}\"," +
+                "\"click_wait_ms\":${receipt.clickWaitMs}," +
+                "\"click_wait_real_ms\":${receipt.clickWaitRealMs ?: -1L}," +
+                "\"final_reason\":\"${receipt.finalPassReason}\"," +
+                "\"pad_ms\":${receipt.finalPassPadMs},\"final_pass_seq\":${receipt.finalPassSeq}," +
+                "\"final_prefix_cut\":${receipt.finalCommittedPrefixCut}," +
+                "\"final_prefix_reemit_dropped\":${receipt.finalPrefixReemitDropped}," +
+                "\"stop_final_ok\":${receipt.stopFinalReasonOk}," +
+                "\"final_audio_end_s\":${receipt.finalAudioEndSample / 16000.0}," +
+                "\"final_window_end_s\":${receipt.finalWindowEndSampleExact / 16000.0}," +
+                "\"discarded_over_silence\":${receipt.discardedOverSilence}," +
+                "\"loop_legit_repeated\":${receipt.loopLegitRepeated}," +
+                "\"provisional_at_export_empty\":${receipt.provisionalAtExport.isEmpty()}," +
+                "\"click_to_terminal_s\":${receipt.clickToTerminalS}," +
+                "\"ledger_publicado\":${pub.publicado},\"audit_vazio\":${pub.auditVazio}," +
+                "\"wer_elegivel\":${pub.werElegivel},\"chars\":${textoFinal.length}," +
+                "\"cadence\":$cadenciaJson,\"reader\":\"$readerReason\"," +
+                "\"decode_failures\":${sessao.decodeFailureCount()}," +
+                "\"decode_failed_samples\":${sessao.decodeFailedSamples()}," +
+                "\"uncovered_samples\":${sessao.uncoveredSamples()}," +
+                "\"preemptions\":${sessao.preemptionCount()}," +
+                "\"decode_failure_log\":${sessao.decodeFailures().joinToString(",", "[", "]") { it.toJson().toString() }}"
+        )
+        hooks.onTerminalSummary(sessao, t1Terminal)
+    }
+
+    private fun jsonEscape(v: String): String =
+        v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
+
+    companion object {
+        /** Gate de uma sessão por vez (o mesmo da bancada). */
+        private val liveSessionGate = br.gov.sp.pcsp.launcher.livestream.LiveStreamSessionGate()
+    }
+}
+
+/** Resultado do controlador (T1 e T2). */
+data class WhisperLiveResult(
+    val t1: WhisperLiveTerminal,
+    val t2: WhisperLiveTerminal,
+    val capturaMs: Long,
+)

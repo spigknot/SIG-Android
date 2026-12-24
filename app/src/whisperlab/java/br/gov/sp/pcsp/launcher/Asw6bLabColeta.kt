@@ -109,14 +109,27 @@ object Asw6bLabColeta {
 
         fun preparar(caminhos: Set<String>) {
             val sel = selecao(opts)
+            // INT-2 — o pacote é aberto UMA vez pelo caminho da bancada (`open`)
+            // e o mesmo handle alimenta os decodificadores vivo e arquivo.
+            val pacote = when (val aberto = WhisperOrtPackageInstaller.open(
+                java.io.File(context.filesDir, "ort-model"),
+                WhisperOrtModelCatalog.identity(sel.model),
+                WhisperOrtModelCatalog.conjuntoPara(sel.model),
+            )) {
+                is WhisperOrtPackageInstaller.Outcome.Ready -> aberto.validated
+                is WhisperOrtPackageInstaller.Outcome.Refused ->
+                    error("Prepare o pacote Onnx RT de ${sel.model}: ${aberto.detail}")
+            }
             if ("vivo" in caminhos && vivo == null) {
-                vivo = WhisperOrtRoute.prepareLive(
-                    context.applicationContext, sel, onRotaEfetiva = { rotaVivo.set(it) },
+                vivo = WhisperOrtRoute.prepareLiveDecoder(
+                    context.applicationContext, sel, pacote,
+                    onRotaEfetiva = { rotaVivo.set(it) }, aoVivo = true,
                 )
             }
             if ("arquivo" in caminhos && arquivo == null) {
                 arquivo = WhisperOrtRoute.prepareLiveDecoder(
-                    context.applicationContext, sel, onRotaEfetiva = { rotaArquivo.set(it) }, aoVivo = false,
+                    context.applicationContext, sel, pacote,
+                    onRotaEfetiva = { rotaArquivo.set(it) }, aoVivo = false,
                 )
             }
         }
