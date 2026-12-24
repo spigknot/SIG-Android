@@ -25,8 +25,50 @@ class StreamingEmuladoTest {
         PreviewBlockModel.LARGE_V3_TURBO, PreviewBlockRoute.WHISPER_CPP,
     )
     private val admissaoNaoMedido = PreviewBlockRouteAdmission.decide(
-        PreviewBlockModel.TINY, PreviewBlockRoute.WHISPER_CPP,
+        PreviewBlockModel.SMALL, PreviewBlockRoute.WHISPER_CPP,
     )
+
+    @Test
+    fun textoDoWhisperCppDizOsNumerosMedidosNoPc() {
+        val baseCpp = PreviewBlockRouteAdmission.decide(
+            PreviewBlockModel.BASE, PreviewBlockRoute.WHISPER_CPP,
+        )
+        assertTrue(baseCpp.available)
+        val t = StreamingEmuladoHelp.text(baseCpp)
+        assertEquals(StreamingEmuladoHelp.CPP_BASE_TEXT, t)
+        assertTrue(t.contains("whisper.cpp"))
+        assertTrue("intervalo medido (23 a 24 s)", t.contains("23 a 24 s"))
+        assertTrue("tempo depois do Parar medido (6,0 a 7,6 s)", t.contains("6,0 a 7,6 s"))
+        assertTrue("WER medido (16 a 20 erros)", t.contains("16 a 20 erros"))
+        assertTrue(t.contains("sem prévia do trecho aberto"))
+        assertFalse(t.contains("até 3 s depois de tocar em Parar"))
+        assertEquals(19.66, StreamingEmuladoHelp.INT3A_CPP_WER_N1A_PCT, 0.0)
+        assertEquals(15.89, StreamingEmuladoHelp.INT3A_CPP_WER_LONG_PCT, 0.0)
+        assertEquals(22_585L, StreamingEmuladoHelp.INT3A_CPP_SCREEN_GAP_MIN_MS)
+        assertEquals(23_919L, StreamingEmuladoHelp.INT3A_CPP_SCREEN_GAP_MAX_MS)
+        assertEquals(5_969L, StreamingEmuladoHelp.INT3A_CPP_T2_MIN_MS)
+        assertEquals(7_633L, StreamingEmuladoHelp.INT3A_CPP_T2_MAX_MS)
+
+        val tinyCpp = PreviewBlockRouteAdmission.decide(
+            PreviewBlockModel.TINY, PreviewBlockRoute.WHISPER_CPP,
+        )
+        assertTrue(tinyCpp.available)
+        assertFalse(tinyCpp.sessionMeasured)
+        assertEquals(StreamingEmuladoHelp.CPP_BLOCK_ONLY_TEXT, StreamingEmuladoHelp.text(tinyCpp))
+        assertTrue(StreamingEmuladoHelp.text(tinyCpp).contains("ainda não foram medidos"))
+
+        // Aviso de streaming direto só quando o emulado foi pedido e a rota bloqueou.
+        val pedidoBloqueado = StreamingEmuladoDecision.decidir(true, "small", admissaoNaoMedido)
+        val warning = StreamingEmuladoHelp.directModeWarning(pedidoBloqueado)
+        assertTrue(warning!!.contains("streaming direto"))
+        assertTrue(warning.contains("pode ser parcial ou faltar"))
+        assertEquals(null, StreamingEmuladoHelp.directModeWarning(
+            StreamingEmuladoDecision.decidir(true, "Base", baseCpp),
+        ))
+        assertEquals(null, StreamingEmuladoHelp.directModeWarning(
+            StreamingEmuladoDecision.decidir(false, "small", admissaoNaoMedido),
+        ))
+    }
 
     @Test
     fun texteDisponivelTemOsNumerosDasConstantesEOModo() {
@@ -79,7 +121,7 @@ class StreamingEmuladoTest {
         assertFalse(semPrefLigado.bloqueadoPelaRota)
 
         // Sem preferência + NAO_MEDIDO → pedido registrado, modo desligado.
-        val semPrefNaoMedido = StreamingEmuladoDecision.decidir(null, "tiny", admissaoNaoMedido)
+        val semPrefNaoMedido = StreamingEmuladoDecision.decidir(null, "small", admissaoNaoMedido)
         assertTrue(semPrefNaoMedido.preferencia)
         assertTrue(semPrefNaoMedido.pedido)
         assertFalse(semPrefNaoMedido.liberado)

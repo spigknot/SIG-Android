@@ -80,7 +80,7 @@ class WhisperInt1MutantesTest {
     @Test
     fun rotaNaoMedidaLiberadaEhDetectada() {
         val decisao = PreviewBlockRouteAdmission.decide(
-            PreviewBlockModel.TINY, PreviewBlockRoute.WHISPER_CPP,
+            PreviewBlockModel.SMALL, PreviewBlockRoute.WHISPER_CPP,
         )
         assertFalse(decisao.available)
         assertEquals(PreviewBlockAdmissionStatus.NAO_MEDIDO, decisao.status)

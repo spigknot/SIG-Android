@@ -6,10 +6,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * INT-1 §3.4 — admissão por rota com a matriz da ASW7E4/ASW7E3: 16 pares,
- * 10 medidos, 7 disponíveis, 3 indisponíveis e 6 `NAO_MEDIDO`; critério de
- * custo inalterado (custo(20 s) ≤ 2,5 s). Só Turbo × ORT NPU declara sessão
- * inteira medida; os demais disponíveis dizem "medido só por bloco".
+ * Admissão por rota: 16 pares. INT-1/ASW7E4: 10 medidos (7 disponíveis, 3
+ * indisponíveis, 6 `NAO_MEDIDO`), critério de custo ≤ 2,5 s nas rotas ORT.
+ * INT-3A §2: Base × whisper.cpp (6,38 s, sessão inteira) e Tiny × whisper.cpp
+ * (5,77 s, só por bloco) passam a medidos; a rota whisper.cpp usa o orçamento
+ * do T2 (≤ 10 s, Parar "em conclusão") sem alterar as outras rotas. Ficam
+ * 12 medidos (9 disponíveis, 3 indisponíveis) e 4 `NAO_MEDIDO`.
  * Mutante obrigatório: admissão que ignora o custo é detectada.
  */
 class PreviewBlockAdmissionTest {
@@ -20,13 +22,15 @@ class PreviewBlockAdmissionTest {
         assertEquals(16, all.size)
 
         val disponiveis = all.filter { it.available }
-        assertEquals(7, disponiveis.size)
+        assertEquals(9, disponiveis.size)
         assertEquals(
             setOf(
                 PreviewBlockModel.TINY to PreviewBlockRoute.ORT_CPU,
                 PreviewBlockModel.TINY to PreviewBlockRoute.ORT_NPU,
+                PreviewBlockModel.TINY to PreviewBlockRoute.WHISPER_CPP,
                 PreviewBlockModel.BASE to PreviewBlockRoute.ORT_CPU,
                 PreviewBlockModel.BASE to PreviewBlockRoute.ORT_NPU,
+                PreviewBlockModel.BASE to PreviewBlockRoute.WHISPER_CPP,
                 PreviewBlockModel.SMALL to PreviewBlockRoute.ORT_NPU,
                 PreviewBlockModel.LARGE_V3_TURBO to PreviewBlockRoute.ORT_NPU,
                 PreviewBlockModel.LARGE_V3_TURBO to PreviewBlockRoute.ORT_HYBRID,
@@ -77,7 +81,7 @@ class PreviewBlockAdmissionTest {
         assertEquals(3.442, smallCpu.cost20sMaxS!!, 0.0)
 
         val naoMedidos = all.filter { it.status == PreviewBlockAdmissionStatus.NAO_MEDIDO }
-        assertEquals("6 pares NAO_MEDIDO", 6, naoMedidos.size)
+        assertEquals("4 pares NAO_MEDIDO", 4, naoMedidos.size)
         for (d in naoMedidos) {
             assertFalse(d.available)
             assertEquals("indisponível: custo não medido nesta rota", d.reason)
@@ -85,14 +89,33 @@ class PreviewBlockAdmissionTest {
             assertEquals(null, d.source)
         }
         val esperados = setOf(
-            PreviewBlockModel.TINY to PreviewBlockRoute.WHISPER_CPP,
-            PreviewBlockModel.BASE to PreviewBlockRoute.WHISPER_CPP,
             PreviewBlockModel.SMALL to PreviewBlockRoute.WHISPER_CPP,
             PreviewBlockModel.TINY to PreviewBlockRoute.ORT_HYBRID,
             PreviewBlockModel.BASE to PreviewBlockRoute.ORT_HYBRID,
             PreviewBlockModel.SMALL to PreviewBlockRoute.ORT_HYBRID,
         )
         assertEquals(esperados, naoMedidos.map { it.model!! to it.route!! }.toSet())
+
+        // INT-3A §2 — Base × whisper.cpp: medido na sessão inteira, disponível.
+        val baseCpp = all.first {
+            it.model == PreviewBlockModel.BASE && it.route == PreviewBlockRoute.WHISPER_CPP
+        }
+        assertEquals(PreviewBlockAdmissionStatus.DISPONIVEL, baseCpp.status)
+        assertTrue(baseCpp.sessionMeasured)
+        assertEquals(6.38, baseCpp.cost20sMaxS!!, 0.0)
+        assertEquals("bloco de 20 s custa 6,38 s nesta rota", baseCpp.reason)
+        assertTrue(baseCpp.source!!.contains("INT-3A §2"))
+        assertTrue(baseCpp.source!!.contains("7,37"))
+
+        // Tiny × whisper.cpp: medido só por bloco, disponível (5,77 s).
+        val tinyCppPair = all.first {
+            it.model == PreviewBlockModel.TINY && it.route == PreviewBlockRoute.WHISPER_CPP
+        }
+        assertEquals(PreviewBlockAdmissionStatus.DISPONIVEL, tinyCppPair.status)
+        assertFalse(tinyCppPair.sessionMeasured)
+        assertEquals(5.77, tinyCppPair.cost20sMaxS!!, 0.0)
+        assertTrue(tinyCppPair.reason.contains("medido só por bloco"))
+        assertTrue(tinyCppPair.source!!.contains("INT-3A §2.3"))
     }
 
     @Test
@@ -106,6 +129,30 @@ class PreviewBlockAdmissionTest {
         assertEquals(3.442, cost(PreviewBlockModel.SMALL, PreviewBlockRoute.ORT_CPU), 0.0)
         assertEquals(2.001, cost(PreviewBlockModel.SMALL, PreviewBlockRoute.ORT_NPU), 0.0)
         assertEquals(1.509, cost(PreviewBlockModel.LARGE_V3_TURBO, PreviewBlockRoute.ORT_HYBRID), 0.0)
+        assertEquals(6.38, cost(PreviewBlockModel.BASE, PreviewBlockRoute.WHISPER_CPP), 0.0)
+        assertEquals(5.77, cost(PreviewBlockModel.TINY, PreviewBlockRoute.WHISPER_CPP), 0.0)
+    }
+
+    @Test
+    fun rotaWhisperCppUsaOrcamentoDoT2ESemAlterarAsOutras() {
+        fun d(m: PreviewBlockModel, r: PreviewBlockRoute, cost: Double) =
+            PreviewBlockRouteAdmission.decideWithCost(m, r, cost, "teste")
+        // whisper.cpp: até 10 s (T2 depois do Parar), inclui custo > 2,5 s.
+        assertTrue(d(PreviewBlockModel.BASE, PreviewBlockRoute.WHISPER_CPP, 6.38).available)
+        assertTrue(d(PreviewBlockModel.BASE, PreviewBlockRoute.WHISPER_CPP, 10.0).available)
+        assertFalse(d(PreviewBlockModel.BASE, PreviewBlockRoute.WHISPER_CPP, 10.01).available)
+        assertTrue(d(PreviewBlockModel.SMALL, PreviewBlockRoute.WHISPER_CPP, 6.0).available)
+        // As demais rotas continuam com o limite de 2,5 s.
+        assertFalse(d(PreviewBlockModel.BASE, PreviewBlockRoute.ORT_NPU, 2.501).available)
+        assertFalse(d(PreviewBlockModel.BASE, PreviewBlockRoute.ORT_NPU, 6.38).available)
+        assertFalse(d(PreviewBlockModel.BASE, PreviewBlockRoute.ORT_CPU, 6.38).available)
+        assertFalse(d(PreviewBlockModel.BASE, PreviewBlockRoute.ORT_HYBRID, 6.38).available)
+        // Turbo × whisper.cpp continua indisponível com o custo medido (68,31 s).
+        assertFalse(
+            PreviewBlockRouteAdmission.decide(
+                PreviewBlockModel.LARGE_V3_TURBO, PreviewBlockRoute.WHISPER_CPP,
+            ).available,
+        )
     }
 
     @Test
@@ -145,10 +192,14 @@ class PreviewBlockAdmissionTest {
         val turboCpp = PreviewBlockRouteAdmission.decideForSelection("v3Turbo", false, null)
         assertFalse(turboCpp.available)
         assertEquals(PreviewBlockRoute.WHISPER_CPP, turboCpp.route)
-        // Tiny × cpp continua NAO_MEDIDO; Tiny × NPU passou a ser medido na ASW7E4.
+        // Tiny × cpp passou a ser medido na INT-3A (5,77 s, só por bloco);
+        // Tiny × NPU passou a ser medido na ASW7E4.
         val tinyCpp = PreviewBlockRouteAdmission.decideForSelection("tiny", false, null)
-        assertFalse(tinyCpp.available)
-        assertEquals(PreviewBlockAdmissionStatus.NAO_MEDIDO, tinyCpp.status)
+        assertTrue(tinyCpp.available)
+        assertEquals(PreviewBlockAdmissionStatus.DISPONIVEL, tinyCpp.status)
+        val smallCpp = PreviewBlockRouteAdmission.decideForSelection("small", false, null)
+        assertFalse(smallCpp.available)
+        assertEquals(PreviewBlockAdmissionStatus.NAO_MEDIDO, smallCpp.status)
         val tinyNpu = PreviewBlockRouteAdmission.decideForSelection("tiny", true, "NPU")
         assertTrue(tinyNpu.available)
         assertEquals(PreviewBlockAdmissionStatus.DISPONIVEL, tinyNpu.status)

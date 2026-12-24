@@ -57,6 +57,12 @@ class PreviewBlockSession(
     private val tailPadSamples: Long = 300L * 16L,
     speechRule: PreviewBlockSpeechRule = PreviewBlockSpeechRule.ASW7A2_LEGACY,
     private val gate: PreviewBlockSpeechGate? = null,
+    /**
+     * INT-3A §2.1 — variante C: sem prévia do bloco aberto, a sonda Silero da
+     * prévia não é agendada (não há para que confirmar fala; só a porta dos
+     * blocos fechados roda). Default = comportamento anterior.
+     */
+    private val previewProbesEnabled: Boolean = true,
 ) : Closeable {
 
     private val lock = java.lang.Object()
@@ -664,6 +670,7 @@ class PreviewBlockSession(
      * = últimos 4 s do bloco aberto, nunca antes do início do bloco.
      */
     private fun schedulePreviewProbeLocked() {
+        if (!previewProbesEnabled) return
         if (!gateActive || closed || stopped || eof) return
         val openStart = track.endSampleLogical
         val state = currentOpenPreviewLocked(openStart)

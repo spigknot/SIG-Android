@@ -125,7 +125,7 @@ class StreamingEmuladoOptionTest {
     @Test
     fun rotaNaoMedidaOuAusenteFicaIndisponivelComMotivoDeNaoMedida() {
         val semMedida = StreamingEmuladoOption.state(
-            LocalAsrCatalog.WHISPER_TINY_STREAM_ID, PreviewBlockRoute.WHISPER_CPP,
+            LocalAsrCatalog.WHISPER_SMALL_STREAM_ID, PreviewBlockRoute.WHISPER_CPP,
             storedPreference = null, whisperEnabled = true,
         )
         assertTrue(semMedida.visivel)
@@ -148,5 +148,36 @@ class StreamingEmuladoOptionTest {
         )
         assertTrue(turboHybrid.habilitada)
         assertTrue(turboHybrid.motivo.contains("aquecimento de 7,5 s"))
+    }
+
+    @Test
+    fun whisperCppHabilitadoAposMedicaoIntegraEAjudaEdaRota() {
+        val base = StreamingEmuladoOption.state(
+            LocalAsrCatalog.WHISPER_BASE_STREAM_ID, PreviewBlockRoute.WHISPER_CPP,
+            storedPreference = null, whisperEnabled = true,
+        )
+        assertTrue(base.visivel)
+        assertTrue("Base × whisper.cpp medido passa a habilitar", base.habilitada)
+        assertTrue(base.marcada)
+        assertTrue(base.decisao.liberado)
+        assertTrue(base.motivo.contains("6,38 s"))
+        assertEquals(StreamingEmuladoHelp.CPP_BASE_TEXT, base.ajuda)
+        assertTrue(base.ajuda.contains("23 a 24 s"))
+        assertTrue(base.ajuda.contains("6,0 a 7,6 s"))
+
+        val tiny = StreamingEmuladoOption.state(
+            LocalAsrCatalog.WHISPER_TINY_STREAM_ID, PreviewBlockRoute.WHISPER_CPP,
+            storedPreference = null, whisperEnabled = true,
+        )
+        assertTrue("Tiny × whisper.cpp medido só por bloco", tiny.habilitada)
+        assertTrue(tiny.motivo.contains("medido só por bloco"))
+        assertEquals(StreamingEmuladoHelp.CPP_BLOCK_ONLY_TEXT, tiny.ajuda)
+
+        val small = StreamingEmuladoOption.state(
+            LocalAsrCatalog.WHISPER_SMALL_STREAM_ID, PreviewBlockRoute.WHISPER_CPP,
+            storedPreference = null, whisperEnabled = true,
+        )
+        assertFalse("Small × whisper.cpp sem medida continua indisponível", small.habilitada)
+        assertTrue(small.ajuda.contains("custo não medido nesta rota"))
     }
 }

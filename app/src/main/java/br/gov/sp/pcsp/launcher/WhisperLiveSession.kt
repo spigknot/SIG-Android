@@ -455,6 +455,11 @@ sealed class WhisperLiveRouteResolution {
 internal data class WhisperLiveOpenPlan(
     val decision: StreamingEmuladoDecision,
     val routeCost: br.gov.sp.pcsp.launcher.livestream.LiveRouteCost,
+    /**
+     * INT-3A §2.2 — escolha medida para o `whisper.cpp`: variante C (emulado
+     * sem prévia). Nas demais rotas o emulado continua com prévia (true).
+     */
+    val blockPreviewEnabled: Boolean = true,
 )
 
 /**
@@ -542,7 +547,11 @@ object WhisperLiveSessions {
             benchmarkMs = benchmarkMs,
             benchmarkSource = benchmarkSource,
         )
-        return WhisperLiveOpenPlan(decision, routeCost)
+        return WhisperLiveOpenPlan(
+            decision,
+            routeCost,
+            blockPreviewEnabled = route != br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.WHISPER_CPP,
+        )
     }
 
     /**
@@ -717,6 +726,7 @@ object WhisperLiveSessions {
                         workDir = workDir,
                         decoder = decoder,
                         previewBlocksMode = previewBlocksMode,
+                        blockPreviewEnabled = plan.blockPreviewEnabled,
                         event = { _, _, _ -> },
                         hooks = hooks,
                         blockReadFailure = { false },

@@ -77,6 +77,18 @@ class PreviewBlockOrchestrator(
     private val stopEndSample: () -> Long? = { null },
     private val stopRemainingMs: () -> Double = { 0.0 },
     private val startupError: String? = null,
+    /**
+     * INT-3A §2.1 — variante C ("emulado sem prévia"): nenhuma passada de
+     * prévia é agendada; só blocos fechados viram texto. Default = comportamento
+     * anterior (prévia ligada). Não altera a admissão nem os contratos.
+     */
+    private val previewEnabled: Boolean = true,
+    /**
+     * INT-3A §2.1 — variante B ("emulado com prévia"): a prévia só roda quando
+     * não há bloco fechado esperando (nem bloco na fila nem aguardando a porta
+     * de fala); bloco inteiro em um turno (`maxTurnSamples=Long.MAX_VALUE`).
+     */
+    private val previewOnlyWhenIdle: Boolean = false,
     private val stopGateTimeoutMs: Long = PreviewBlockSession.STOP_GATE_TIMEOUT_MS,
     private val conclusionGateTimeoutMs: Long = PreviewBlockSession.CONCLUSION_GATE_TIMEOUT_MS,
     private val idleSleepMs: Long = 50L,
@@ -187,7 +199,10 @@ class PreviewBlockOrchestrator(
                     unresolvedBlocks = session.unresolvedCount(),
                     admissionAvailable = true,
                 )
-                if (decisaoAtraso.preferPreview) {
+                // INT-3A §2.1 — variante B: bloco fechado esperando (fila ou
+                // porta pendente) impede a prévia; variante C nem chama o motor.
+                val blocoEsperando = previewOnlyWhenIdle && session.pendingCount() > 0
+                if (previewEnabled && !blocoEsperando && decisaoAtraso.preferPreview) {
                     previaDaGuarda = preview.onTick()
                 }
                 if (previaDaGuarda == null && session.readyPendingCount() > 0) {
@@ -215,7 +230,8 @@ class PreviewBlockOrchestrator(
                     continue
                 }
 
-                val plan = previaDaGuarda ?: preview.onTick()
+                val plan = if (!previewEnabled || blocoEsperando) null else
+                    previaDaGuarda ?: preview.onTick()
                 if (plan != null) {
                     hooks.onPreviewRequested(plan)
                     val tracesAntes = preview.traces().size

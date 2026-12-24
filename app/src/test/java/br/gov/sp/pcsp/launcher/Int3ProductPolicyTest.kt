@@ -203,7 +203,7 @@ class Int3ProductPolicyTest {
         )
         assertFalse(off.marcada)
         val blocked = StreamingEmuladoOption.state(
-            selectedModelId = LocalAsrCatalog.WHISPER_TINY_STREAM_ID,
+            selectedModelId = LocalAsrCatalog.WHISPER_SMALL_STREAM_ID,
             route = PreviewBlockRoute.WHISPER_CPP,
             storedPreference = null,
             whisperEnabled = true,

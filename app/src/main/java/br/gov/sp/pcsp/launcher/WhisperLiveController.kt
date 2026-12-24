@@ -103,6 +103,15 @@ class WhisperLiveController(
     private val workDir: File,
     private val decoder: WhisperLiveDecoder,
     private val previewBlocksMode: Boolean,
+    /**
+     * INT-3A §2.1 — variantes do modo emulado no `whisper.cpp`:
+     * - B: `blockPreviewEnabled=true`, `blockPreviewOnlyWhenIdle=true`
+     *   (prévia só quando nenhum bloco fechado espera);
+     * - C: `blockPreviewEnabled=false` (só blocos, sem sonda de prévia).
+     * Default preserva o comportamento anterior (prévia ligada, regra ASW7).
+     */
+    private val blockPreviewEnabled: Boolean = true,
+    private val blockPreviewOnlyWhenIdle: Boolean = false,
     private val event: (String, Int, String) -> Unit = { _, _, _ -> },
     private val hooks: Hooks = Hooks(),
     private val blockReadFailure: (Int) -> Boolean = { false },
@@ -350,6 +359,7 @@ class WhisperLiveController(
                     sessionId = "gen${sessionGeneration}-${wallClockMs()}",
                     speechRule = previewSpeechRule,
                     gate = speechGate,
+                    previewProbesEnabled = blockPreviewEnabled,
                 )
             }.getOrElse { t ->
                 logWarn("ASW7A: não foi possível abrir a sessão de blocos: ${t.message}")
@@ -601,6 +611,8 @@ class WhisperLiveController(
                     stopEndSample = { stopEndSample.takeIf { it >= 0L } },
                     stopRemainingMs = { stopRemainingMs },
                     startupError = blockDecoderError,
+                    previewEnabled = blockPreviewEnabled,
+                    previewOnlyWhenIdle = blockPreviewOnlyWhenIdle,
                     lagGuard = previewLagGuard,
                 )
                 previewOrchestrator = orchestrator

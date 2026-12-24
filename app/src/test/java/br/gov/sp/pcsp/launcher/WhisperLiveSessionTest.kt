@@ -124,6 +124,7 @@ class WhisperLiveSessionTest {
         lease: LocalAsrOperations.Lease? = null,
         t1TimeoutMs: Long = 5_000L,
         t2TimeoutMs: Long = 10_000L,
+        blockPreviewEnabled: Boolean = true,
         onEvent: (String) -> Unit = {},
     ): Built {
         val source = OfferPcmSource()
@@ -152,6 +153,7 @@ class WhisperLiveSessionTest {
                     workDir = dir,
                     decoder = decoder,
                     previewBlocksMode = previewBlocksMode,
+                    blockPreviewEnabled = blockPreviewEnabled,
                     event = { name, _, _ -> onEvent(name) },
                     hooks = hooks,
                     blockReadFailure = { false },
@@ -268,6 +270,43 @@ class WhisperLiveSessionTest {
             assertTrue("T1 antes do T2", i1 < i2)
             assertTrue("nada depois do T2", b.sink.events.drop(i2 + 1).isEmpty())
             assertFalse("prévia não entra no texto de bloco", blocks.any { it.contains("previa") })
+        } finally {
+            b.session.close()
+        }
+    }
+
+    @Test(timeout = 25_000)
+    fun streamingEmuladoSemPrevia_SoBlocosInteirosSemPassadaDePrevia() {
+        // INT-3A §2.1 — variante C escolhida: nenhuma passada de prévia, e cada
+        // bloco fechado é decodificado UMA vez (sem fatia de 2 s).
+        val dir = temp.newFolder("blocos-sem-previa")
+        val decoder = FakeDecoder(windowText = "previa")
+        val b = build(dir, previewBlocksMode = true, decoder = decoder, blockPreviewEnabled = false)
+        b.session.start()
+        try {
+            feed(b.session, silenceSamples(100) + speechSamples(100) + silenceSamples(50))
+            assertTrue(
+                "bloco 0 resolvido",
+                waitUntil {
+                    b.controller().blocks?.track?.blocks?.any { it.state.name == "SUCCESS" } == true
+                },
+            )
+            val t1 = b.session.stop()
+            assertTrue("T2 chegou", waitUntil { b.sink.events.any { it.startsWith("T2:") } })
+            assertEquals(TranscriptionOutcome.Status.SUCCESS, t1.status)
+            assertEquals("variante C não chama a prévia", 0, decoder.windowCalls.get())
+            assertTrue("blocos decodificados", decoder.blockCalls.get() > 0)
+            val blocks = b.controller().blocks!!.track.blocks
+            val decodificados = decoder.blockCalls.get()
+            assertEquals(
+                "cada bloco fechado decodifica uma única vez (sem fatia de 2 s)",
+                blocks.count { it.wsSample < it.weSample }, decodificados,
+            )
+            val finalText = b.controller().finalText
+            assertTrue("texto final tem bloco: $finalText", finalText.contains("b0"))
+            assertFalse("prévia fora do texto final: $finalText", finalText.contains("previa"))
+            assertTrue("T1 antes do T2", b.sink.events.indexOfFirst { it.startsWith("T1:") } <
+                b.sink.events.indexOfFirst { it.startsWith("T2:") })
         } finally {
             b.session.close()
         }

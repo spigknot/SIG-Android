@@ -13,11 +13,17 @@ import java.util.Locale
  * nem troca rota silenciosamente; quem chama decide pelo modelo e pela rota
  * que o usuário escolheu.
  *
- * Critério pré-registrado (inalterado): um bloco C20-X0 de 20 s só é admitido
- * na rota se houver custo MÁXIMO MEDIDO para (modelo, rota) e ele couber com
- * folga na fala:
+ * Critério pré-registrado (inalterado para as rotas já medidas): um bloco
+ * C20-X0 de 20 s só é admitido na rota se houver custo MÁXIMO MEDIDO para
+ * (modelo, rota) e ele couber com folga na fala:
  * - `custo(20 s) ≤ 0,5 × 20 s = 10 s`; e
- * - `custo(20 s) ≤ 2,5 s` (para que o Parar caiba no orçamento de 2,5 s).
+ * - `custo(20 s) ≤ 2,5 s` (para que o Parar caiba no orçamento de 3 s).
+ *
+ * INT-3A §2.3 — **rota `whisper.cpp`**: o limite de 2,5 s por bloco vinha do
+ * Parar em 3 s; no `whisper.cpp` o Parar pode responder "em conclusão" (T2
+ * ≤ 10 s, critério do §2.2), então o limite dessa rota passa a ser o orçamento
+ * do T2 ([MAX_COST_CONCLUSION_S] = 10 s) e o custo máximo medido entra com
+ * medida e fonte. As demais rotas mantêm o limite de 2,5 s.
  *
  * Matriz da INT-1 (ASW7E4 §4.3 P8 + ASW7E3 §3.6 + ASW6B5 §5/§2.5):
  * - Tiny × ORT CPU 0,920 s / ORT NPU 0,514 s → disponíveis, medidos só por bloco;
@@ -27,12 +33,17 @@ import java.util.Locale
  * - Large V3 Turbo × whisper.cpp 68,31 s e × ORT CPU 9,299 s → indisponíveis;
  *   × ORT NPU 1,553 s e × ORT HYBRID 1,509 s → disponíveis, medidos só por bloco.
  *   O HYBRID tem aquecimento de 7,5 s (risco para sessões curtas, anotado no motivo).
- * - Não medidos (6 pares): Tiny/Base/Small × whisper.cpp e Tiny/Base/Small × ORT HYBRID.
+ * - Não medidos (4 pares): Tiny/Base × ORT HYBRID e Small × whisper.cpp/ORT HYBRID.
  *
- * **Sessão inteira medida:** só Large V3 Turbo × ORT NPU (ASW7E4 S2 LONG-300S).
- * Nos demais pares disponíveis o motivo diz "medido só por bloco" (o campo
- * [PreviewBlockCostMeasurement.sessionMeasured] carrega o fato). Rota fora ou
- * não medida continua usando o streaming direto.
+ * **INT-3A §2 (medições novas no PC):** Base × whisper.cpp = 6,38 s no bloco
+ * de 20 s (sessão inteira medida: 3×N1-A + 3×LONG-300S, variante C sem prévia);
+ * Tiny × whisper.cpp = 5,77 s no bloco de 20 s (medido só por bloco). Small ×
+ * whisper.cpp e Turbo continuam fora (Small sem medida; Turbo 68,31 s).
+ *
+ * **Sessão inteira medida:** Base × whisper.cpp (INT-3A) e Large V3 Turbo ×
+ * ORT NPU (ASW7E4 S2 LONG-300S). Nos demais pares disponíveis o motivo diz
+ * "medido só por bloco" (o campo [PreviewBlockCostMeasurement.sessionMeasured]
+ * carrega o fato). Rota fora ou não medida continua usando o streaming direto.
  *
  * Sem Android, sem I/O e sem relógio.
  */
@@ -122,6 +133,12 @@ object PreviewBlockRouteAdmission {
     const val MAX_COST_FRACTION: Double = 0.5
     /** Custo máximo admitido para o bloco de 20 s (cabe no orçamento do Parar). */
     const val MAX_COST_S: Double = 2.5
+    /**
+     * INT-3A §2.3 — custo máximo admitido na rota `whisper.cpp`, onde o Parar
+     * pode responder "em conclusão": o bloco tem de caber no orçamento do T2
+     * (≤ 10 s depois do Parar, critério §2.2).
+     */
+    const val MAX_COST_CONCLUSION_S: Double = 10.0
 
     private val symbols = DecimalFormatSymbols(Locale.forLanguageTag("pt-BR"))
     private val fmt = DecimalFormat("0.###", symbols)
@@ -169,6 +186,22 @@ object PreviewBlockRouteAdmission {
                             68.31,
                             "ASW6B5 §2.5 — whisper.cpp Turbo F16 CPU (r8fa, N1-A: " +
                                 "183,481 s de parede / 53,720 s de áudio = 3,415× ⇒ 68,31 s por 20 s)",
+                        )
+                    // INT-3A §2 — medições novas no PC (4 threads, ggml-base.bin,
+                    // contexto completo, `whisper-cli.exe`, Silero real na porta).
+                    m == PreviewBlockModel.BASE && r == PreviewBlockRoute.WHISPER_CPP ->
+                        Medida(
+                            6.38,
+                            "INT-3A §2 — bloco de 20 s (LONG-300S 100–120 s) no PC: 6,38 s; " +
+                                "máx. por bloco nas 6 execuções da variante C (18,9–19,1 s): 7,37 s; " +
+                                "sessão inteira: 3×N1-A + 3×LONG-300S (sem prévia)",
+                            session = true,
+                        )
+                    m == PreviewBlockModel.TINY && r == PreviewBlockRoute.WHISPER_CPP ->
+                        Medida(
+                            5.77,
+                            "INT-3A §2.3 — bloco de 20 s (LONG-300S 100–120 s) no PC, " +
+                                "ggml-tiny.bin: 5,77 s (medido só por bloco; sessão inteira não medida)",
                         )
                     m == PreviewBlockModel.LARGE_V3_TURBO && r == PreviewBlockRoute.ORT_CPU ->
                         Medida(
@@ -244,7 +277,14 @@ object PreviewBlockRouteAdmission {
         val cost = cost20sMaxS
         val costText = fmt.format(cost)
         val limitByDuration = MAX_COST_FRACTION * PROBE_DURATION_S
-        val ok = cost <= MAX_COST_S && cost <= limitByDuration
+        // INT-3A §2.3 — só a rota whisper.cpp usa o orçamento do T2 (Parar "em
+        // conclusão"); as demais mantêm o limite de 2,5 s.
+        val limitByStop = if (route == PreviewBlockRoute.WHISPER_CPP) {
+            MAX_COST_CONCLUSION_S
+        } else {
+            MAX_COST_S
+        }
+        val ok = cost <= limitByStop && cost <= limitByDuration
         return if (ok) {
             val qualificadores = buildList {
                 if (!sessionMeasured) add("medido só por bloco")

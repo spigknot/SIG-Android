@@ -59,6 +59,7 @@ import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegSession
 import com.arthenica.ffmpegkit.ReturnCode
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRouteAdmission
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -1460,7 +1461,44 @@ class RemoteSttActivity : AppCompatActivity() {
         else -> 1120
     }
 
-    private fun startLocalLiveMicTranscription(modelId: String) {
+    private fun startLocalLiveMicTranscription(modelId: String, skipEmulatedWarning: Boolean = false) {
+        // INT-3A §2.3 — antes de gravar, quando o Streaming emulado foi pedido
+        // mas a rota não o admite, avisa que o streaming direto roda e o texto
+        // pode faltar. A rota salva não é alterada.
+        if (!skipEmulatedWarning && LocalAsrCatalog.isWhisper(modelId) &&
+            LocalAsrCatalog.runtimeEnabled(packageName)
+        ) {
+            val model = LocalAsrCatalog.whisperModelFor(modelId)
+            val warn = model?.let { m ->
+                val facts = runCatching {
+                    WhisperLocalRouteFacts.collect(applicationContext, m)
+                }.getOrNull()
+                val route = facts?.let { f ->
+                    when (val c = WhisperSelectorPolicy.choice(
+                        m, f, LocalAsrSettings.whisperRouteId(m),
+                    )) {
+                        is WhisperSelectorPolicy.RouteChoice.Ready -> c.route
+                        else -> null
+                    }
+                }
+                val admission = PreviewBlockRouteAdmission.decide(m.previewModel, route)
+                val decision = StreamingEmuladoDecision.decidir(
+                    LocalAsrSettings.whisperEmulatedStored(), m.previewModel.label, admission,
+                )
+                StreamingEmuladoHelp.directModeWarning(decision)
+            }
+            if (warn != null) {
+                AlertDialog.Builder(this)
+                    .setTitle("Streaming direto")
+                    .setMessage(warn)
+                    .setPositiveButton("Continuar") { _, _ ->
+                        startLocalLiveMicTranscription(modelId, skipEmulatedWarning = true)
+                    }
+                    .setNegativeButton("Cancelar", null)
+                    .show()
+                return
+            }
+        }
         // Enquanto conclui (T1 recebido, T2 pendente), não aceita gravação nova.
         if (liveFinalizing || localLiveLoading || localLiveSession != null) return
         if (replayPcm == null && ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
