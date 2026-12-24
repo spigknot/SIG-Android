@@ -47,6 +47,8 @@ sealed class LiveChunkResult {
         val segments: List<LiveSegmentTime> = emptyList(),
         /** ASW5E §2.1 — telemetria do backend desta janela (quando houver). */
         val telemetry: LiveDecodeTelemetry? = null,
+        /** Trecho refeito na CPU por limite do modelo (motivo, sem texto). */
+        val replay: String? = null,
     ) : LiveChunkResult()
 
     /** Silêncio LEGÍTIMO: no_speech do nativo ou portão de energia (R7: só

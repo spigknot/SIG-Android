@@ -52,6 +52,8 @@ class WhisperOrtTranscriptionProducer(
         /** R02/Frente B — parcial intra-decode do gerador (throttle ~200 ms).
          * `null` = sem streaming (arquivo e callers legados, sem custo extra). */
         val onPartialText: ((String) -> Unit)? = null,
+        /** INT-2C §2.8 — progresso percentual (0..100) do áudio processado. */
+        val onProgress: ((Int) -> Unit)? = null,
         /** Rota pedida na admissão (`htp`/`cpu`) — a fábrica do cache decide o backend. */
         val rota: String = WhisperOrtHtpAdmissao.ROTA_CPU,
         /**
@@ -324,7 +326,7 @@ class WhisperOrtTranscriptionProducer(
                 )
                 val inicioInferencia = clock()
                 val filaMs = maxOf(0L, (inicioInferencia - inicioFila) / 1_000_000L)
-                val transcript = transcriber.transcribe(lease.backend, request.pcm, request.isCancelled, request.onPartialText)
+                val transcript = transcriber.transcribe(lease.backend, request.pcm, request.isCancelled, request.onPartialText, request.onProgress)
                 val inferMs = maxOf(0L, (clock() - inicioInferencia) / 1_000_000L)
                 val efetiva = lease.backend.rota
                 if (WhisperOrtHtpAdmissao.isHtp(efetiva) && zerarFalhasPermitido(transcript, request)) {

@@ -604,6 +604,8 @@ data class PreviewBlockDecode(
     val route: String? = null,
     /** INT-2B §2.7 — a falha veio da rota NPU e não pode virar CPU em silêncio. */
     val origemHtp: Boolean = false,
+    /** Trecho refeito na CPU por limite do modelo (motivo, sem texto). */
+    val replay: String? = null,
 )
 
 /** Classificação do desfecho de um bloco; `IO_FAILED` é o único retentável. */

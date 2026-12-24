@@ -146,6 +146,8 @@ class WhisperLiveController(
         open fun onT2(terminal: WhisperLiveTerminal) {}
         /** INT-2B §2.7 — falha imediata da rota (NPU) num trecho. */
         open fun onRouteFailure(route: String, reason: String) {}
+        /** Aviso distinto de falha: trecho refeito na CPU por limite do modelo. */
+        open fun onRouteNotice(route: String, reason: String) {}
     }
 
     private val startedAt = jobStartedAtMs
@@ -194,6 +196,12 @@ class WhisperLiveController(
     private var captureThread: Thread? = null
     private var blockDecoderError: String? = null
     private val emittedBlocks = HashSet<Int>()
+    /** Avisos de trecho refeito na CPU (sem texto); distintos das falhas de rota. */
+    private val routeNotices = java.util.concurrent.CopyOnWriteArrayList<String>()
+    private fun avisoDeReplay(rota: String, trecho: String, motivo: String) {
+        val aviso = "trecho $trecho refeito na CPU: $motivo"
+        if (routeNotices.add(aviso)) hooks.onRouteNotice(rota, aviso)
+    }
     /** INT-2A §2.4 — Parar pedido antes de a sessão existir; aplicado ao nascer. */
     @Volatile private var pendingStopAtMs: Long = -1L
 
@@ -268,14 +276,14 @@ class WhisperLiveController(
             val estado = runCatching {
                 pb.terminal(end, stopPending = pendingConclusion || stopRequested)
             }.getOrNull() ?: JobTerminalState.PARTIAL
-            return outcomeOf(estado, texto, pendingConclusion)
+            return outcomeOf(estado, texto, pendingConclusion, routeNotices.joinToString("; "))
         }
         // INT-2B §2.2 — no streaming direto o texto que já está na tela precisa
         // voltar no Parar; `finalText` só é preenchido no fim da sessão.
         val texto = runCatching { session?.displayText() }.getOrNull().orEmpty()
             .ifBlank { finalText }
         val estado = t1?.terminal ?: JobTerminalState.PARTIAL
-        return outcomeOf(estado, texto, pendingConclusion)
+        return outcomeOf(estado, texto, pendingConclusion, routeNotices.joinToString("; "))
     }
 
     /** Executa a sessão inteira (captura, blocos, T1 e conclusão/T2). */
@@ -724,7 +732,7 @@ class WhisperLiveController(
             val capturaMs = sessao.capturedSamples() * 1000L / 16_000L
             val t1Terminal = WhisperLiveTerminal(
                 terminal = terminal,
-                outcome = outcomeOf(terminal, textoFinal, previewBlocksConclusaoPendente),
+                outcome = outcomeOf(terminal, textoFinal, previewBlocksConclusaoPendente, routeNotices.joinToString("; ")),
                 finalText = textoFinal,
                 pendingConclusion = previewBlocksConclusaoPendente,
                 capturedSamples = sessao.capturedSamples(),
@@ -773,7 +781,7 @@ class WhisperLiveController(
                 }
                 val t2Terminal = WhisperLiveTerminal(
                     terminal = terminalReal,
-                    outcome = outcomeOf(terminalReal, textoReal, pendingConclusion = false),
+                    outcome = outcomeOf(terminalReal, textoReal, pendingConclusion = false, message = routeNotices.joinToString("; ")),
                     finalText = textoReal,
                     pendingConclusion = false,
                     capturedSamples = sessao.capturedSamples(),
@@ -836,12 +844,16 @@ class WhisperLiveController(
         terminal: JobTerminalState,
         text: String,
         pendingConclusion: Boolean = false,
-    ): TranscriptionOutcome = when (terminal) {
-        JobTerminalState.SUCCESS -> TranscriptionOutcome.success(text, pendingConclusion)
-        JobTerminalState.PARTIAL -> TranscriptionOutcome.partial(text, pendingConclusion)
-        JobTerminalState.NO_SPEECH -> TranscriptionOutcome.noSpeech(pendingConclusion)
-        JobTerminalState.CANCELLED -> TranscriptionOutcome.cancelled()
-        JobTerminalState.ERROR -> TranscriptionOutcome.failure("terminal", "erro no terminal")
+        message: String = "",
+    ): TranscriptionOutcome {
+        val base = when (terminal) {
+            JobTerminalState.SUCCESS -> TranscriptionOutcome.success(text, pendingConclusion)
+            JobTerminalState.PARTIAL -> TranscriptionOutcome.partial(text, pendingConclusion)
+            JobTerminalState.NO_SPEECH -> TranscriptionOutcome.noSpeech(pendingConclusion)
+            JobTerminalState.CANCELLED -> TranscriptionOutcome.cancelled()
+            JobTerminalState.ERROR -> TranscriptionOutcome.failure("terminal", "erro no terminal")
+        }
+        return if (message.isBlank()) base else base.copy(message = message)
     }
 
     private fun decodeWindow(
@@ -896,6 +908,9 @@ class WhisperLiveController(
         }
         return when (result) {
             is LiveChunkResult.Success -> {
+                result.replay?.let { motivo ->
+                    avisoDeReplay(rotaDecode, "janela ${wsSample / 16}-${weSample / 16} ms", motivo)
+                }
                 val words = result.text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
                 br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode(
                     words = words,
@@ -967,7 +982,10 @@ class WhisperLiveController(
                 route = blockRoute,
             )
         }
-        return decodeBlockPcm(pcm, block.index, decoder, blockRoute, forceRoute = false, t0 = t0)
+        return decodeBlockPcm(
+            pcm, block.index, decoder, blockRoute, forceRoute = false, t0 = t0,
+            fromSample = fromSample, toSample = toSample,
+        )
     }
 
     /**
@@ -991,7 +1009,10 @@ class WhisperLiveController(
                 error = "PCM da sessão indisponível [$fromSample,$toSample)",
                 route = "wav-sessao",
             )
-        return decodeBlockPcm(pcm, block.index, decoder, decoder.conclusionRoute, forceRoute = true, t0 = t0)
+        return decodeBlockPcm(
+            pcm, block.index, decoder, decoder.conclusionRoute, forceRoute = true, t0 = t0,
+            fromSample = fromSample, toSample = toSample,
+        )
     }
 
     private fun decodeBlockPcm(
@@ -1001,6 +1022,8 @@ class WhisperLiveController(
         route: String,
         forceRoute: Boolean,
         t0: Long,
+        fromSample: Long,
+        toSample: Long,
     ): PreviewBlockDecode {
         return try {
             val r = decoder.decodeBlock(pcm, blockIndex) {
@@ -1008,6 +1031,9 @@ class WhisperLiveController(
             }
             if (r.kind == PreviewBlockDecodeKind.FAILED && r.origemHtp) {
                 hooks.onRouteFailure(route, r.error ?: "falha da rota")
+            }
+            r.replay?.let { motivo ->
+                avisoDeReplay(route, "bloco $blockIndex (${fromSample / 16}-${toSample / 16} ms)", motivo)
             }
             val s = (clockMs() - t0) / 1000.0
             when {
@@ -1197,6 +1223,7 @@ class WhisperLiveController(
                 "\"decode_failed_samples\":${sessao.decodeFailedSamples()}," +
                 "\"uncovered_samples\":${sessao.uncoveredSamples()}," +
                 "\"preemptions\":${sessao.preemptionCount()}," +
+                "\"avisos_rota\":${routeNotices.joinToString(",", "[", "]") { "\"${jsonEscape(it)}\"" }}," +
                 "\"decode_failure_log\":${sessao.decodeFailures().joinToString(",", "[", "]") { it.toJson().toString() }}"
         )
         hooks.onTerminalSummary(sessao, t1Terminal)

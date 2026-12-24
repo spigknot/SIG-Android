@@ -1,6 +1,7 @@
 package br.gov.sp.pcsp.launcher
 
 import android.content.Context
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockFilterVadGate
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
 import org.json.JSONObject
 import java.io.File
@@ -13,6 +14,33 @@ data class WhisperOfflineChunkDecision(
     val index: Int,
     val route: String,
     val replay: String? = null,
+)
+
+/** Tempos de um segmento do `whisper.cpp` guardados no relatório (sem texto). */
+data class WhisperOfflineSegment(
+    val index: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val chars: Int,
+)
+
+/** Lacuna/segmento suspeito detectado no `whisper.cpp` (sem texto). */
+data class WhisperOfflineGap(
+    val startMs: Long,
+    val endMs: Long,
+    val kind: String,
+    val gate: String = "",
+    val redone: Boolean = false,
+    val stillEmpty: Boolean = false,
+)
+
+/** Trecho refeito na mesma rota (sem texto). */
+data class WhisperOfflineRedo(
+    val startMs: Long,
+    val endMs: Long,
+    val gate: String,
+    val chars: Int,
+    val outcome: String,
 )
 
 /**
@@ -28,6 +56,16 @@ data class WhisperOfflineReport(
     val forcedCuts: Int,
     val capacityNotes: List<String>,
     val elapsedMs: Long,
+    /** Tempos dos segmentos (sem texto), usado pelo laboratório. */
+    val segments: List<WhisperOfflineSegment> = emptyList(),
+    /** Lacunas e segmentos suspeitos do `whisper.cpp` (sem texto). */
+    val gaps: List<WhisperOfflineGap> = emptyList(),
+    /** Trechos refeitos na mesma rota (sem texto). */
+    val redone: List<WhisperOfflineRedo> = emptyList(),
+    /** `true` se algum texto parcial emitido deixou de crescer. */
+    val partialShrank: Boolean = false,
+    /** Notas dos cortes de bloco (pausa/mais silencioso), sem texto. */
+    val cutNotes: List<String> = emptyList(),
 )
 
 internal sealed class WhisperOfflineChunk {
@@ -37,6 +75,10 @@ internal sealed class WhisperOfflineChunk {
         val replay: String? = null,
         val partial: Boolean = false,
         val noSpeech: Boolean = false,
+        /** Amostras processadas a partir do início do bloco (null = bloco inteiro). */
+        val coveredSamples: Int? = null,
+        /** Motivo do parcial (sem texto). */
+        val partialReason: String? = null,
     ) : WhisperOfflineChunk()
 
     data class Failure(
@@ -47,6 +89,13 @@ internal sealed class WhisperOfflineChunk {
 
     data class Cancelled(val reason: String = "") : WhisperOfflineChunk()
 }
+
+/** Diagnóstico do motor (tempos sem texto) preenchido pelo backend. */
+data class WhisperOfflineDiagnostics(
+    val segments: List<WhisperOfflineSegment> = emptyList(),
+    val gaps: List<WhisperOfflineGap> = emptyList(),
+    val redone: List<WhisperOfflineRedo> = emptyList(),
+)
 
 /** Fronteira de motor do arquivo (ORT ou whisper.cpp), testável por fake. */
 internal interface WhisperOfflineBackend {
@@ -60,6 +109,18 @@ internal interface WhisperOfflineBackend {
     ): WhisperOfflineChunk
 
     /**
+     * Variante com progresso percentual (0..100) do bloco em andamento.
+     * O default preserva os backends/fakes que só implementam a variante de 3
+     * argumentos.
+     */
+    fun transcribeChunk(
+        pcm: FloatArray,
+        cancel: () -> Boolean,
+        onPartialText: (String) -> Unit,
+        onProgress: (Int) -> Unit,
+    ): WhisperOfflineChunk = transcribeChunk(pcm, cancel, onPartialText)
+
+    /**
      * Caminho de arquivo inteiro para motores que aceitam o WAV diretamente
      * (whisper.cpp). `null` = o motor quer o laço de blocos (ORT).
      */
@@ -70,6 +131,9 @@ internal interface WhisperOfflineBackend {
         progress: (Int) -> Unit,
         onPartialText: (String) -> Unit,
     ): TranscriptionOutcome? = null
+
+    /** Tempos/diagnóstico sem texto (laboratório); `null` quando não aplicável. */
+    fun diagnostics(): WhisperOfflineDiagnostics? = null
 
     fun close()
 }
@@ -123,71 +187,106 @@ class WhisperOfflineEngine internal constructor(
         val accumulated = StringBuilder()
         var firstNotified = false
         var lastEmitted = ""
-        fun emit(text: String) {
+        var partialShrank = false
+        fun emit(text: String, committed: Boolean = false) {
             val t = text.trim()
-            if (t.isNotEmpty() && !firstNotified) {
+            if (t.isEmpty()) return
+            if (!firstNotified) {
                 firstNotified = true
                 onFirstText()
             }
-            if (t.isNotEmpty() && t != lastEmitted) {
-                lastEmitted = t
-                onPartialText(t)
+            if (t == lastEmitted) return
+            // INT-2C §2.4 — o texto da tela só cresce: parcial estritamente
+            // menor que não continua o anterior não retrocede a tela; o texto
+            // comprometido (fim do bloco/nativo) substitui a hipótese parcial.
+            if (lastEmitted.isNotEmpty() && !t.startsWith(lastEmitted)) {
+                partialShrank = true
+                if (!committed && t.length < lastEmitted.length) return
+            }
+            lastEmitted = t
+            onPartialText(t)
+        }
+        val decisions = ArrayList<WhisperOfflineChunkDecision>()
+        val capacityNotes = ArrayList<String>()
+        val cutNotes = ArrayList<String>()
+        var forcedCuts = 0
+        var lastProgress = -1
+        fun emitProgress(p: Int) {
+            val v = p.coerceIn(0, 100)
+            if (v > lastProgress) {
+                lastProgress = v
+                runCatching { progress(v) }
             }
         }
+        fun publishReport(elapsed: Long) {
+            val d = runCatching { backend.diagnostics() }.getOrNull()
+            lastReport = WhisperOfflineReport(
+                modelId = modelId, routeId = route.id, language = language, params = backend.params,
+                chunks = decisions.toList(), forcedCuts = forcedCuts,
+                capacityNotes = capacityNotes.toList(), elapsedMs = elapsed,
+                segments = d?.segments ?: emptyList(),
+                gaps = d?.gaps ?: emptyList(),
+                redone = d?.redone ?: emptyList(),
+                partialShrank = partialShrank,
+                cutNotes = cutNotes.toList(),
+            )
+        }
+        emitProgress(0)
 
         // whisper.cpp aceita o WAV inteiro e preserva o texto da página atual.
         val native = try {
-            backend.transcribeFile(source, info, cancel, progress) { emit(it) }
+            backend.transcribeFile(source, info, cancel, { pct -> emitProgress(pct) }) { emit(it) }
         } catch (t: Throwable) {
-            lastReport = WhisperOfflineReport(
-                modelId, route.id, language, backend.params,
-                emptyList(), 0, emptyList(), clockMs() - started,
-            )
+            publishReport(clockMs() - started)
             return TranscriptionOutcome.failure(
                 "transcricao", t.message ?: t.javaClass.simpleName,
             )
         }
         if (native != null) {
-            // Backend que só devolve texto final (sem callback de segmento) não
-            // pode pular onFirstText/onPartialText do contrato.
-            if (!firstNotified && native.text.isNotBlank()) emit(native.text)
-            lastReport = WhisperOfflineReport(
-                modelId, route.id, language, backend.params,
-                listOf(WhisperOfflineChunkDecision(1, backend.routeLabel)),
-                0, emptyList(), clockMs() - started,
-            )
+            if (!firstNotified && native.text.isNotBlank()) emit(native.text, committed = true)
+            emitProgress(100)
+            decisions += WhisperOfflineChunkDecision(1, backend.routeLabel)
+            publishReport(clockMs() - started)
             return native
         }
 
         var start = 0L
         var chunks = 0
-        var forcedCuts = 0
         var allNoSpeech = true
-        val decisions = ArrayList<WhisperOfflineChunkDecision>()
-        val capacityNotes = ArrayList<String>()
         val total = info.samples
+        val partialNotes = ArrayList<String>()
+        var hadPartial = false
         try {
-            progress(0)
             while (start < total) {
                 if (cancel()) return TranscriptionOutcome.cancelled()
                 val readCount = minOf(maxChunkSamples.toLong(), total - start).toInt()
                 val pcm = WhisperPcm16Wav.readSamples(source, info, start, readCount)
                 var cut = readCount
                 if (readCount.toLong() == maxChunkSamples.toLong() && start + readCount < total) {
-                    val boundary = lastSilenceBoundary(pcm)
-                    if (boundary != null) {
-                        cut = boundary
+                    if (readCount >= MIN_SPLIT_SAMPLES) {
+                        val decisao = WhisperSilenceCut.decide(pcm)
+                        if (decisao != null) {
+                            cut = decisao.boundary.coerceIn(1, readCount)
+                            cutNotes += "${chunks + 1}: ${decisao.note}"
+                            if (decisao.kind != WhisperSilenceCut.Kind.PAUSA) forcedCuts++
+                        } else {
+                            forcedCuts++
+                            cutNotes += "${chunks + 1}: sem pausa nem ponto silencioso; corte no limite"
+                        }
                     } else {
                         forcedCuts++
+                        cutNotes += "${chunks + 1}: bloco curto (${readCount / 16_000} s); corte no limite"
                     }
                 }
                 val chunk = if (cut == readCount) pcm else pcm.copyOf(cut)
                 chunks++
-                var partialChunk = ""
-                val result = backend.transcribeChunk(chunk, cancel) { partial ->
-                    partialChunk = partial
-                    val combined = joinText(accumulated.toString(), partial)
+                val baseBefore = accumulated.toString()
+                val result = backend.transcribeChunk(chunk, cancel, { partial ->
+                    val combined = joinText(baseBefore, partial)
                     if (combined.isNotEmpty()) emit(combined)
+                }) { pct ->
+                    val at = start + (cut.toLong() * pct.coerceIn(0, 100) / 100L)
+                    emitProgress((at * 100L / total.coerceAtLeast(1L)).toInt())
                 }
                 when (result) {
                     is WhisperOfflineChunk.Cancelled -> return TranscriptionOutcome.cancelled()
@@ -206,9 +305,7 @@ class WhisperOfflineEngine internal constructor(
                         }
                     }
                     is WhisperOfflineChunk.Text -> {
-                        if (result.noSpeech || result.text.isBlank()) {
-                            // trecho sem fala não altera o texto acumulado
-                        } else {
+                        if (!(result.noSpeech || result.text.isBlank())) {
                             allNoSpeech = false
                             if (accumulated.isNotEmpty()) accumulated.append(' ')
                             accumulated.append(result.text.trim())
@@ -217,25 +314,28 @@ class WhisperOfflineEngine internal constructor(
                             capacityNotes += "trecho $chunks: $motivo"
                         }
                         decisions += WhisperOfflineChunkDecision(chunks, result.route, result.replay)
-                        emit(accumulated.toString())
+                        var advance = cut
                         if (result.partial) {
-                            val base = accumulated.toString()
-                            val message = buildString {
-                                append("parcial na rota ").append(result.route)
-                                if (capacityNotes.isNotEmpty()) {
-                                    append("; ").append(capacityNotes.joinToString("; "))
-                                }
-                            }
-                            return if (base.isNotBlank()) {
-                                TranscriptionOutcome.partial(base).copy(message = message)
+                            hadPartial = true
+                            val covered = (result.coveredSamples ?: cut).coerceIn(0, cut)
+                            val motivo = result.partialReason?.takeIf { it.isNotBlank() } ?: "resultado parcial"
+                            if (covered < cut) {
+                                val proxima = WhisperSilenceCut.nextPauseEnd(chunk, covered) ?: cut
+                                val resume = if (proxima in (covered + 1)..cut) proxima else cut
+                                advance = resume
+                                val iniMs = (start + covered) * 1000L / 16_000L
+                                val fimMs = (start + resume) * 1000L / 16_000L
+                                partialNotes += "trecho $chunks parcial na rota ${result.route} " +
+                                    "($motivo; sem transcrição $iniMs-$fimMs ms)"
                             } else {
-                                TranscriptionOutcome.failure("transcricao", message)
+                                partialNotes += "trecho $chunks parcial na rota ${result.route} ($motivo)"
                             }
                         }
+                        emit(accumulated.toString(), committed = true)
+                        start += advance
+                        emitProgress((start * 100L / total.coerceAtLeast(1L)).toInt())
                     }
                 }
-                start += cut
-                progress(chunks)
             }
         } catch (t: Throwable) {
             val base = accumulated.toString()
@@ -246,14 +346,19 @@ class WhisperOfflineEngine internal constructor(
                 TranscriptionOutcome.failure("transcricao", message)
             }
         } finally {
-            lastReport = WhisperOfflineReport(
-                modelId, route.id, language, backend.params, decisions.toList(),
-                forcedCuts, capacityNotes.toList(), clockMs() - started,
-            )
+            publishReport(clockMs() - started)
         }
 
         if (cancel()) return TranscriptionOutcome.cancelled()
+        emitProgress(100)
         val finalText = accumulated.toString().trim()
+        if (hadPartial) {
+            val msg = buildString {
+                append(partialNotes.joinToString("; "))
+                if (capacityNotes.isNotEmpty()) append("; ").append(capacityNotes.joinToString("; "))
+            }
+            return TranscriptionOutcome.partial(finalText).copy(message = msg)
+        }
         val message = capacityNotes.joinToString("; ")
         return when {
             finalText.isNotEmpty() -> TranscriptionOutcome.success(finalText).copy(message = message)
@@ -273,32 +378,139 @@ class WhisperOfflineEngine internal constructor(
     companion object {
         /** 20 min de PCM 16 kHz — mesmo teto que a rota ORT recusava (MAX_AMOSTRAS). */
         const val DEFAULT_MAX_CHUNK_SAMPLES: Int = 20 * 60 * 16_000
-        private const val FRAME_SAMPLES = 480
-        private const val SILENCE_PEAK = 0.01f
-        private const val MIN_SPLIT_SAMPLES = 60 * 16_000
+        /** Blocos menores que 30 s não são fatiados (produção usa 20 min). */
+        private const val MIN_SPLIT_SAMPLES = 30 * 16_000
 
         private fun joinText(a: String, b: String): String =
             listOf(a.trim(), b.trim()).filter { it.isNotEmpty() }.joinToString(" ")
 
-        /**
-         * Fim do último quadro silencioso do bloco (>= 1 min), ou `null` se não
-         * houver silêncio aproveitável. O corte não descarta nem repete amostra:
-         * é o índice exato onde o próximo bloco começa.
-         */
-        internal fun lastSilenceBoundary(pcm: FloatArray): Int? {
-            var offset = 0
-            var last: Int? = null
-            while (offset + FRAME_SAMPLES <= pcm.size) {
-                var peak = 0f
-                for (i in offset until offset + FRAME_SAMPLES) {
-                    val v = kotlin.math.abs(pcm[i])
-                    if (v > peak) peak = v
-                }
-                if (peak <= SILENCE_PEAK) last = offset + FRAME_SAMPLES
-                offset += FRAME_SAMPLES
+        /** Compat: limite do corte escolhido pelo motor (pausa ou mais silencioso). */
+        internal fun lastSilenceBoundary(pcm: FloatArray): Int? =
+            WhisperSilenceCut.decide(pcm)?.boundary?.takeIf { it in 1 until pcm.size }
+    }
+}
+
+/**
+ * INT-2C §2.6 — corte de bloco de 20 min por energia RELATIVA (sem limite
+ * fixo de volume): procura a pausa mais silenciosa de pelo menos 300 ms nos
+ * últimos 2 min do bloco; sem pausa, usa o ponto mais silencioso e registra.
+ *
+ * A pausa é um trecho de quadros quietos (>= 300 ms) separado por Otsu
+ * (limiar entre o piso e a fala, calculado do próprio trecho). O corte é o fim
+ * da pausa: o áudio não é descartado nem repetido.
+ */
+internal object WhisperSilenceCut {
+    enum class Kind { PAUSA, MAIS_SILENCIOSO }
+    data class Decision(val boundary: Int, val kind: Kind, val note: String)
+
+    private const val FRAME = 320
+    private const val MIN_PAUSE_FRAMES = 15 // 300 ms
+    private const val SEARCH_FRAMES = 120 * 50 // últimos 2 min
+
+    private fun frameDbs(pcm: FloatArray, fromFrame: Int, toFrame: Int): DoubleArray {
+        val n = (toFrame - fromFrame).coerceAtLeast(0)
+        val out = DoubleArray(n)
+        for (j in 0 until n) {
+            val off = (fromFrame + j) * FRAME
+            var sum = 0.0
+            for (i in 0 until FRAME) {
+                val v = pcm[off + i].toDouble()
+                sum += v * v
             }
-            return last?.takeIf { it >= MIN_SPLIT_SAMPLES && it < pcm.size }
+            val rms = kotlin.math.sqrt(sum / FRAME)
+            out[j] = if (rms <= 0.0) -90.0 else 20.0 * kotlin.math.log10(rms)
         }
+        return out
+    }
+
+    /**
+     * Limiar adaptativo de quadro quieto (sem volume fixo): o piso e a fala
+     * vêm do próprio trecho — `min(p10+8 dB, p90-6 dB)`. Com pausas raras
+     * (p10 ainda é fala) o segundo termo manda; com pausas frequentes (p10 é
+     * o piso) o primeiro manda, como na regra ao vivo.
+     */
+    private fun limiar(dbs: DoubleArray): Double {
+        if (dbs.isEmpty()) return -90.0
+        val sorted = dbs.copyOf()
+        java.util.Arrays.sort(sorted)
+        val p10 = sorted[((sorted.size - 1) * 0.10).toInt()]
+        val p90 = sorted[((sorted.size - 1) * 0.90).toInt()]
+        return minOf(p10 + 8.0, p90 - 6.0)
+    }
+
+    private fun runs(quiet: BooleanArray, minLen: Int): List<IntArray> {
+        val out = ArrayList<IntArray>()
+        var start = -1
+        for (i in quiet.indices) {
+            if (quiet[i]) {
+                if (start < 0) start = i
+            } else if (start >= 0) {
+                if (i - start >= minLen) out += intArrayOf(start, i)
+                start = -1
+            }
+        }
+        if (start >= 0 && quiet.size - start >= minLen) out += intArrayOf(start, quiet.size)
+        return out
+    }
+
+    fun decide(pcm: FloatArray): Decision? {
+        val endFrame = pcm.size / FRAME
+        if (endFrame <= 0) return null
+        val startFrame = maxOf(0, endFrame - SEARCH_FRAMES)
+        val dbs = frameDbs(pcm, startFrame, endFrame)
+        val thr = limiar(dbs)
+        val quiet = BooleanArray(dbs.size) { dbs[it] <= thr }
+        val pausas = runs(quiet, MIN_PAUSE_FRAMES)
+        if (pausas.isNotEmpty()) {
+            var best = pausas[0]
+            var bestMean = Double.MAX_VALUE
+            for (r in pausas) {
+                var sum = 0.0
+                for (i in r[0] until r[1]) sum += dbs[i]
+                val mean = sum / (r[1] - r[0])
+                if (mean < bestMean - 1e-9 || (kotlin.math.abs(mean - bestMean) <= 1e-9 && r[1] > best[1])) {
+                    best = r; bestMean = mean
+                }
+            }
+            val iniS = (startFrame + best[0]) * FRAME / 16_000.0
+            val fimS = (startFrame + best[1]) * FRAME / 16_000.0
+            val boundary = ((startFrame + best[1]) * FRAME).coerceIn(1, pcm.size)
+            val note = String.format(
+                java.util.Locale.ROOT,
+                "pausa de %d ms em %.1f-%.1f s (dB medio %.1f, limiar %.1f)",
+                (best[1] - best[0]) * 20, iniS, fimS, bestMean, thr,
+            )
+            return Decision(boundary, Kind.PAUSA, note)
+        }
+        var idx = 0
+        for (i in 1 until dbs.size) if (dbs[i] <= dbs[idx]) idx = i
+        val frameAbs = startFrame + idx
+        var boundary = frameAbs * FRAME
+        if (boundary <= 0 || boundary >= pcm.size) boundary = (frameAbs + 1) * FRAME
+        boundary = boundary.coerceIn(1, pcm.size)
+        val note = String.format(
+            java.util.Locale.ROOT,
+            "ponto mais silencioso em %.2f s (dB %.1f, limiar %.1f; sem pausa >=300 ms)",
+            frameAbs * FRAME / 16_000.0, dbs[idx], thr,
+        )
+        return Decision(boundary, Kind.MAIS_SILENCIOSO, note)
+    }
+
+    /** Fim da próxima pausa (>=300 ms) depois de [fromSample], ou `null`. */
+    fun nextPauseEnd(pcm: FloatArray, fromSample: Int): Int? {
+        val endFrame = pcm.size / FRAME
+        if (endFrame <= 0) return null
+        // A retomada procura a pausa imediatamente depois do ponto em que a
+        // transcrição parou — não só nos últimos 2 min do bloco.
+        val startFrame = (fromSample / FRAME).coerceIn(0, endFrame - 1)
+        val dbs = frameDbs(pcm, startFrame, endFrame)
+        val thr = limiar(dbs)
+        val quiet = BooleanArray(dbs.size) { dbs[it] <= thr }
+        for (r in runs(quiet, MIN_PAUSE_FRAMES)) {
+            val endSample = (startFrame + r[1]) * FRAME
+            if (endSample > fromSample) return endSample.coerceAtMost(pcm.size)
+        }
+        return null
     }
 }
 
@@ -363,6 +575,18 @@ object WhisperOfflineEngines {
             return Open.Refused("abertura cancelada depois da carga do ggml")
         }
         return try {
+            // INT-2C §2.5 — a porta de fala dos trechos suspeitos é a MESMA do
+            // ao vivo (Silero via filterVad); ausência vira falha = trata como fala.
+            val speechGate = runCatching {
+                val silero = NativeDependencyManager.sileroModelFile(app)
+                PreviewBlockFilterVadGate(
+                    modelPath = { silero.takeIf { it.isFile && it.length() > 100_000L }?.absolutePath },
+                    filterVad = { input, output, modelPath, mode, level ->
+                        WhisperNative.filterVad(input, output, modelPath, mode, level)
+                    },
+                    tempDir = File(app.cacheDir, "whisper-offline-porta").also { it.mkdirs() },
+                )
+            }.getOrNull()
             Open.Ready(
                 WhisperOfflineEngine(
                     modelId = model.offlineId,
@@ -371,6 +595,7 @@ object WhisperOfflineEngines {
                     backend = CppOfflineBackend(
                         generation, language, app.cacheDir,
                         controller = WhisperProductNative.controller,
+                        speechGate = speechGate,
                     ),
                 )
             )
@@ -518,6 +743,13 @@ internal class OrtOfflineBackend(
         pcm: FloatArray,
         cancel: () -> Boolean,
         onPartialText: (String) -> Unit,
+    ): WhisperOfflineChunk = transcribeChunk(pcm, cancel, onPartialText) {}
+
+    override fun transcribeChunk(
+        pcm: FloatArray,
+        cancel: () -> Boolean,
+        onPartialText: (String) -> Unit,
+        onProgress: (Int) -> Unit,
     ): WhisperOfflineChunk {
         val request = WhisperOrtTranscriptionProducer.Request(
             jobId = jobId,
@@ -527,6 +759,7 @@ internal class OrtOfflineBackend(
             threads = threads,
             isCancelled = cancel,
             onPartialText = onPartialText,
+            onProgress = onProgress,
             rota = rota,
             identidadeNpu = identity,
             snapshotNpu = snapshot,
@@ -543,12 +776,24 @@ internal class OrtOfflineBackend(
                         t.error ?: "transcriber devolveu ERROR sem detalhe",
                         phase = "transcricao",
                     )
-                    WhisperOrtOutcome.PARTIAL -> WhisperOfflineChunk.Text(
-                        text = t.text,
-                        route = r.rotaEfetiva,
-                        replay = r.replay,
-                        partial = true,
-                    )
+                    WhisperOrtOutcome.PARTIAL -> {
+                        val cobertas = t.windows.lastOrNull()?.let {
+                            it.window.offsetSamples + it.window.usableSamples
+                        }
+                        val motivo = t.error ?: t.loopMotivo ?: when (t.stop) {
+                            WhisperOrtStopReason.MAX_TOKENS -> "limite de tokens"
+                            WhisperOrtStopReason.LOOP_ABORTED -> "loop repetido"
+                            else -> "resultado parcial"
+                        }
+                        WhisperOfflineChunk.Text(
+                            text = t.text,
+                            route = r.rotaEfetiva,
+                            replay = r.replay,
+                            partial = true,
+                            coveredSamples = cobertas,
+                            partialReason = motivo,
+                        )
+                    }
                     WhisperOrtOutcome.NO_SPEECH, WhisperOrtOutcome.NO_AUDIO -> WhisperOfflineChunk.Text(
                         text = "",
                         route = r.rotaEfetiva,
@@ -610,6 +855,10 @@ internal class CppOfflineBackend(
     private val language: String,
     private val workDir: File,
     private val controller: WhisperSessionController,
+    /** Porta de fala (Silero) para os trechos suspeitos; null = falha tratada como fala. */
+    private val speechGate: br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechGate? = null,
+    /** Injetável nos testes JVM; produção cancela no nativo. */
+    private val cancelNative: (Long) -> Unit = { WhisperProductNative.cancel(it) },
 ) : WhisperOfflineBackend {
 
     override val routeLabel: String = "cpp"
@@ -625,6 +874,11 @@ internal class CppOfflineBackend(
         "language" to language,
     )
 
+    @Volatile
+    private var lastDiagnostics: WhisperOfflineDiagnostics? = null
+
+    override fun diagnostics(): WhisperOfflineDiagnostics? = lastDiagnostics
+
     override fun transcribeChunk(
         pcm: FloatArray,
         cancel: () -> Boolean,
@@ -634,14 +888,13 @@ internal class CppOfflineBackend(
         phase = "transcricao",
     )
 
-    override fun transcribeFile(
-        file: File,
-        info: WhisperPcm16Wav.Info,
+    /** Executa UMA transcrição nativa com o cancelamento cooperativo ligado. */
+    private fun executar(
+        wav: File,
         cancel: () -> Boolean,
-        progress: (Int) -> Unit,
-        onPartialText: (String) -> Unit,
-    ): TranscriptionOutcome {
-        if (cancel()) return TranscriptionOutcome.cancelled()
+        callback: WhisperNative.Callback,
+        gen: Long = generation,
+    ): Pair<String, String> {
         val running = AtomicBoolean(true)
         val watcher = Thread({
             while (running.get() && !cancel()) {
@@ -653,32 +906,16 @@ internal class CppOfflineBackend(
                 }
             }
             if (running.get() && cancel()) {
-                WhisperProductNative.cancel(generation)
+                cancelNative(generation)
             }
         }, "whisper-offline-cancel").apply {
             isDaemon = true
             start()
         }
-        val accumulated = StringBuilder()
-        val callback = object : WhisperNative.Callback {
-            override fun onSegment(text: String, startMs: Long, endMs: Long) {
-                val t = text.trim()
-                if (t.isEmpty()) return
-                if (accumulated.isNotEmpty()) accumulated.append(' ')
-                accumulated.append(t)
-                onPartialText(accumulated.toString())
-            }
-
-            override fun onProgress(progresso: Int) {
-                progress(progresso)
-            }
-
-            override fun onNativeLog(line: String) {}
-        }
         return try {
-            val (raw, status) = controller.transcribeAndStatus(
-                generation,
-                file.absolutePath,
+            controller.transcribeAndStatus(
+                gen,
+                wav.absolutePath,
                 language,
                 beamSize = 5,
                 bestOf = 5,
@@ -687,18 +924,6 @@ internal class CppOfflineBackend(
                 vadModelPath = "",
                 callback = callback,
             )
-            if (cancel()) return TranscriptionOutcome.cancelled()
-            when (val parsed = WhisperResultParser.parse(raw, status)) {
-                is WhisperTranscriptResult.Success ->
-                    if (parsed.text.isBlank()) TranscriptionOutcome.noSpeech()
-                    else TranscriptionOutcome.success(parsed.text)
-                WhisperTranscriptResult.NoSpeech -> TranscriptionOutcome.noSpeech()
-                is WhisperTranscriptResult.Cancelled -> TranscriptionOutcome.cancelled()
-                is WhisperTranscriptResult.Error ->
-                    TranscriptionOutcome.failure("transcricao", parsed.message)
-            }
-        } catch (t: Throwable) {
-            TranscriptionOutcome.failure("transcricao", "${t.javaClass.simpleName}: ${t.message}")
         } finally {
             running.set(false)
             watcher.interrupt()
@@ -706,9 +931,212 @@ internal class CppOfflineBackend(
         }
     }
 
+    override fun transcribeFile(
+        file: File,
+        info: WhisperPcm16Wav.Info,
+        cancel: () -> Boolean,
+        progress: (Int) -> Unit,
+        onPartialText: (String) -> Unit,
+    ): TranscriptionOutcome {
+        if (cancel()) return TranscriptionOutcome.cancelled()
+        lastDiagnostics = null
+        val segments = ArrayList<WhisperCppGapRepair.Segment>()
+        val accumulated = StringBuilder()
+        val callback = object : WhisperNative.Callback {
+            override fun onSegment(text: String, startMs: Long, endMs: Long) {
+                segments += WhisperCppGapRepair.Segment(text, startMs, endMs)
+                val t = text.trim()
+                if (t.isEmpty()) return
+                if (accumulated.isNotEmpty()) accumulated.append(' ')
+                accumulated.append(t)
+                if (cancel()) return
+                runCatching { onPartialText(accumulated.toString()) }
+            }
+
+            override fun onProgress(progresso: Int) {
+                if (!cancel()) runCatching { progress(progresso) }
+            }
+
+            override fun onNativeLog(line: String) {}
+        }
+        val tempFiles = ArrayList<File>()
+        return try {
+            val (raw, status) = executar(file, cancel, callback)
+            if (cancel()) return TranscriptionOutcome.cancelled()
+            val parsed = WhisperResultParser.parse(raw, status)
+            if (parsed !is WhisperTranscriptResult.Success) {
+                lastDiagnostics = WhisperOfflineDiagnostics(segments = relatarSegmentos(segments))
+                return when (parsed) {
+                    WhisperTranscriptResult.NoSpeech -> TranscriptionOutcome.noSpeech()
+                    is WhisperTranscriptResult.Cancelled -> TranscriptionOutcome.cancelled()
+                    is WhisperTranscriptResult.Error ->
+                        TranscriptionOutcome.failure("transcricao", parsed.message)
+                    is WhisperTranscriptResult.Success -> TranscriptionOutcome.noSpeech()
+                }
+            }
+            if (parsed.text.isBlank()) {
+                lastDiagnostics = WhisperOfflineDiagnostics(segments = relatarSegmentos(segments))
+                return TranscriptionOutcome.noSpeech()
+            }
+            val durationMs = info.samples * 1000L / 16_000L
+            val suspects = WhisperCppGapRepair.suspects(segments, durationMs)
+            val replacements = arrayOfNulls<String>(suspects.size)
+            val gaps = ArrayList<WhisperOfflineGap>()
+            val redone = ArrayList<WhisperOfflineRedo>()
+            val missing = ArrayList<WhisperCppGapRepair.Suspect>()
+            for ((i, sus) in suspects.withIndex()) {
+                val ini = (sus.startMs * 16L).coerceIn(0L, info.samples)
+                val fim = (sus.endMs * 16L).coerceIn(ini, info.samples)
+                val count = (fim - ini).toInt()
+                if (count <= 0) continue
+                val slice = WhisperPcm16Wav.readSamples(file, info, ini, count)
+                val slicePcm = WhisperPcm16Wav.floatsToPcm16(slice)
+                val outcomePorta = try {
+                    speechGate?.evaluate(slicePcm, ini, fim)?.outcome
+                        ?: br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome.Failure("porta ausente")
+                } catch (t: Throwable) {
+                    br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome.Failure(
+                        "${t.javaClass.simpleName}: ${t.message}",
+                    )
+                }
+                val gateLabel = when (outcomePorta) {
+                    br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome.Speech -> "Speech"
+                    br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
+                    is br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome.Failure -> "Failure"
+                }
+                if (outcomePorta == br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome.NoSpeech) {
+                    gaps += WhisperOfflineGap(sus.startMs, sus.endMs, sus.kind, gateLabel, redone = false, stillEmpty = false)
+                    continue
+                }
+                if (cancel()) return TranscriptionOutcome.cancelled()
+                val tmp = File(workDir, "whisper-lacuna-$generation-${System.nanoTime()}.wav")
+                tempFiles += tmp
+                WhisperPcm16Wav.write(tmp, slicePcm)
+                val cbRevisao = object : WhisperNative.Callback {
+                    override fun onSegment(text: String, startMs: Long, endMs: Long) {}
+                    override fun onProgress(progresso: Int) {}
+                    override fun onNativeLog(line: String) {}
+                }
+                val (raw2, status2) = executar(tmp, cancel, cbRevisao)
+                if (cancel()) return TranscriptionOutcome.cancelled()
+                val parsed2 = WhisperResultParser.parse(raw2, status2)
+                val novo = (parsed2 as? WhisperTranscriptResult.Success)?.text?.trim().orEmpty()
+                if (novo.isNotEmpty()) replacements[i] = novo
+                val vazio = novo.isEmpty()
+                if (vazio) missing += sus
+                gaps += WhisperOfflineGap(sus.startMs, sus.endMs, sus.kind, gateLabel, redone = true, stillEmpty = vazio)
+                redone += WhisperOfflineRedo(
+                    sus.startMs, sus.endMs, gateLabel, novo.length, if (vazio) "vazio" else "texto",
+                )
+            }
+            lastDiagnostics = WhisperOfflineDiagnostics(
+                segments = relatarSegmentos(segments), gaps = gaps.toList(), redone = redone.toList(),
+            )
+            val finalText = WhisperCppGapRepair
+                .splice(parsed.text, segments, suspects, replacements.toList()).trim()
+            if (missing.isNotEmpty()) {
+                val intervalos = missing.joinToString("; ") { "${it.startMs}-${it.endMs} ms" }
+                return TranscriptionOutcome.partial(finalText).copy(
+                    message = "lacuna(s) sem texto após nova tentativa: $intervalos",
+                )
+            }
+            if (finalText.isBlank()) TranscriptionOutcome.noSpeech()
+            else TranscriptionOutcome.success(finalText)
+        } catch (t: Throwable) {
+            TranscriptionOutcome.failure("transcricao", "${t.javaClass.simpleName}: ${t.message}")
+        } finally {
+            for (f in tempFiles) runCatching { f.delete() }
+        }
+    }
+
+    private fun relatarSegmentos(segments: List<WhisperCppGapRepair.Segment>): List<WhisperOfflineSegment> =
+        segments.mapIndexed { i, s ->
+            WhisperOfflineSegment(i, s.startMs, s.endMs, s.text.trim().length)
+        }
+
     override fun close() {
         WhisperProductNative.release(generation, 10_000L) { msg ->
             android.util.Log.w("WhisperOfflineEngine", msg)
         }
+    }
+}
+
+/**
+ * INT-2C §2.5 — detecção e encaixe dos trechos suspeitos do `whisper.cpp`
+ * (sem texto no relatório; puro para calibrar e testar).
+ *
+ * Suspeito = lacuna de >= 3 s sem segmento (inclusive começo e fim do áudio)
+ * ou segmento de >= 4 s com menos de 1 palavra por segundo de fala.
+ */
+internal object WhisperCppGapRepair {
+    data class Segment(val text: String, val startMs: Long, val endMs: Long)
+    data class Suspect(val kind: String, val startMs: Long, val endMs: Long, val segmentIndex: Int)
+
+    const val GAP_MS: Long = 3_000L
+    const val LONG_SEGMENT_MS: Long = 4_000L
+    const val MIN_WORDS_PER_SECOND: Double = 1.0
+
+    fun suspects(
+        segments: List<Segment>,
+        audioMs: Long,
+        gapMs: Long = GAP_MS,
+        longSegmentMs: Long = LONG_SEGMENT_MS,
+        minWordsPerSecond: Double = MIN_WORDS_PER_SECOND,
+    ): List<Suspect> {
+        val out = ArrayList<Suspect>()
+        val limite = audioMs.coerceAtLeast(0L)
+        var cursor = 0L
+        for ((i, s) in segments.withIndex()) {
+            val ini = s.startMs.coerceIn(0L, limite)
+            if (ini - cursor >= gapMs) out += Suspect("lacuna", cursor, ini, i - 1)
+            cursor = maxOf(cursor, s.endMs.coerceIn(0L, limite))
+        }
+        if (limite - cursor >= gapMs) out += Suspect("lacuna", cursor, limite, segments.size - 1)
+        for ((i, s) in segments.withIndex()) {
+            val dur = s.endMs - s.startMs
+            if (dur >= longSegmentMs) {
+                val words = s.text.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+                val wps = words.toDouble() / (dur / 1000.0)
+                if (wps < minWordsPerSecond) out += Suspect("segmento_longo", s.startMs, s.endMs, i)
+            }
+        }
+        return out.sortedBy { it.startMs }
+    }
+
+    fun splice(
+        rawText: String,
+        segments: List<Segment>,
+        suspects: List<Suspect>,
+        replacements: List<String?>,
+    ): String {
+        if (suspects.isEmpty()) return rawText
+        val leading = StringBuilder()
+        val after = HashMap<Int, StringBuilder>()
+        val replace = HashMap<Int, String>()
+        for ((i, sus) in suspects.withIndex()) {
+            val rep = replacements.getOrNull(i)?.trim().orEmpty()
+            if (rep.isEmpty()) continue
+            if (sus.kind == "lacuna") {
+                if (sus.segmentIndex < 0) {
+                    if (leading.isNotEmpty()) leading.append(' ')
+                    leading.append(rep)
+                } else {
+                    val b = after.getOrPut(sus.segmentIndex) { StringBuilder() }
+                    if (b.isNotEmpty()) b.append(' ')
+                    b.append(rep)
+                }
+            } else {
+                replace[sus.segmentIndex] = rep
+            }
+        }
+        if (leading.isEmpty() && after.isEmpty() && replace.isEmpty()) return rawText
+        val parts = ArrayList<String>()
+        if (leading.isNotEmpty()) parts += leading.toString()
+        for ((i, s) in segments.withIndex()) {
+            val use = replace[i]?.takeIf { it.isNotBlank() } ?: s.text
+            if (use.isNotEmpty()) parts += use
+            after[i]?.let { if (it.isNotEmpty()) parts += it.toString() }
+        }
+        return parts.joinToString("\n").trim()
     }
 }

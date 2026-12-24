@@ -2016,6 +2016,7 @@ class WhisperLabActivity : Activity() {
         val finalText = AtomicReference("")
         val t2Ms = AtomicLong(-1L)
         val routeFailures = AtomicInteger(0)
+        val routeNotices = java.util.concurrent.CopyOnWriteArrayList<String>()
         private fun now() = SystemClock.elapsedRealtime()
 
         override fun onDisplayText(display: PreviewModeDisplay.Composed, inConclusion: Boolean) {
@@ -2041,6 +2042,32 @@ class WhisperLabActivity : Activity() {
 
         override fun onRouteFailure(route: String, reason: String) {
             routeFailures.incrementAndGet()
+        }
+
+        override fun onRouteNotice(route: String, reason: String) {
+            routeNotices += "$route|$reason"
+        }
+    }
+
+    /** Memória (PSS) logo depois de fechar e aos 2, 5 e 10 s (sem texto). */
+    private fun produtoMemoriaEmTempos(prefixo: String, pss0: Long) {
+        val t0 = SystemClock.elapsedRealtime()
+        labLog("${prefixo}_memoria", "em_s" to 0, "pss_kb" to pss0)
+        for (alvo in longArrayOf(2_000L, 5_000L, 10_000L)) {
+            val espera = alvo - (SystemClock.elapsedRealtime() - t0)
+            if (espera > 0L) {
+                try {
+                    Thread.sleep(espera)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+            labLog(
+                "${prefixo}_memoria",
+                "em_s" to ((SystemClock.elapsedRealtime() - t0) / 1000L),
+                "pss_kb" to produtoPssKb(),
+            )
         }
     }
 
@@ -2201,6 +2228,15 @@ class WhisperLabActivity : Activity() {
                     "parametros" to report.params.toString(),
                     "rotas" to report.chunks.joinToString(",") { "${it.index}:${it.route}:${it.replay ?: "-"}" },
                     "ms" to report.elapsedMs,
+                    "segmentos" to report.segments.joinToString(",") { "${it.index}:${it.startMs}-${it.endMs}:${it.chars}" },
+                    "lacunas" to report.gaps.joinToString(",") {
+                        "${it.startMs}-${it.endMs}:${it.kind}:${it.gate}:${it.redone}:${it.stillEmpty}"
+                    },
+                    "refeitos" to report.redone.joinToString(",") {
+                        "${it.startMs}-${it.endMs}:${it.gate}:${it.chars}:${it.outcome}"
+                    },
+                    "parcial_encolheu" to report.partialShrank,
+                    "notas_corte" to report.cutNotes.joinToString(" | "),
                 )
             }
             produtoSalvarTexto("produto-arquivo-$runId.txt", outcome.text)
@@ -2208,6 +2244,7 @@ class WhisperLabActivity : Activity() {
             engine = null
             val pssDepois = produtoPssKb()
             labLog("produto_arquivo_fim", "pss_depois_kb" to pssDepois, "texto_chars" to outcome.text.length)
+            produtoMemoriaEmTempos("produto_arquivo", pssDepois)
             val ok = outcome.status == TranscriptionOutcome.Status.SUCCESS ||
                 outcome.status == TranscriptionOutcome.Status.NO_SPEECH
             done(
@@ -2250,7 +2287,8 @@ class WhisperLabActivity : Activity() {
             return
         }
         val emulated = intent?.getBooleanExtra("emulated", true) ?: true
-        val speed = intent?.getDoubleExtra("speed", 1.0) ?: 1.0
+        val speed = intent?.getStringExtra("speed")?.trim()?.toDoubleOrNull()
+            ?: intent?.getDoubleExtra("speed", 1.0) ?: 1.0
         val stopMs = intent?.getLongExtra("stopMs", -1L) ?: -1L
         val cancelMs = intent?.getLongExtra("cancelMs", -1L) ?: -1L
         val exitMs = intent?.getLongExtra("exitMs", -1L) ?: -1L
@@ -2369,6 +2407,9 @@ class WhisperLabActivity : Activity() {
                 "parar_pendente" to stopOutcome?.pendingConclusion,
                 "parar_chars" to (stopOutcome?.text?.length ?: -1),
                 "falhas_rota" to sink.routeFailures.get(),
+                "avisos_rota" to sink.routeNotices.size,
+                "avisos_rota_detalhe" to sink.routeNotices.joinToString("; "),
+                "t2_motivo" to (t2?.message ?: ""),
                 "pss_em_uso_kb" to pssEmUso, "texto_sha256" to sha256(texto.toByteArray(Charsets.UTF_8)),
             )
             if (stopOutcome != null) {
@@ -2389,6 +2430,7 @@ class WhisperLabActivity : Activity() {
                 "produto_ao_vivo_fim", "worker_terminou" to terminou,
                 "pss_depois_kb" to pssDepois, "texto_chars" to texto.length,
             )
+            produtoMemoriaEmTempos("produto_ao_vivo", pssDepois)
             var followOk = true
             if (followUp) {
                 followOk = produtoFollowUp(model, rota, language, shorts, emulated, speed, followMs, waitMs)

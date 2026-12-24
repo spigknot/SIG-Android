@@ -111,7 +111,7 @@ class WhisperLiveSession internal constructor(
     private val lease: LocalAsrOperations.Lease?,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
     buildController: (OfferPcmSource, WhisperLiveController.Hooks) -> WhisperLiveController,
-    private val t1TimeoutMs: Long = 5_000L,
+    private val t1TimeoutMs: Long = 3_000L,
     private val t2TimeoutMs: Long = 10_000L,
     private val startImmediately: Boolean = true,
     private val closeResources: () -> Unit = {},
@@ -148,6 +148,7 @@ class WhisperLiveSession internal constructor(
     private var lastT2Text: String = ""
     private var lastT2Ms: Long = 0L
     private var lastRouteFailure: Pair<String, String>? = null
+    private val lastRouteNotices = ArrayList<Pair<String, String>>()
 
     private val sessionHooks = object : WhisperLiveController.Hooks() {
         override fun onDisplayText(display: PreviewModeDisplay.Composed, inConclusion: Boolean) {
@@ -196,6 +197,14 @@ class WhisperLiveSession internal constructor(
                 deliverLocked { it.onRouteFailure(route, reason) }
             }
         }
+
+        override fun onRouteNotice(route: String, reason: String) {
+            synchronized(sinkLock) {
+                if (lastRouteNotices.any { it.first == route && it.second == reason }) return
+                lastRouteNotices += route to reason
+                deliverLocked { it.onRouteNotice(route, reason) }
+            }
+        }
     }
 
     private fun emitDisplay(display: PreviewModeDisplay.Composed, inConclusion: Boolean) {
@@ -215,6 +224,9 @@ class WhisperLiveSession internal constructor(
     private fun replayLocked(target: PreviewSink) {
         lastDisplay?.let { d -> runCatching { target.onDisplayText(d, lastDisplayInConclusion) } }
         lastRouteFailure?.let { (route, reason) -> runCatching { target.onRouteFailure(route, reason) } }
+        for ((route, reason) in lastRouteNotices) {
+            runCatching { target.onRouteNotice(route, reason) }
+        }
         for (b in lastBlocks) {
             runCatching { target.onFinalBlock(b.id, b.text, b.startMs, b.endMs, b.terminal) }
         }
@@ -300,6 +312,10 @@ class WhisperLiveSession internal constructor(
 
     override fun stop(): TranscriptionOutcome {
         if (closed) return t1Result ?: TranscriptionOutcome.cancelled()
+        // INT-2C §2.2 — o Parar responde em até 3 s (orçamento total, incluindo
+        // a espera pelo áudio já aceito); o texto completo continua no T2.
+        val stopStarted = clock()
+        val deadline = stopStarted + t1TimeoutMs.coerceAtLeast(0L)
         // INT-2B §2.4/§2.5 — congela a entrada e o total aceito; só depois de
         // todo esse áudio estar GRAVADO na sessão o Parar fixa o fim lógico.
         val targetBytes = synchronized(acceptLock) {
@@ -308,7 +324,6 @@ class WhisperLiveSession internal constructor(
         }
         if (!started) start()
         if (targetBytes > 0L) {
-            val deadline = clock() + 10_000L
             while (t2Latch.count > 0L) {
                 val sessao = controller.session
                 if (sessao != null && sessao.capturedSamples() * 2L >= targetBytes) break
@@ -327,8 +342,9 @@ class WhisperLiveSession internal constructor(
         val at = clock()
         controller.requestStop(at)
         source.close()
+        val restante = (deadline - clock()).coerceAtLeast(0L)
         val ok = try {
-            t1Latch.await(t1TimeoutMs, TimeUnit.MILLISECONDS)
+            t1Latch.await(restante, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             false
@@ -558,6 +574,9 @@ object WhisperLiveSessions {
                             return Open.Refused("abertura do ${model.displayName} em whisper.cpp: ${opened.reason}")
                     }
                     cppGeneration = generation
+                    if (cancelled()) {
+                        return Open.Refused("abertura cancelada depois de carregar o modelo")
+                    }
                     scheduler = Executors.newSingleThreadScheduledExecutor { r ->
                         Thread(r, "whisper-preempt-$generation").apply { isDaemon = true }
                     }
@@ -583,6 +602,9 @@ object WhisperLiveSessions {
                             return Open.Refused("abertura da versão ${model.displayName}: ${opened.reason} — ${opened.detail}")
                     }
                     packageHandle = pkg
+                    if (cancelled()) {
+                        return Open.Refused("abertura cancelada depois de abrir o pacote")
+                    }
                     val hardware = when (ready.route) {
                         br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.ORT_CPU -> WhisperSelectors.Hardware.CPU
                         br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.ORT_NPU -> WhisperSelectors.Hardware.NPU
@@ -603,6 +625,9 @@ object WhisperLiveSessions {
                     )
                     OrtLiveDecoder(window, block)
                 }
+            }
+            if (cancelled()) {
+                return Open.Refused("abertura cancelada depois de preparar o decodificador")
             }
             val nativeGeneration = cppGeneration
             val liveGeneration = nativeGeneration ?: 1L
@@ -743,6 +768,7 @@ object WhisperLiveSessions {
                             loopAborted = r.telemetry?.loopAbortado ?: false,
                             truncated = r.telemetry?.truncado ?: false,
                             decodeS = s, route = blockRoute,
+                            replay = r.replay,
                         )
                     }
                     is LiveChunkResult.NoSpeech -> PreviewBlockDecode(
@@ -752,6 +778,7 @@ object WhisperLiveSessions {
                     is LiveChunkResult.Failed -> PreviewBlockDecode(
                         PreviewBlockDecodeKind.FAILED, error = r.reason,
                         decodeS = (System.nanoTime() / 1_000_000L - t0) / 1000.0, route = blockRoute,
+                        origemHtp = r.origemHtp,
                     )
                     is LiveChunkResult.Cancelled -> PreviewBlockDecode(
                         PreviewBlockDecodeKind.CANCELLED, error = r.reason,

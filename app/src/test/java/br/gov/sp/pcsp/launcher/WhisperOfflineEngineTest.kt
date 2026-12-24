@@ -77,7 +77,8 @@ class WhisperOfflineEngineTest {
         assertEquals("parte um parte dois", outcome.text)
         assertEquals("onFirstText deve disparar uma vez", 1, first.get())
         assertEquals("o último acumulado é o texto inteiro", "parte um parte dois", partes.last())
-        assertTrue("progresso cresce: $progresso", progresso.first() == 0 && progresso.last() == 2)
+        assertTrue("progresso percentual cresce: $progresso", progresso.first() == 0 && progresso.last() == 100)
+        assertTrue("progresso monotônico: $progresso", progresso.zipWithNext().all { (a, b) -> b >= a })
         assertEquals(2, backend.chunks.get())
     }
 

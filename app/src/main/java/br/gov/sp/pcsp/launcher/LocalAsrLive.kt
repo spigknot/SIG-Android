@@ -46,6 +46,13 @@ interface PreviewSink {
      * quem não o implementa ignora o aviso. O aviso chega na thread da sessão.
      */
     fun onRouteFailure(route: String, reason: String) {}
+
+    /**
+     * Aviso da rota (diferente de falha): trecho refeito na CPU por limite do
+     * modelo, com o intervalo e o motivo. Método opcional; quem não o
+     * implementa ignora o aviso.
+     */
+    fun onRouteNotice(route: String, reason: String) {}
 }
 
 /**

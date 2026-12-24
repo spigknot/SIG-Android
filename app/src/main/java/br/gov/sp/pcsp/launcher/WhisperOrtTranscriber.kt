@@ -54,6 +54,8 @@ class WhisperOrtTranscriber(
         pcm: FloatArray,
         isCancelled: () -> Boolean = { false },
         onPartialText: ((String) -> Unit)? = null,
+        /** INT-2C §2.8 — percentual (0..100) do áudio já processado. */
+        onProgress: ((Int) -> Unit)? = null,
     ): WhisperOrtTranscript {
         val startedAt = clock()
         if (pcm.isEmpty()) {
@@ -78,8 +80,14 @@ class WhisperOrtTranscriber(
                 error = "frontend com ${frontend.nMels} bins mel, encoder espera ${backend.melBinsDetectados}",
             )
         }
-        return if (policy.timestampMode) temporal(backend, pcm, isCancelled, startedAt, onPartialText)
-        else textual(backend, pcm, isCancelled, startedAt, onPartialText)
+        return if (policy.timestampMode) temporal(backend, pcm, isCancelled, startedAt, onPartialText, onProgress)
+        else textual(backend, pcm, isCancelled, startedAt, onPartialText, onProgress)
+    }
+
+    private fun emitProgress(onProgress: ((Int) -> Unit)?, feito: Int, total: Int) {
+        if (onProgress == null || total <= 0) return
+        val pct = (feito.toLong() * 100L / total).toInt().coerceIn(0, 100)
+        runCatching { onProgress(pct) }
     }
 
     /** Caminho temporal: avanço por seek de fronteira fechada. */
@@ -89,6 +97,7 @@ class WhisperOrtTranscriber(
         isCancelled: () -> Boolean,
         startedAt: Long,
         onPartialText: ((String) -> Unit)? = null,
+        onProgress: ((Int) -> Unit)? = null,
     ): WhisperOrtTranscript {
         val results = ArrayList<WhisperOrtWindowResult>(2)
         var offset = 0
@@ -119,15 +128,26 @@ class WhisperOrtTranscriber(
             val inicioFeatures = clock()
             val features = frontend.logMel(frontend.slice(pcm, janela))
             featuresMillis += (clock() - inicioFeatures) / 1_000_000
+            // INT-2C §2.4 — o parcial da janela prepõe o texto já fechado para
+            // o texto da tela só crescer (a janela seguinte não apaga a anterior).
+            val cbJanela: ((String) -> Unit)? = onPartialText?.let { cb ->
+                { prefixo ->
+                    val base = texto.trim()
+                    val p = prefixo.trim()
+                    val junto = if (base.isEmpty()) p else if (p.isEmpty()) base else "$base $p"
+                    runCatching { cb(junto) }
+                }
+            }
             val geracao = generator.generate(
                 backend,
                 features,
                 isCancelled,
-                onPartialText,
+                cbJanela,
                 liveLoop = loopAoVivo,
                 duracaoJanelaMs = usable * 1000L / WhisperOrtFrontend.SAMPLE_RATE,
             )
             val generation = geracao
+            emitProgress(onProgress, offset + usable, pcm.size)
             val retrieval = WhisperOrtSegments.retrieve(
                 tokens = generation.tokens,
                 noTimestampsTokenId = policy.config.noTimestampsTokenId,
@@ -208,6 +228,7 @@ class WhisperOrtTranscriber(
         isCancelled: () -> Boolean,
         startedAt: Long,
         onPartialText: ((String) -> Unit)? = null,
+        onProgress: ((Int) -> Unit)? = null,
     ): WhisperOrtTranscript {
         val plan = frontend.planWindows(pcm.size, hopSamples)
         val results = ArrayList<WhisperOrtWindowResult>(plan.size)
@@ -220,14 +241,24 @@ class WhisperOrtTranscriber(
             val inicioFeatures = clock()
             val features = frontend.logMel(frontend.slice(pcm, janela))
             featuresMillis += (clock() - inicioFeatures) / 1_000_000
+            // INT-2C §2.4 — janelas em sequência: o parcial da atual prepõe o
+            // texto já produzido das anteriores.
+            val anteriores = WhisperOrtTextMerge.mergeAll(results.map { it.generation.text })
+            val cbJanela: ((String) -> Unit)? = onPartialText?.let { cb ->
+                { prefixo ->
+                    val junto = WhisperOrtTextMerge.merge(anteriores, prefixo)
+                    runCatching { cb(junto) }
+                }
+            }
             val generation = generator.generate(
                 backend,
                 features,
                 isCancelled,
-                onPartialText,
+                cbJanela,
                 liveLoop = loopAoVivo,
                 duracaoJanelaMs = janela.usableSamples.toLong() * 1000L / WhisperOrtFrontend.SAMPLE_RATE,
             )
+            emitProgress(onProgress, janela.offsetSamples + janela.usableSamples, pcm.size)
             results += WhisperOrtWindowResult(janela, generation)
             if (generation.stopReason == WhisperOrtStopReason.LOOP_ABORTED) {
                 val parcial = WhisperOrtTextMerge.mergeAll(results.map { it.generation.text })
