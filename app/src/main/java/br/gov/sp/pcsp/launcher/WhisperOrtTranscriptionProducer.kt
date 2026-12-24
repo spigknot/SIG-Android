@@ -75,6 +75,17 @@ class WhisperOrtTranscriptionProducer(
          * O modo arquivo mantém o default (`false`) sem mudança.
          */
         val aoVivo: Boolean = false,
+        /**
+         * INT-2B §2.7 — o produto não troca de rota em silêncio. `false`
+         * devolve [Outcome.Failed] (origem HTP) em vez de refazer o pedido na
+         * CPU; `true` preserva o comportamento da página antiga/bancada.
+         */
+        val permitirReplayCpuPorFalhaHtp: Boolean = true,
+        /**
+         * INT-2B §2.7 — pacote trocado durante o uso (`Replanejado`) é recusado
+         * com motivo no produto; `true` preserva o replay antigo na CPU.
+         */
+        val permitirReplayCpuPorReplanejado: Boolean = true,
     )
 
     /** Desfecho do produtor. Nenhum valor implica sucesso por omissão. */
@@ -195,6 +206,9 @@ class WhisperOrtTranscriptionProducer(
         // para a CPU do início, sem contar falha e sem desligar a NPU. Nunca se
         // abre o artefato novo sob a chave verificada do antigo.
         if (primeira is Outcome.Replanejado) {
+            // INT-2B §2.7 — produto recusa o pacote trocado com motivo; o
+            // replay antigo na CPU fica só para página antiga/bancada.
+            if (!request.permitirReplayCpuPorReplanejado) return primeira
             if (request.isCancelled()) {
                 return Outcome.Cancelled(request.jobId, request.attempt, zeroOpen = false)
             }
@@ -213,6 +227,8 @@ class WhisperOrtTranscriptionProducer(
         // finally de `executar`; desliga a rota (contando a falha da IDENTIDADE
         // deste pedido) e reabre na CPU.
         aoFalharHtp(primeira.error, request.identidadeNpu, primeira.fase)
+        // INT-2B §2.7 — no produto a falha da NPU NÃO vira CPU em silêncio.
+        if (!request.permitirReplayCpuPorFalhaHtp) return primeira
         if (request.isCancelled()) {
             return Outcome.Cancelled(request.jobId, request.attempt, zeroOpen = false)
         }

@@ -4,13 +4,15 @@ import android.app.Activity
 import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Bundle
+import android.os.Debug
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.widget.TextView
-import org.json.JSONObject
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
 import br.gov.sp.pcsp.whisperlab.LabUtf8Probe
+import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.util.Properties
@@ -21,6 +23,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * VARIANTE DE LABORATÓRIO (flavor `whisperlab`, applicationId próprio,
@@ -2000,6 +2003,481 @@ class WhisperLabActivity : Activity() {
             ?: "n/a"
     }
 
+    // ---------------------------------------------------------------- INT-2B A4: produto
+
+    /** Sink do produto-ao-vivo: só mede e guarda; a decisão é do motor. */
+    private class ProdutoLiveSink : PreviewSink {
+        val t2Latch = CountDownLatch(1)
+        val firstTextAt = AtomicLong(-1L)
+        val t1At = AtomicLong(-1L)
+        val t2At = AtomicLong(-1L)
+        val t1 = AtomicReference<TranscriptionOutcome?>(null)
+        val t2 = AtomicReference<TranscriptionOutcome?>(null)
+        val finalText = AtomicReference("")
+        val t2Ms = AtomicLong(-1L)
+        val routeFailures = AtomicInteger(0)
+        private fun now() = SystemClock.elapsedRealtime()
+
+        override fun onDisplayText(display: PreviewModeDisplay.Composed, inConclusion: Boolean) {
+            if (display.fullText.isNotBlank()) firstTextAt.compareAndSet(-1L, now())
+        }
+
+        override fun onFinalBlock(blockId: Long, text: String, startMs: Long, endMs: Long, terminal: BlockTerminal) {
+            if (text.isNotBlank()) firstTextAt.compareAndSet(-1L, now())
+        }
+
+        override fun onConclusionPending(t1: TranscriptionOutcome) {
+            t1At.compareAndSet(-1L, now())
+            this.t1.set(t1)
+        }
+
+        override fun onConclusionFinished(outcome: TranscriptionOutcome, finalText: String, t2Ms: Long) {
+            t2At.compareAndSet(-1L, now())
+            t2.set(outcome)
+            this.finalText.set(finalText)
+            this.t2Ms.set(t2Ms)
+            t2Latch.countDown()
+        }
+
+        override fun onRouteFailure(route: String, reason: String) {
+            routeFailures.incrementAndGet()
+        }
+    }
+
+    private fun produtoPssKb(): Long =
+        runCatching { Debug.getPss().toLong() }.getOrDefault(-1L)
+
+    private fun produtoAudio(name: String): File? {
+        if (name.isBlank()) return null
+        val direto = File(name)
+        if (direto.isFile) return direto
+        return listOf(
+            File(rootDir, "pcm/$name"),
+            File(corpusDir, name),
+            File(rootDir, name),
+        ).firstOrNull { it.isFile }
+    }
+
+    private fun produtoModelId(): String {
+        val raw = intent?.getStringExtra("model")?.trim().orEmpty().ifEmpty { WhisperLocalIds.V3TURBO }
+        WhisperLocalCatalog.modelFor(raw)?.let { return it.offlineId }
+        return WhisperLocalModel.entries.firstOrNull { it.key.equals(raw, ignoreCase = true) }?.offlineId
+            ?: raw
+    }
+
+    private fun produtoRoute(): PreviewBlockRoute {
+        val raw = intent?.getStringExtra("route")?.trim().orEmpty().ifEmpty { PreviewBlockRoute.ORT_NPU.id }
+        return PreviewBlockRoute.entries.firstOrNull { it.id.equals(raw, ignoreCase = true) }
+            ?: PreviewBlockRoute.ORT_NPU
+    }
+
+    private fun produtoLanguage(): String =
+        intent?.getStringExtra("lang")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: intent?.getStringExtra("language")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "pt"
+
+    private fun produtoPcmBytes(file: File): ByteArray {
+        if (file.extension.equals("wav", ignoreCase = true)) {
+            val info = WhisperPcm16Wav.info(file)
+            require(info.samples <= Int.MAX_VALUE / 2L) { "WAV grande demais para o lab: ${info.samples}" }
+            return WhisperPcm16Wav.readPcm16(file, info, 0L, info.samples.toInt())
+        }
+        val bytes = file.readBytes()
+        require(bytes.isNotEmpty() && bytes.size % 2 == 0) { "PCM vazio ou com numero impar de bytes" }
+        return bytes
+    }
+
+    private fun produtoShorts(bytes: ByteArray): ShortArray =
+        ShortArray(bytes.size / 2) { i ->
+            ((bytes[2 * i].toInt() and 0xff) or (bytes[2 * i + 1].toInt() shl 8)).toShort()
+        }
+
+    private fun produtoSalvarTexto(nome: String, texto: String) {
+        runCatching {
+            val f = File(outDir, nome)
+            f.writeText(texto, Charsets.UTF_8)
+            labLog("produto_texto_arquivo", "path" to f.absolutePath, "chars" to texto.length)
+        }.onFailure { labLog("produto_texto_erro", "error" to it.toString()) }
+    }
+
+    private fun scenarioProduto(mode: String) {
+        val modelId = produtoModelId()
+        val model = WhisperLocalCatalog.modelFor(modelId)
+        if (model == null) {
+            labLog("produto_modelo_ausente", "modelo" to modelId)
+            done("FAIL", "reason" to "modelo_inexistente")
+            return
+        }
+        val rota = produtoRoute()
+        val language = produtoLanguage()
+        val audioName = intent?.getStringExtra("audio")
+            ?: intent?.getStringExtra("wav")
+            ?: intent?.getStringExtra("pcm")
+            ?: intent?.getStringExtra("media")
+            ?: ""
+        val audio = produtoAudio(audioName)
+        if (audio == null) {
+            labLog("produto_audio_ausente", "audio" to audioName)
+            done("FAIL", "reason" to "audio_ausente")
+            return
+        }
+        if (mode == "arquivo") scenarioProdutoArquivo(model, rota, language, audio)
+        else scenarioProdutoAoVivo(model, rota, language, audio)
+    }
+
+    private fun scenarioProdutoArquivo(
+        model: WhisperLocalModel,
+        rota: PreviewBlockRoute,
+        language: String,
+        audio: File,
+    ) {
+        val pssInicio = produtoPssKb()
+        labLog(
+            "produto_arquivo_inicio", "modelo" to model.offlineId, "rota" to rota.id,
+            "idioma" to language, "audio" to audio.absolutePath, "pss_inicio_kb" to pssInicio,
+        )
+        val lease = try {
+            LocalAsrOperations.reserve()
+        } catch (t: Throwable) {
+            labLog("produto_reserva_falhou", "error" to t.toString())
+            done("FAIL", "reason" to "reserva_indisponivel")
+            return
+        }
+        var wavTemp: File? = null
+        var engine: WhisperOfflineEngine? = null
+        try {
+            val wav = if (audio.extension.equals("wav", ignoreCase = true)) {
+                audio
+            } else {
+                val tmp = File(cacheDir, "produto-lab-$runId-${System.nanoTime()}.wav")
+                WhisperPcm16Wav.write(tmp, audio.readBytes())
+                wavTemp = tmp
+                tmp
+            }
+            val aberto = WhisperOfflineEngines.open(this, model.offlineId, rota, language)
+            val e = when (aberto) {
+                is WhisperOfflineEngines.Open.Ready -> aberto.engine
+                is WhisperOfflineEngines.Open.Refused -> {
+                    labLog("produto_arquivo_recusa", "motivo" to aberto.reason)
+                    done("FAIL", "reason" to "abertura", "motivo" to aberto.reason)
+                    return
+                }
+            }
+            engine = e
+            val pssModelo = produtoPssKb()
+            labLog("produto_arquivo_modelo", "pss_modelo_kb" to pssModelo)
+            val t0 = SystemClock.elapsedRealtime()
+            val firstTextAt = AtomicLong(-1L)
+            var partials = 0
+            var lastChars = 0
+            val outcome = e.transcribe(
+                wav,
+                { false },
+                { progresso -> labLog("produto_arquivo_progresso", "progresso" to progresso) },
+                { firstTextAt.compareAndSet(-1L, SystemClock.elapsedRealtime() - t0) },
+                { texto ->
+                    partials++
+                    lastChars = texto.length
+                },
+            )
+            val ms = SystemClock.elapsedRealtime() - t0
+            val pssEmUso = produtoPssKb()
+            val report = e.lastReport
+            val sha = sha256(outcome.text.toByteArray(Charsets.UTF_8))
+            labLog(
+                "produto_arquivo_resultado",
+                "status" to outcome.status.name, "parcial" to outcome.partial,
+                "pendente" to outcome.pendingConclusion, "fase" to outcome.phase,
+                "motivo" to outcome.message, "chars" to outcome.text.length, "sha256" to sha,
+                "primeiro_texto_ms" to firstTextAt.get(), "ms" to ms,
+                "pss_em_uso_kb" to pssEmUso, "parciais" to partials,
+                "ultimo_parcial_chars" to lastChars,
+            )
+            if (report != null) {
+                labLog(
+                    "produto_arquivo_relatorio",
+                    "blocos" to report.chunks.size, "cortes_forcados" to report.forcedCuts,
+                    "capacidade" to report.capacityNotes.joinToString("; "),
+                    "parametros" to report.params.toString(),
+                    "rotas" to report.chunks.joinToString(",") { "${it.index}:${it.route}:${it.replay ?: "-"}" },
+                    "ms" to report.elapsedMs,
+                )
+            }
+            produtoSalvarTexto("produto-arquivo-$runId.txt", outcome.text)
+            e.close()
+            engine = null
+            val pssDepois = produtoPssKb()
+            labLog("produto_arquivo_fim", "pss_depois_kb" to pssDepois, "texto_chars" to outcome.text.length)
+            val ok = outcome.status == TranscriptionOutcome.Status.SUCCESS ||
+                outcome.status == TranscriptionOutcome.Status.NO_SPEECH
+            done(
+                if (ok) "OK" else "FAIL",
+                "modelo" to model.offlineId, "rota" to rota.id, "status" to outcome.status.name,
+                "chars" to outcome.text.length, "pss_inicio_kb" to pssInicio,
+                "pss_modelo_kb" to pssModelo, "pss_em_uso_kb" to pssEmUso, "pss_depois_kb" to pssDepois,
+                "ms" to ms,
+            )
+        } catch (t: Throwable) {
+            labLog("produto_arquivo_excecao", "error" to t.toString())
+            done("FAIL", "reason" to "excecao", "error" to t.toString())
+        } finally {
+            runCatching { engine?.close() }
+            runCatching { lease.close() }
+            runCatching { wavTemp?.delete() }
+        }
+    }
+
+    private fun scenarioProdutoAoVivo(
+        model: WhisperLocalModel,
+        rota: PreviewBlockRoute,
+        language: String,
+        audio: File,
+    ) {
+        val pssInicio = produtoPssKb()
+        labLog(
+            "produto_ao_vivo_inicio", "modelo" to model.offlineId, "rota_pedida" to rota.id,
+            "idioma" to language, "audio" to audio.absolutePath, "pss_inicio_kb" to pssInicio,
+        )
+        val shorts = try {
+            produtoShorts(produtoPcmBytes(audio))
+        } catch (t: Throwable) {
+            labLog("produto_audio_invalido", "audio" to audio.absolutePath, "error" to t.toString())
+            done("FAIL", "reason" to "audio_invalido")
+            return
+        }
+        if (shorts.isEmpty()) {
+            done("FAIL", "reason" to "audio_vazio")
+            return
+        }
+        val emulated = intent?.getBooleanExtra("emulated", true) ?: true
+        val speed = intent?.getDoubleExtra("speed", 1.0) ?: 1.0
+        val stopMs = intent?.getLongExtra("stopMs", -1L) ?: -1L
+        val cancelMs = intent?.getLongExtra("cancelMs", -1L) ?: -1L
+        val exitMs = intent?.getLongExtra("exitMs", -1L) ?: -1L
+        val exitConclusion = intent?.getBooleanExtra("exitConclusion", false) == true
+        val followUp = intent?.getBooleanExtra("followUp", false) == true
+        val followMs = intent?.getLongExtra("followMs", 5_000L) ?: 5_000L
+        val waitMs = intent?.getLongExtra("waitMs", 180_000L) ?: 180_000L
+        val previousRoute = LocalAsrSettings.whisperRouteId(model)
+        LocalAsrSettings.setWhisperRoute(model, rota.id)
+        var session: WhisperLiveSession? = null
+        try {
+            val aberto = WhisperLiveSessions.open(
+                this, model.offlineId, language,
+                emulatedPreference = emulated, cancelled = { false },
+            )
+            val s = when (aberto) {
+                is WhisperLiveSessions.Open.Ready -> aberto.session
+                is WhisperLiveSessions.Open.Refused -> {
+                    labLog("produto_ao_vivo_recusa", "motivo" to aberto.reason)
+                    done("FAIL", "reason" to "abertura", "motivo" to aberto.reason)
+                    return
+                }
+            }
+            session = s
+            val sink = ProdutoLiveSink()
+            s.setPreviewSink(sink)
+            val pssModelo = produtoPssKb()
+            val rotaEfetiva = when (aberto) {
+                is WhisperLiveSessions.Open.Ready -> aberto.route.id
+                else -> rota.id
+            }
+            labLog(
+                "produto_ao_vivo_aberto", "rota_efetiva" to rotaEfetiva,
+                "emulated" to emulated, "pss_modelo_kb" to pssModelo,
+            )
+            val feedStart = SystemClock.elapsedRealtime()
+            val stopAt = AtomicLong(-1L)
+            var acao = "fim"
+            var fed = 0
+            var stopOutcome: TranscriptionOutcome? = null
+            val bloco = 1600
+            var i = 0
+            while (i < shorts.size) {
+                val fedMs = fed.toLong() * 1000L / 16_000L
+                if (cancelMs >= 0L && fedMs >= cancelMs) {
+                    acao = "cancelar"
+                    stopAt.set(SystemClock.elapsedRealtime())
+                    s.requestCancel()
+                    break
+                }
+                if (exitMs >= 0L && fedMs >= exitMs) {
+                    acao = "sair"
+                    stopAt.set(SystemClock.elapsedRealtime())
+                    s.requestCancel()
+                    break
+                }
+                if (stopMs >= 0L && fedMs >= stopMs) {
+                    acao = "parar"
+                    stopAt.set(SystemClock.elapsedRealtime())
+                    stopOutcome = s.stop()
+                    break
+                }
+                val n = minOf(bloco, shorts.size - i)
+                if (!s.offer(shorts.copyOfRange(i, i + n))) {
+                    acao = "recusado"
+                    break
+                }
+                fed += n
+                i += n
+                if (speed > 0.0) {
+                    val sleepMs = (n * 1000L / 16_000L / speed).toLong().coerceAtLeast(1L)
+                    try {
+                        Thread.sleep(sleepMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        acao = "interrompido"
+                        break
+                    }
+                }
+            }
+            if (acao == "fim") {
+                acao = "parar_fim"
+                stopAt.set(SystemClock.elapsedRealtime())
+                stopOutcome = s.stop()
+            }
+            if ((acao == "parar_fim" || acao == "parar") && exitConclusion) {
+                val pendente = stopOutcome?.pendingConclusion == true
+                labLog("produto_saida_conclusao", "conclusao_pendente_t1" to pendente)
+                // A saída da tela durante a conclusão é o requestCancel não
+                // bloqueante; o worker libera tudo sozinho.
+                s.requestCancel()
+            }
+            val gotT2 = try {
+                sink.t2Latch.await(waitMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+            val pssEmUso = produtoPssKb()
+            val t1 = sink.t1.get()
+            val t2 = sink.t2.get()
+            val texto = sink.finalText.get().ifEmpty { t2?.text ?: t1?.text.orEmpty() }
+            val pararAt = stopAt.get()
+            val t1Ms = if (pararAt > 0L && sink.t1At.get() > 0L) sink.t1At.get() - pararAt else -1L
+            val t2Ms = if (pararAt > 0L && sink.t2At.get() > 0L) sink.t2At.get() - pararAt else -1L
+            val telaMs = if (sink.firstTextAt.get() > 0L) sink.firstTextAt.get() - feedStart else -1L
+            labLog(
+                "produto_ao_vivo_resultado",
+                "acao" to acao, "t2_recebido" to gotT2,
+                "t1_status" to t1?.status?.name, "t1_parcial" to t1?.partial,
+                "t1_pendente" to t1?.pendingConclusion, "t1_chars" to (t1?.text?.length ?: -1),
+                "t2_status" to t2?.status?.name, "t2_parcial" to t2?.partial,
+                "t2_chars" to (t2?.text?.length ?: -1), "t2_interno_ms" to sink.t2Ms.get(),
+                "t1_ms" to t1Ms, "t2_ms" to t2Ms, "tela_com_fala_ms" to telaMs,
+                "parar_status" to stopOutcome?.status?.name,
+                "parar_pendente" to stopOutcome?.pendingConclusion,
+                "parar_chars" to (stopOutcome?.text?.length ?: -1),
+                "falhas_rota" to sink.routeFailures.get(),
+                "pss_em_uso_kb" to pssEmUso, "texto_sha256" to sha256(texto.toByteArray(Charsets.UTF_8)),
+            )
+            if (stopOutcome != null) {
+                labLog(
+                    "produto_ao_vivo_parar",
+                    "status" to stopOutcome.status.name, "parcial" to stopOutcome.partial,
+                    "pendente" to stopOutcome.pendingConclusion,
+                    "fase" to stopOutcome.phase, "motivo" to stopOutcome.message,
+                    "chars" to stopOutcome.text.length,
+                )
+            }
+            produtoSalvarTexto("produto-ao-vivo-$runId.txt", texto)
+            s.close()
+            val terminou = s.awaitFinished(20_000L)
+            session = null
+            val pssDepois = produtoPssKb()
+            labLog(
+                "produto_ao_vivo_fim", "worker_terminou" to terminou,
+                "pss_depois_kb" to pssDepois, "texto_chars" to texto.length,
+            )
+            var followOk = true
+            if (followUp) {
+                followOk = produtoFollowUp(model, rota, language, shorts, emulated, speed, followMs, waitMs)
+                labLog("produto_followup", "ok" to followOk)
+            }
+            val ok = gotT2 && t2 != null && followOk &&
+                t2.status != TranscriptionOutcome.Status.FAILURE
+            done(
+                if (ok) "OK" else "FAIL",
+                "modelo" to model.offlineId, "rota" to rotaEfetiva, "acao" to acao,
+                "texto_chars" to texto.length, "t2_status" to t2?.status?.name,
+                "t1_ms" to t1Ms, "t2_ms" to t2Ms, "tela_com_fala_ms" to telaMs,
+                "pss_inicio_kb" to pssInicio, "pss_modelo_kb" to pssModelo,
+                "pss_em_uso_kb" to pssEmUso, "pss_depois_kb" to pssDepois,
+                "followup_ok" to followOk, "texto_sha256" to sha256(texto.toByteArray(Charsets.UTF_8)),
+            )
+        } catch (t: Throwable) {
+            labLog("produto_ao_vivo_excecao", "error" to t.toString())
+            done("FAIL", "reason" to "excecao", "error" to t.toString())
+        } finally {
+            runCatching { session?.close() }
+            runCatching { session?.awaitFinished(20_000L) }
+            runCatching { LocalAsrSettings.setWhisperRoute(model, previousRoute) }
+        }
+    }
+
+    private fun produtoFollowUp(
+        model: WhisperLocalModel,
+        rota: PreviewBlockRoute,
+        language: String,
+        shorts: ShortArray,
+        emulated: Boolean,
+        speed: Double,
+        followMs: Long,
+        waitMs: Long,
+    ): Boolean {
+        val aberto = WhisperLiveSessions.open(
+            this, model.offlineId, language,
+            emulatedPreference = emulated, cancelled = { false },
+        )
+        val s = when (aberto) {
+            is WhisperLiveSessions.Open.Ready -> aberto.session
+            is WhisperLiveSessions.Open.Refused -> {
+                labLog("produto_followup_recusa", "motivo" to aberto.reason)
+                return false
+            }
+        }
+        val sink = ProdutoLiveSink()
+        s.setPreviewSink(sink)
+        val limite = minOf(shorts.size, (followMs * 16_000L / 1000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+        val bloco = 1600
+        var i = 0
+        while (i < limite) {
+            val n = minOf(bloco, limite - i)
+            if (!s.offer(shorts.copyOfRange(i, i + n))) break
+            i += n
+            if (speed > 0.0) {
+                try {
+                    Thread.sleep(((n * 1000L / 16_000L / speed).toLong()).coerceAtLeast(1L))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        val stop = s.stop()
+        val got = try {
+            sink.t2Latch.await(waitMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        val t2 = sink.t2.get()
+        val t1Ms = if (sink.t1At.get() > 0L) sink.t1At.get() - t0 else -1L
+        val t2Ms = if (sink.t2At.get() > 0L) sink.t2At.get() - t0 else -1L
+        val text = sink.finalText.get().ifEmpty { t2?.text.orEmpty() }
+        produtoSalvarTexto("produto-ao-vivo-$runId-followup.txt", text)
+        labLog(
+            "produto_followup_resultado", "t2_recebido" to got,
+            "t1_status" to stop.status.name, "t1_pendente" to stop.pendingConclusion,
+            "t1_ms" to t1Ms, "t2_ms" to t2Ms, "t2_status" to t2?.status?.name,
+            "chars" to text.length, "rota" to rota.id,
+        )
+        s.close()
+        s.awaitFinished(20_000L)
+        return got && t2 != null && t2.status != TranscriptionOutcome.Status.FAILURE
+    }
+
     // ---------------------------------------------------------------- cenários
 
     private fun runScenario(name: String) {
@@ -2027,6 +2505,10 @@ class WhisperLabActivity : Activity() {
                 "s12" -> scenarioS12(mode.ifEmpty { "pending2" })
                 "s13" -> scenarioS13(mode.ifEmpty { "live-out" })
                 "s14" -> scenarioS14(mode.ifEmpty { "ok" })
+                // INT-2B §5 — entradas de laboratório do caminho do produto.
+                "produto" -> scenarioProduto(mode.ifEmpty { "ao-vivo" })
+                "produto-ao-vivo" -> scenarioProduto("ao-vivo")
+                "produto-arquivo" -> scenarioProduto("arquivo")
                 // R14/E1 — importação de MODELO pelo fluxo SAF real + transcrição.
                 "s15" -> scenarioS15(mode.ifEmpty { "import" })
                 "s15" -> scenarioS15()

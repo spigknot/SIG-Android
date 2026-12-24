@@ -752,45 +752,75 @@ class WhisperSessionController(
      * de A que roda depois de B jamais libera o contexto de B. No modo legado
      * (sem tokens) mantém-se o gate por geração, pois o nativo não distingue
      * donos. */
-    fun releaseAsync(generation: Long) {
+    fun releaseAsync(generation: Long) = releaseAsync(generation, onComplete = null)
+
+    /**
+     * INT-2B §2.4 — variante que avisa quando a liberação terminou. O
+     * [onComplete] roda no executor de release, depois de o nativo liberar o
+     * contexto (e depois do lock); é o sinal para o produto só devolver a
+     * reserva quando o modelo já saiu da memória. [releaseAsync] sem callback
+     * continua voltando antes da liberação física.
+     */
+    fun releaseAsync(generation: Long, onComplete: (() -> Unit)?) {
         // R5/A2: captura o HANDLE do job já na chamadora — a poda da tabela
         // (retenção de 64) não pode perder a referência enquanto a tarefa
         // aguarda o coordinator; o token continua sendo o do BINDING.
         val capturedJob = jobFor(generation)
         try {
             releaseExecutor.execute {
-                coordinator.lock()
                 try {
-                    val job = capturedJob ?: jobFor(generation)
-                    if (job == null) {
-                        // Geração desconhecida (fora da tabela/negativa): NUNCA
-                        // chutar token — release vira no-op observável.
-                        logError("releaseAsync: geração $generation desconhecida; nada a liberar", null)
-                        return@execute
+                    coordinator.lock()
+                    try {
+                        val job = capturedJob ?: jobFor(generation)
+                        if (job == null) {
+                            // Geração desconhecida (fora da tabela/negativa): NUNCA
+                            // chutar token — release vira no-op observável.
+                            logError("releaseAsync: geração $generation desconhecida; nada a liberar", null)
+                            return@execute
+                        }
+                        val binding = awaitBindingTimeLimited(job, RELEASE_BINDING_WAIT_MS)
+                        if (binding == null) {
+                            logError("releaseAsync: binding da geração $generation indisponível; nada a liberar", null)
+                            return@execute
+                        }
+                        if (binding.owned) {
+                            gateway.releaseModelOwned(binding.nativeOwner)
+                        } else {
+                            // R5/A3: política explícita de memória no modo legado
+                            // (sem tokens): libera se a geração ainda é a dona, OU se
+                            // foi a última INVALIDADA sem sucessor (destroy) — um
+                            // release atrasado de A com B no comando não libera B.
+                            if (!canReleaseLegacy(generation)) return@execute
+                            gateway.releaseModel()
+                        }
+                    } catch (t: Throwable) {
+                        logError("releaseModel falhou", t)
+                    } finally {
+                        coordinator.unlock()
                     }
-                    val binding = awaitBindingTimeLimited(job, RELEASE_BINDING_WAIT_MS)
-                    if (binding == null) {
-                        logError("releaseAsync: binding da geração $generation indisponível; nada a liberar", null)
-                        return@execute
-                    }
-                    if (binding.owned) {
-                        gateway.releaseModelOwned(binding.nativeOwner)
-                    } else {
-                        // R5/A3: política explícita de memória no modo legado
-                        // (sem tokens): libera se a geração ainda é a dona, OU se
-                        // foi a última INVALIDADA sem sucessor (destroy) — um
-                        // release atrasado de A com B no comando não libera B.
-                        if (!canReleaseLegacy(generation)) return@execute
-                        gateway.releaseModel()
-                    }
-                } catch (t: Throwable) {
-                    logError("releaseModel falhou", t)
                 } finally {
-                    coordinator.unlock()
+                    runCatching { onComplete?.invoke() }
                 }
             }
         } catch (t: Throwable) {
             logError("não foi possível enfileirar releaseModel", t)
+            runCatching { onComplete?.invoke() }
+        }
+    }
+
+    /**
+     * INT-2B §2.4 — espera a liberação com teto. `false` = o executor/nativo
+     * não confirmou a saída do modelo dentro de [timeoutMs]; o chamador registra
+     * e NÃO devolve a reserva como se tivesse saído.
+     */
+    fun releaseAndAwait(generation: Long, timeoutMs: Long): Boolean {
+        val done = CountDownLatch(1)
+        releaseAsync(generation) { done.countDown() }
+        return try {
+            done.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
         }
     }
 

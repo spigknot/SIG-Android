@@ -566,7 +566,8 @@ class PreviewBlockSession(
     /** `true` quando a conclusão (T2) ainda tem bloco aberto a decodificar. */
     fun conclusionPending(): Boolean = synchronized(lock) { track.conclusionPending() }
 
-    fun terminal(endSample: Long): JobTerminalState = synchronized(lock) { track.terminal(endSample) }
+    fun terminal(endSample: Long, stopPending: Boolean = false): JobTerminalState =
+        synchronized(lock) { track.terminal(endSample, stopPending) }
     fun exportText(endSample: Long): String = synchronized(lock) { track.exportText(endSample) }
 
     /**

@@ -59,8 +59,9 @@ sealed class LiveChunkResult {
     ) : LiveChunkResult()
 
     /** Falha (status error, exceção, chunkWav, status perdido) — conta em
-     * failedSamples e apresenta motivo; NÃO vira silêncio. */
-    data class Failed(val reason: String) : LiveChunkResult()
+     * failedSamples e apresenta motivo; NÃO vira silêncio. [origemHtp] marca a
+     * falha da rota NPU que o produto NÃO deve refazer na CPU (INT-2B §2.7). */
+    data class Failed(val reason: String, val origemHtp: Boolean = false) : LiveChunkResult()
 
     data class Cancelled(val reason: String) : LiveChunkResult()
 }

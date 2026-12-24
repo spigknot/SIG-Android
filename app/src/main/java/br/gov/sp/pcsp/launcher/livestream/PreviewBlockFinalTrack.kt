@@ -421,20 +421,23 @@ class PreviewBlockFinalTrack(
      * Terminal honesto da trilha final. [endSample] é o fim lógico da sessão
      * (finalAudioEnd no Parar; total capturado no EOF).
      */
-    fun terminal(endSample: Long = this.endSample): JobTerminalState {
-        terminalCache?.let { if (endSample == this.endSample) return it }
-        val state = computeTerminal(endSample)
-        terminalCache = state
+    fun terminal(endSample: Long = this.endSample, stopPending: Boolean = false): JobTerminalState {
+        if (!stopPending) terminalCache?.let { if (endSample == this.endSample) return it }
+        val state = computeTerminal(endSample, stopPending)
+        if (!stopPending) terminalCache = state
         return state
     }
 
-    private fun computeTerminal(end: Long): JobTerminalState {
+    private fun computeTerminal(end: Long, stopPending: Boolean): JobTerminalState {
         if (cancelled) return JobTerminalState.CANCELLED
         if (sessionError != null) return JobTerminalState.ERROR
         if (list.any { isOpen(it.state) }) {
             // ASW7A2 §2.4 — aberto com Parar pedido = PARTIAL com os trechos
             // marcados e conclusão devida (T1); sem Parar pedido, é erro.
-            return if (stopRequested) JobTerminalState.PARTIAL else JobTerminalState.ERROR
+            // INT-2B §2.1 — o Parar pode estar pendente no controlador antes
+            // de o orquestrador marcar a trilha (decode em voo além do T1):
+            // continua "em conclusão", nunca erro.
+            return if (stopRequested || stopPending) JobTerminalState.PARTIAL else JobTerminalState.ERROR
         }
         if (list.any { it.state == PreviewBlockState.CANCELLED }) return JobTerminalState.CANCELLED
         val partial = list.any {
@@ -599,6 +602,8 @@ data class PreviewBlockDecode(
     val error: String? = null,
     val decodeS: Double = 0.0,
     val route: String? = null,
+    /** INT-2B §2.7 — a falha veio da rota NPU e não pode virar CPU em silêncio. */
+    val origemHtp: Boolean = false,
 )
 
 /** Classificação do desfecho de um bloco; `IO_FAILED` é o único retentável. */

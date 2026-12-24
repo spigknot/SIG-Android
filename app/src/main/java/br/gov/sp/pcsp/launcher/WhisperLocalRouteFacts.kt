@@ -67,6 +67,18 @@ object WhisperLocalRouteFacts {
     private fun npuKey(model: WhisperLocalModel): String =
         "${WhisperPackageKind.NPU_MODEL.id}:${model.ortModel}"
 
+    /**
+     * INT-2B §4 — caminho do ggml CONFERIDO (presença + tamanho completo) para
+     * o produto carregar em CPU. `null` = ausente/corrompido; o chamador recusa
+     * com motivo, sem baixar nem trocar de modelo.
+     */
+    fun ggmlFile(context: Context, model: WhisperLocalModel): File? {
+        val dir = context.getExternalFilesDir("whisper_models")
+            ?: File(context.filesDir, "whisper_models")
+        val file = File(dir, model.ggmlFileName)
+        return file.takeIf { it.isFile && DownloadFileStorage.isComplete(it, model.ggmlBytes) }
+    }
+
     private fun ggmlState(context: Context, model: WhisperLocalModel): WhisperPackageState {
         val dir = context.getExternalFilesDir("whisper_models")
             ?: File(context.filesDir, "whisper_models")

@@ -59,7 +59,8 @@ interface WhisperLiveDecoder {
     fun decodeBlock(pcm: ByteArray, blockIndex: Int, cancel: () -> Boolean): PreviewBlockDecode
 }
 
-/** Resultado terminal publicado pelo controlador (T1 e T2). */data class WhisperLiveTerminal(
+/** Resultado terminal publicado pelo controlador (T1 e T2). */
+data class WhisperLiveTerminal(
     val terminal: JobTerminalState,
     val outcome: TranscriptionOutcome,
     val finalText: String,
@@ -143,6 +144,8 @@ class WhisperLiveController(
         open fun onTerminalSummary(session: LiveStreamSession, terminal: WhisperLiveTerminal) {}
         /** T2: uma vez com o texto final completo. */
         open fun onT2(terminal: WhisperLiveTerminal) {}
+        /** INT-2B §2.7 — falha imediata da rota (NPU) num trecho. */
+        open fun onRouteFailure(route: String, reason: String) {}
     }
 
     private val startedAt = jobStartedAtMs
@@ -207,8 +210,8 @@ class WhisperLiveController(
 
     private fun applyStop(sessao: LiveStreamSession, nowMs: Long) {
         val stopRes = sessao.requestStop(nowMs)
+        stopClickAtMs = nowMs
         if (previewBlocksMode) {
-            stopClickAtMs = nowMs
             stopEndSample = stopRes.finalAudioEndSample
             val emVoo = inFlightStartedAtMs > 0L
             stopRemainingMs = if (emVoo) {
@@ -237,6 +240,9 @@ class WhisperLiveController(
         cancelled = true
         blocks?.markCancelled()
         session?.cancel()
+        // INT-2B §2.3 — o nativo não consulta a lambda de cancelamento: o
+        // cancelamento explícito precisa chegar até ele (cancelamento por dono).
+        runCatching { preemptNative?.invoke() }
     }
 
     /** INT-2A §2.11 — mesma sinalização, com o nome não bloqueante da interface. */
@@ -259,10 +265,15 @@ class WhisperLiveController(
         if (pb != null) {
             val end = previewBlocksEndSample.takeIf { it > 0L } ?: (session?.capturedSamples() ?: 0L)
             val texto = runCatching { pb.exportText(end) }.getOrDefault(finalText)
-            val estado = runCatching { pb.terminal(end) }.getOrNull() ?: JobTerminalState.PARTIAL
+            val estado = runCatching {
+                pb.terminal(end, stopPending = pendingConclusion || stopRequested)
+            }.getOrNull() ?: JobTerminalState.PARTIAL
             return outcomeOf(estado, texto, pendingConclusion)
         }
-        val texto = finalText
+        // INT-2B §2.2 — no streaming direto o texto que já está na tela precisa
+        // voltar no Parar; `finalText` só é preenchido no fim da sessão.
+        val texto = runCatching { session?.displayText() }.getOrNull().orEmpty()
+            .ifBlank { finalText }
         val estado = t1?.terminal ?: JobTerminalState.PARTIAL
         return outcomeOf(estado, texto, pendingConclusion)
     }
@@ -766,13 +777,16 @@ class WhisperLiveController(
                     finalText = textoReal,
                     pendingConclusion = false,
                     capturedSamples = sessao.capturedSamples(),
-                    durationMs = clockMs() - startedAt,
+                    // INT-2B §2.3 — do Parar até o texto completo, não a duração
+                    // total da sessão.
+                    durationMs = t2Ms,
                 )
                 t2 = t2Terminal
                 hooks.onT2(t2Terminal)
                 return WhisperLiveResult(t1Terminal, t2Terminal, capturaMs)
             } else {
-                val t2Terminal = t1Terminal.copy(pendingConclusion = false)
+                val t2Ms = if (stopClickAtMs > 0L) clockMs() - stopClickAtMs else 0L
+                val t2Terminal = t1Terminal.copy(pendingConclusion = false, durationMs = t2Ms)
                 t2 = t2Terminal
                 hooks.onT2(t2Terminal)
                 return WhisperLiveResult(t1Terminal, t2Terminal, capturaMs)
@@ -912,6 +926,9 @@ class WhisperLiveController(
                 br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode(pcmRead = leitura)
             }
             is LiveChunkResult.Failed -> {
+                // INT-2B §2.7 — falha da NPU avisa a tela na hora; o trecho
+                // fica parcial e a sessão permanece na mesma rota.
+                if (result.origemHtp) hooks.onRouteFailure(rotaDecode, result.reason)
                 if (falhaDecode.get() == null) {
                     falhaDecode.set(
                         LiveDecodeFailure(
@@ -988,6 +1005,9 @@ class WhisperLiveController(
         return try {
             val r = decoder.decodeBlock(pcm, blockIndex) {
                 cancelled || externallyCancelled() || isScreenExit()
+            }
+            if (r.kind == PreviewBlockDecodeKind.FAILED && r.origemHtp) {
+                hooks.onRouteFailure(route, r.error ?: "falha da rota")
             }
             val s = (clockMs() - t0) / 1000.0
             when {

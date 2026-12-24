@@ -274,10 +274,13 @@ class Int2aCorrecoesTest {
         assertTrue("reserve aceita cancelamento no open", src.contains("LocalAsrOperations.reserve(cancelled)"))
         assertTrue("open guarda o lease", src.contains("val guard = ReservationGuard(lease)"))
         assertTrue("open transfere o lease só ao devolver a sessão", src.contains("guard.transfer()"))
-        assertTrue(
-            "finally devolve o lease em toda saída",
-            src.contains("if (guard.release()) runCatching { packageHandle?.close() }"),
-        )
+        val fim = src.indexOf("if (guard.release())")
+        assertTrue("finally devolve o lease em toda saída", fim >= 0)
+        val cauda = src.substring(fim, minOf(src.length, fim + 900))
+        assertTrue("saída de falha fecha o pacote", cauda.contains("packageHandle?.close()"))
+        // INT-2B §4: a saída de falha também solta o modelo nativo e o agendador.
+        assertTrue("saída de falha solta o modelo nativo", cauda.contains("WhisperProductNative.release"))
+        assertTrue("saída de falha desliga o agendador", cauda.contains("scheduler?.shutdownNow()"))
     }
 
     @Test(timeout = 30_000)

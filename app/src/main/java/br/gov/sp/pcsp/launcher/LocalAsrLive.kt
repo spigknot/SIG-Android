@@ -39,6 +39,13 @@ interface PreviewSink {
 
     /** T2: emitido uma única vez com o texto final completo. */
     fun onConclusionFinished(outcome: TranscriptionOutcome, finalText: String, t2Ms: Long)
+
+    /**
+     * INT-2B §2.7 — falha imediata da rota (ex.: NPU) num trecho: o trecho sai
+     * parcial com [reason] e a sessão segue na mesma rota. Método opcional;
+     * quem não o implementa ignora o aviso. O aviso chega na thread da sessão.
+     */
+    fun onRouteFailure(route: String, reason: String) {}
 }
 
 /**
@@ -49,12 +56,14 @@ interface PreviewSink {
  * - [setPaused] liga/desliga a pausa: áudio pausado não entra na sessão e os
  *   blocos seguem contíguos;
  * - [stop] devolve o T1 (uma vez) sem cancelar a conclusão em curso; o texto
- *   completo chega pelo T2;
+ *   completo chega pelo T2. **Pode esperar**: não chame na thread da tela;
  * - [requestCancel] pede o cancelamento SEM bloquear (seguro na thread da
  *   tela) e [cancel] é a variante que espera o terminal;
  * - [setPreviewSink] liga o sink de atualizações; quem chega depois recebe o
  *   texto atual e os terminais já emitidos, uma vez cada;
- * - [close] libera motor, arquivos temporários e reserva; idempotente.
+ * - [close] libera motor, arquivos temporários e reserva; idempotente. **Também
+ *   pode esperar**: não chame na thread da tela. Ao sair da tela, use
+ *   [requestCancel]; a sessão libera tudo sozinha no fim do worker.
  */
 interface LocalAsrLive : Closeable {
     fun offer(pcm: ShortArray): Boolean

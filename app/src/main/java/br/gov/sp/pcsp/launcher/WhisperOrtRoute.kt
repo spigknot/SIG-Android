@@ -102,6 +102,51 @@ object WhisperOrtRoute {
         get() = cacheParaTeste ?: cache
 
     /**
+     * INT-2B §2.8 — fecha as sessões ORT em cache (modelo sai da memória) e
+     * devolve `false` se havia uso/compute ativo. O chamador só pode liberar o
+     * registro de uso do pacote DEPOIS desta chamada, e a reserva depois do
+     * registro.
+     */
+    internal fun fecharSessoesOrt(): Boolean = cacheEfetivo.closeAll()
+
+    /**
+     * INT-2B §2.8 — mesma operação, com espera limitada para um compute/uso que
+     * esteja terminando no worker: o registro de uso só pode cair depois de o
+     * cache devolver `true`. Devolve `false` no teto (o chamador registra e não
+     * libera o registro).
+     */
+    internal fun fecharSessoesOrtComEspera(timeoutMs: Long = 2_000L): Boolean {
+        var fechou = fecharSessoesOrt()
+        val limite = System.nanoTime() + timeoutMs * 1_000_000L
+        while (!fechou && System.nanoTime() < limite) {
+            try {
+                Thread.sleep(10L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+            fechou = fecharSessoesOrt()
+        }
+        return fechou
+    }
+
+    /**
+     * INT-2B §3 — produtor de ARQUIVO do motor novo: o mesmo cache, runtime e
+     * contabilidade de falhas HTP da rota, sem a Activity, o `active` ou a
+     * reserva da página antiga. O chamador abre o pacote por `openVersion`.
+     */
+    internal fun criarProdutorParaArquivo(tokenizer: WhisperOrtTokenizer): WhisperOrtTranscriptionProducer =
+        WhisperOrtTranscriptionProducer(
+            cacheEfetivo,
+            tokenizer,
+            runtimeVersion = ORT_RUNTIME,
+            aoFalharHtp = { motivo, identidade, fase ->
+                WhisperOrtHtpRota.registrarFalha(motivo, identidade, fase = fase)
+            },
+            aoSucessoHtp = { identidade -> WhisperOrtHtpRota.registrarSucesso(identidade) },
+        )
+
+    /**
      * `true` quando [motivoRecusa] de recusa pode oferecer a troca para whisper.cpp.
      *
      * Delega à porta pura (verificável em JVM).
@@ -437,6 +482,8 @@ object WhisperOrtRoute {
         onPartialText: ((String) -> Unit)? = null,
         onRotaEfetiva: ((String) -> Unit)? = null,
         aoVivo: Boolean = true,
+        permitirReplayCpuPorFalhaHtp: Boolean = true,
+        permitirReplayCpuPorReplanejado: Boolean = true,
     ): (ByteArray, () -> Boolean) -> LiveChunkResult {
         val nativas = NativeDependencyManager.loadOrtRuntime(app)
         if (nativas.isFailure) {
@@ -474,6 +521,9 @@ object WhisperOrtRoute {
                 // ASW5F §2.2 — só o caminho ao vivo liga teto + detector de loop.
                 // ASW6B §2.2 — o laboratório escolhe o mesmo preparo com aoVivo=false.
                 aoVivo = aoVivo,
+                // INT-2B §2.7 — o produto não troca de rota em silêncio.
+                permitirReplayCpuPorFalhaHtp = permitirReplayCpuPorFalhaHtp,
+                permitirReplayCpuPorReplanejado = permitirReplayCpuPorReplanejado,
             ))) {
                 is WhisperOrtTranscriptionProducer.Outcome.Done -> {
                     val t = result.transcript
@@ -497,7 +547,14 @@ object WhisperOrtRoute {
                     }
                 }
                 is WhisperOrtTranscriptionProducer.Outcome.Cancelled -> LiveChunkResult.Cancelled("Onnx RT cancelado")
-                is WhisperOrtTranscriptionProducer.Outcome.Failed -> LiveChunkResult.Failed(result.error)
+                is WhisperOrtTranscriptionProducer.Outcome.Failed ->
+                    LiveChunkResult.Failed(result.error, origemHtp = result.origemHtp)
+                is WhisperOrtTranscriptionProducer.Outcome.Replanejado ->
+                    LiveChunkResult.Failed("pacote trocado durante o uso: ${result.motivo}")
+                is WhisperOrtTranscriptionProducer.Outcome.Capacidade ->
+                    LiveChunkResult.Failed("limite de cache sem replay: ${result.motivo}")
+                is WhisperOrtTranscriptionProducer.Outcome.Busy ->
+                    LiveChunkResult.Failed("sessão ocupada: ${result.reason}")
                 else -> LiveChunkResult.Failed("Segmento Onnx RT recusado: $result")
             }
         }

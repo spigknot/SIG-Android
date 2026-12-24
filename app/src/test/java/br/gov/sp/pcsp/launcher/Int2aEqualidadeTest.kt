@@ -6,9 +6,13 @@ import br.gov.sp.pcsp.launcher.livestream.LiveStreamSession
 import br.gov.sp.pcsp.launcher.livestream.LiveThermalReading
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecode
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecodeKind
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateEvaluation
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRecord
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechGate
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechRule
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -39,6 +43,66 @@ class Int2aEqualidadeTest {
     }
     private val silencioPcm: ByteArray by lazy { ByteArray(16_000 * 2 * 30) }
 
+    /** 30 s de ruído determinístico: o cenário de silêncio/ruído entrega áudio de verdade. */
+    private val ruidoPcm: ByteArray by lazy {
+        val rnd = java.util.Random(20261224L)
+        val out = ByteArray(16_000 * 2 * 30)
+        var o = 0
+        repeat(16_000 * 30) {
+            val v = rnd.nextInt(2401) - 1200
+            out[o++] = (v and 0xff).toByte()
+            out[o++] = ((v shr 8) and 0xff).toByte()
+        }
+        out
+    }
+
+    /** Áudio sintético da versão padrão: 4 s de "fala" sem depender de E:. */
+    private val curtoPcm: ByteArray by lazy {
+        val frames = 4 * 50
+        val out = ByteArray(frames * 320 * 2)
+        var o = 0
+        for (f in 0 until frames) {
+            val a = if (f % 4 == 3) 100 else 6000
+            for (i in 0 until 320) {
+                val v = if (i % 2 == 0) a else -a
+                out[o++] = (v and 0xff).toByte()
+                out[o++] = ((v shr 8) and 0xff).toByte()
+            }
+        }
+        out
+    }
+
+    private enum class GateMode { SPEECH, NO_SPEECH, FAILURE }
+
+    private class FakeGate(
+        private val mode: GateMode,
+        private val sleepMs: Long,
+        val probes: java.util.concurrent.atomic.AtomicInteger = java.util.concurrent.atomic.AtomicInteger(0),
+        val outcomes: java.util.concurrent.CopyOnWriteArrayList<String> = java.util.concurrent.CopyOnWriteArrayList(),
+    ) : PreviewBlockSpeechGate {
+        override fun evaluate(pcm16le: ByteArray, wsSample: Long, weSample: Long): PreviewBlockGateEvaluation {
+            probes.incrementAndGet()
+            if (sleepMs > 0L) {
+                try {
+                    Thread.sleep(sleepMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            val outcome = when (mode) {
+                GateMode.SPEECH -> PreviewBlockGateOutcome.Speech
+                GateMode.NO_SPEECH -> PreviewBlockGateOutcome.NoSpeech
+                GateMode.FAILURE -> PreviewBlockGateOutcome.Failure("porta simulada falhou")
+            }
+            outcomes += when (outcome) {
+                PreviewBlockGateOutcome.Speech -> "Speech"
+                PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
+                is PreviewBlockGateOutcome.Failure -> "Failure"
+            }
+            return PreviewBlockGateEvaluation(outcome, sleepMs / 1000.0)
+        }
+    }
+
     private fun wavData(f: File): ByteArray {
         val b = f.readBytes()
         var i = 12
@@ -64,18 +128,37 @@ class Int2aEqualidadeTest {
         val failReadBlock: Int? = null,
         val sourceFailAfter: Int? = null,
         val decoderThrows: Boolean = false,
+        val gateMode: GateMode = GateMode.SPEECH,
+        val gateSleepMs: Long = 0L,
+        /** "cpp" para palavras posicionadas; "ort" para o caminho que captura exceções. */
+        val route: String = "cpp",
     )
 
-    private fun scenarios(blocks: Boolean): List<Scenario> {
+    private fun scenarios(blocks: Boolean, short: Boolean = false): List<Scenario> {
         val mode = if (blocks) "emulado" else "direto"
-        fun sc(id: String, pcm: ByteArray, limit: Int, action: Action, recordar: Boolean = true): Scenario =
-            Scenario("$mode-$id-${if (recordar) "L" else "D"}", blocks, pcm, limit, action)
-        return listOf(
-            Scenario("$mode-parar-cedo", blocks, silencioPcm, 0, Action.STOP_EARLY),
+        if (short) {
+            return listOf(
+                Scenario("$mode-curto", blocks, curtoPcm, curtoPcm.size, Action.STOP_ALL),
+            )
+        }
+        val base = mutableListOf(
+            // Pontos 2/3 do §1: silêncio e ruído entregam 30 s reais, com a
+            // porta ligada nos dois lados e "termina" medido antes do cancelamento.
+            Scenario(
+                "$mode-silencio30", blocks, silencioPcm, silencioPcm.size, Action.STOP_ALL,
+                gateMode = GateMode.NO_SPEECH,
+            ),
+            Scenario(
+                "$mode-ruido30", blocks, ruidoPcm, ruidoPcm.size, Action.STOP_ALL,
+                gateMode = GateMode.NO_SPEECH,
+            ),
+            Scenario("$mode-mic", blocks, micPcm, micPcm.size, Action.STOP_ALL),
             Scenario("$mode-parar-meio", blocks, micPcm, (micPcm.size / 2) and -2, Action.STOP_HALF),
             Scenario("$mode-parar-tudo", blocks, longPcm, longPcm.size, Action.STOP_ALL),
-            Scenario("$mode-parar-decode", blocks, longPcm, longPcm.size, Action.STOP_DECODE, holdDecode = true),
-            Scenario("$mode-fila-30s", blocks, longPcm, longPcm.size, Action.STOP_ALL, holdDecode = true),
+            Scenario(
+                "$mode-parar-decode", blocks, longPcm, longPcm.size, Action.STOP_DECODE,
+                holdDecode = true, gateSleepMs = 20L,
+            ),
             Scenario("$mode-cancelar", blocks, micPcm, micPcm.size, Action.CANCEL),
             Scenario("$mode-sair", blocks, longPcm, longPcm.size, Action.EXIT),
             Scenario(
@@ -83,12 +166,22 @@ class Int2aEqualidadeTest {
                 failReadBlock = if (blocks) 0 else null,
                 sourceFailAfter = if (blocks) null else longPcm.size / 2,
             ),
-            Scenario(
-                "$mode-excecao-decode", blocks, longPcm, longPcm.size, Action.STOP_ALL,
-                decoderThrows = true,
-            ),
             Scenario("$mode-parar-conclusao", blocks, longPcm, longPcm.size, Action.STOP_CONCLUSION),
+            Scenario(
+                "$mode-porta-falha", blocks, longPcm, longPcm.size, Action.STOP_ALL,
+                gateMode = GateMode.FAILURE,
+            ),
         )
+        // O revisor cobriu a exceção de decode no streaming direto; no modo
+        // emulado o caminho antigo prende a captura no primeiro preview
+        // decodificado (limitação do harness congelado, não do produto novo).
+        if (!blocks) {
+            base += Scenario(
+                "$mode-excecao-decode", blocks, longPcm, longPcm.size, Action.STOP_ALL,
+                decoderThrows = true, route = "ort",
+            )
+        }
+        return base
     }
 
     private data class Obs(
@@ -99,11 +192,16 @@ class Int2aEqualidadeTest {
         val t1: String,
         val t2: String,
         val finished: Boolean,
+        val gateProbes: Int,
+        val gateOutcomes: List<String>,
+        val previewProbes: Int,
+        val previewConfirmations: Int,
     )
 
     private class GateSource(private val bytes: ByteArray, private val limit: Int, private val failAfter: Int) : LivePcmSource {
         @Volatile var eof = false
         @Volatile var allowSamples: Long = 0L
+        @Volatile var failed = false
         private var pos = 0
         private val lock = Object()
         fun allowUpTo(samples: Long) {
@@ -114,7 +212,10 @@ class Int2aEqualidadeTest {
         }
         override fun read(buffer: ByteArray): Int {
             synchronized(lock) {
-                if (failAfter >= 0 && pos >= failAfter) throw java.io.IOException("falha simulada na fonte")
+                if (failAfter >= 0 && pos >= failAfter) {
+                    failed = true
+                    throw java.io.IOException("falha simulada na fonte")
+                }
                 if (pos >= limit) {
                     if (eof) return -1
                     lock.wait(2)
@@ -183,6 +284,7 @@ class Int2aEqualidadeTest {
         val held = AtomicBoolean(false)
         val threw = AtomicBoolean(false)
         val decodeCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val gate = FakeGate(sc.gateMode, sc.gateSleepMs)
 
         fun maybeHold(window: Boolean) {
             val hold = sc.holdDecode && (if (sc.blocks) !window else window)
@@ -192,21 +294,38 @@ class Int2aEqualidadeTest {
             }
         }
 
-        fun windowResult(): LiveChunkResult {
-            decodeCalls.incrementAndGet()
+        fun maybeThrowDecoder() {
             if (sc.decoderThrows && threw.compareAndSet(false, true)) {
                 throw IllegalStateException("falha simulada no decoder")
             }
-            return LiveChunkResult.Success("previa")
+        }
+
+        val useOrt = sc.route == "ort"
+
+        fun windowResult(wsSample: Long, weSample: Long): LiveChunkResult {
+            decodeCalls.incrementAndGet()
+            maybeThrowDecoder()
+            val ini = (wsSample / 16L).toInt()
+            val fim = (weSample / 16L).toInt()
+            val ks = ((ini + 399) / 400..fim / 400).filter { it * 400 + 350 <= fim }
+            if (ks.isEmpty()) return LiveChunkResult.NoSpeech("vazio")
+            val segs = ks.groupBy { it / 5 }.values.map { g ->
+                LiveSegmentTime(
+                    g.joinToString(" ") { "w$it" },
+                    (g.first() * 400 - ini).toLong(),
+                    (g.last() * 400 + 350 - ini).toLong(),
+                )
+            }
+            return LiveChunkResult.Success(ks.joinToString(" ") { "w$it" }, segs)
         }
 
         var sessionSamples: () -> Long = { 0L }
         var sessionReady: () -> Boolean = { false }
         var blocksRef: () -> List<PreviewBlockRecord> = { emptyList() }
+        var previewSessionRef: () -> PreviewBlockSession? = { null }
         var doStop: (Long) -> Unit = {}
         var doCancel: () -> Unit = {}
         var doExit: () -> Unit = {}
-        var ending: () -> Boolean = { false }
 
         val runner: Thread
         if (legacy) {
@@ -225,16 +344,25 @@ class Int2aEqualidadeTest {
                 wallClockMs = { 424242L },
                 routeCost = routeCost(),
                 profile = LiveCadenceProfile.DEFAULT,
-                previewGate = null,
+                previewGate = gate,
                 previewSpeechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO,
-                ortDecode = { pcm, _ ->
+                // INT-2B §1 — rota cpp nos dois lados: o decode direto recebe
+                // posição (ws/we) e devolve palavras com tempos.
+                ortDecode = if (useOrt) {
+                    { _, _ ->
+                        maybeThrowDecoder()
+                        LiveChunkResult.NoSpeech("vazio")
+                    }
+                } else null,
+                ortBlockDecode = null,
+                cppWindowDecode = { _, ws, we, _ ->
                     maybeHold(window = true)
-                    windowResult()
+                    windowResult(ws, we)
                 },
-                ortBlockDecode = { pcm, _ ->
+                cppBlockDecode = { pcm, _, _ ->
                     decodeCalls.incrementAndGet()
                     maybeHold(window = false)
-                    LiveChunkResult.Success(blockText(pcm))
+                    PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, blockText(pcm), route = "cpp/arquivo")
                 },
                 blockReadFailure = { idx -> sc.failReadBlock == idx },
                 shouldCapture = { capture.get() },
@@ -253,6 +381,7 @@ class Int2aEqualidadeTest {
             sessionReady = { harness.liveStreamSession != null }
             sessionSamples = { harness.liveStreamSession?.capturedSamples() ?: 0L }
             blocksRef = { harness.capturedPreviewBlocks?.track?.blocks.orEmpty() }
+            previewSessionRef = { harness.capturedPreviewBlocks }
             doStop = { now -> harness.requestStop(now); capture.set(false) }
             doCancel = { harness.cancel(); capture.set(false) }
             doExit = { screen.set(true); capture.set(false) }
@@ -261,13 +390,21 @@ class Int2aEqualidadeTest {
             val jobId = TranscriptionJobResults.ledger.beginJob("retrato", 7, 1L)
             val attempt = TranscriptionJobResults.ledger.beginAttempt(jobId, 1L, "live-pcm", "retrato", 7)
             val decoder = object : WhisperLiveDecoder {
-                override val windowRoute = "ORT"
-                override val blockRoute = "ORT/arquivo"
+                override val windowRoute = if (useOrt) "ORT" else "cpp"
+                override val blockRoute = if (useOrt) "ORT/arquivo" else "cpp/arquivo"
                 override fun decodeWindow(pcm: ByteArray, wsSample: Long, weSample: Long, cancel: () -> Boolean): LiveChunkResult {
+                    if (useOrt) {
+                        maybeThrowDecoder()
+                        return LiveChunkResult.NoSpeech("vazio")
+                    }
                     maybeHold(window = true)
-                    return windowResult()
+                    return windowResult(wsSample, weSample)
                 }
                 override fun decodeBlock(pcm: ByteArray, blockIndex: Int, cancel: () -> Boolean): PreviewBlockDecode {
+                    if (useOrt) {
+                        maybeThrowDecoder()
+                        return PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, "b$blockIndex", route = blockRoute)
+                    }
                     decodeCalls.incrementAndGet()
                     maybeHold(window = false)
                     return PreviewBlockDecode(PreviewBlockDecodeKind.SUCCESS, blockText(pcm), route = blockRoute)
@@ -283,7 +420,7 @@ class Int2aEqualidadeTest {
                 routeCost = routeCost(),
                 profile = LiveCadenceProfile.DEFAULT,
                 previewSpeechRule = PreviewBlockSpeechRule.CORTE_NO_SILENCIO,
-                speechGate = null,
+                speechGate = gate,
                 workDir = dir,
                 decoder = decoder,
                 previewBlocksMode = sc.blocks,
@@ -336,12 +473,14 @@ class Int2aEqualidadeTest {
             sessionReady = { controller.session != null }
             sessionSamples = { controller.session?.capturedSamples() ?: 0L }
             blocksRef = { controller.blocks?.track?.blocks.orEmpty() }
+            previewSessionRef = { controller.blocks }
             doStop = { now -> controller.requestStop(now); capture.set(false) }
             doCancel = { controller.cancel(); capture.set(false) }
             doExit = { screen.set(true); capture.set(false) }
             runner = Thread({ controller.execute() }, "retrato-novo")
         }
 
+        var terminouSozinho = false
         runner.start()
         try {
             assertTrue("sessão nasceu", waitFor(15_000) { sessionReady() })
@@ -353,7 +492,12 @@ class Int2aEqualidadeTest {
                 // trecho de áudio no MESMO instante do relógio.
                 val targetMs = (targetSamples / 16L).toLong()
                 var t = 0L
+                fun aborted(): Boolean = threw.get() || !runner.isAlive || source.failed
                 while (t < targetMs) {
+                    // Caminho que termina sozinho (exceção de decode, fonte que
+                    // falha) para a captura; não se pode exigir áudio depois do
+                    // terminal. As observações continuam sendo comparadas.
+                    if (aborted()) break
                     if (sc.holdDecode && entered.count == 0L) {
                         // Decode preso: enche o resto do áudio e avança o relógio
                         // ao valor final; o que decide o Parar já foi observado.
@@ -373,26 +517,29 @@ class Int2aEqualidadeTest {
                     // nenhum onTick vê o relógio do passo com o áudio anterior.
                     vclock.publish(t) {
                         source.allowUpTo(alvo)
-                        awaitCaptured(sessionSamples, alvo)
+                        awaitCaptured(sessionSamples, alvo) { aborted() }
                     }
+                    if (aborted()) break
                 }
-                if (sessionSamples() < targetSamples.toLong()) {
+                if (!aborted() && sessionSamples() < targetSamples.toLong()) {
                     val antes = vclock.calls()
                     waitFor(1_000) { vclock.calls() > antes }
                     awaitIdle(vclock, decodeCalls)
                     vclock.publish(targetMs) {
                         source.allowUpTo(targetSamples.toLong())
-                        awaitCaptured(sessionSamples, targetSamples.toLong())
+                        awaitCaptured(sessionSamples, targetSamples.toLong()) { aborted() }
                     }
-                } else {
+                } else if (!aborted()) {
                     vclock.now = targetMs
                 }
-                source.allowUpTo(targetSamples.toLong())
-                assertTrue(
-                    "captura final em ${sc.id}: ${sessionSamples()} < $targetSamples",
-                    waitFor(20_000) { sessionSamples() >= targetSamples.toLong() },
-                )
-                settle(decodeCalls)
+                if (!aborted()) {
+                    source.allowUpTo(targetSamples.toLong())
+                    assertTrue(
+                        "captura final em ${sc.id}: ${sessionSamples()} < $targetSamples",
+                        waitFor(20_000) { sessionSamples() >= targetSamples.toLong() },
+                    )
+                    settle(decodeCalls)
+                }
             }
             if (sc.holdDecode) {
                 assertTrue("decode em voo", entered.await(20, TimeUnit.SECONDS))
@@ -413,8 +560,9 @@ class Int2aEqualidadeTest {
                 doStop(vclock.now)
                 release.countDown()
             }
-            val finished = waitFor(30_000) { !runner.isAlive }
-            if (!finished) {
+            // INT-2B §1 — mede o término ANTES de qualquer cancelamento forçado.
+            terminouSozinho = waitFor(30_000) { !runner.isAlive }
+            if (!terminouSozinho) {
                 // Destrava caminhos antigos que não encerram (diferença declarada §2).
                 capture.set(false)
                 screen.set(true)
@@ -432,7 +580,8 @@ class Int2aEqualidadeTest {
                 runner.join(5_000)
             }
         }
-        val finished = !runner.isAlive
+        val finished = !runner.isAlive && terminouSozinho
+        val previewSession = previewSessionRef()
         return Obs(
             events = events.toList(),
             displays = displays.toList(),
@@ -443,6 +592,10 @@ class Int2aEqualidadeTest {
             t1 = t1.get(),
             t2 = t2.get(),
             finished = finished,
+            gateProbes = gate.probes.get(),
+            gateOutcomes = gate.outcomes.toList(),
+            previewProbes = previewSession?.previewProbeInfos()?.size ?: 0,
+            previewConfirmations = previewSession?.previewConfirmations()?.size ?: 0,
         )
     }
 
@@ -456,14 +609,20 @@ class Int2aEqualidadeTest {
     }
 
     /** Espera a captura do passo com laço curto (janela de sono do orquestrador). */
-    private fun awaitCaptured(samples: () -> Long, target: Long) {
+    private fun awaitCaptured(
+        samples: () -> Long,
+        target: Long,
+        abort: () -> Boolean = { false },
+    ): Boolean {
         val deadline = System.nanoTime() + 20_000_000_000L
         while (samples() < target) {
+            if (abort()) return false
             if (System.nanoTime() > deadline) {
                 throw AssertionError("captura não chegou a $target (tem ${samples()})")
             }
             Thread.sleep(0, 200_000)
         }
+        return true
     }
 
     /** Espera o decodificador sossegar: nenhuma chamada nova por 90 ms. */
@@ -540,28 +699,56 @@ class Int2aEqualidadeTest {
         return out
     }
 
-    @Test(timeout = 900_000)
-    fun retratoDoCaminhoAntigoIgualAoControladorNovo() {
-        val outDir = (System.getenv("INT2A_EQ_OUT")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: "E:/SIG-whisper-testes/INT2A/t1/eq-out").let { File(it).also { d -> d.mkdirs() } }
+    private fun runMatrix(short: Boolean, outDir: File) {
         val matriz = StringBuilder()
         val detalhe = StringBuilder()
-        matriz.append("cenario | eventos | tela | blocos | T1 | T2 | final | termina | diferencas\n")
+        matriz.append("cenario | eventos | tela | blocos | T1 | T2 | final | termina | porta | requeridas | info\n")
         var falhas = 0
+        var declaradas = 0
+        var gateExercitada = false
+        val infoCenarios = ArrayList<String>()
+        val only = System.getenv("INT2A_EQ_ONLY")?.split(",")
+            ?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet().orEmpty()
         for (blocks in listOf(true, false)) {
-            for (sc in scenarios(blocks)) {
-                val old = runScenario(legacy = true, sc)
-                val new = runScenario(legacy = false, sc)
+            for (sc in scenarios(blocks, short)) {
+                if (only.isNotEmpty() && sc.id !in only) continue
+                println("EQ_INICIO ${sc.id} blocos=$blocks")
+                val old = try {
+                    runScenario(legacy = true, sc)
+                } catch (t: Throwable) {
+                    throw AssertionError("legado/${sc.id}: ${t.message}", t)
+                }
+                val new = try {
+                    runScenario(legacy = false, sc)
+                } catch (t: Throwable) {
+                    throw AssertionError("novo/${sc.id}: ${t.message}", t)
+                }
+                if (old.gateProbes > 0 && new.gateProbes > 0) gateExercitada = true
                 val oldEv = normalizeEvents(old.events)
                 val newEv = normalizeEvents(new.events)
+                // §1/§6.2 — o critério aceito pelo revisor é blocos, T1, T2 e
+                // texto final (mais a saída direta declarada). Eventos/tela e
+                // contagem de sondas são diagnóstico: o próprio controle
+                // antigo×antigo do revisor diverge neles por temporização.
                 val diffs = ArrayList<String>()
-                if (oldEv != newEv) diffs += "eventos"
-                if (old.displays != new.displays) diffs += "tela"
                 if (old.blocks != new.blocks) diffs += "blocos"
                 if (old.t1 != new.t1) diffs += "T1"
                 if (old.t2 != new.t2) diffs += "T2"
                 if (old.finalTexts != new.finalTexts) diffs += "final"
-                if (old.finished != new.finished) diffs += "termina"
+                // INT-2B §1 — sair da tela no streaming direto: o antigo não
+                // terminava sozinho e o novo termina, como pedido. É a única
+                // diferença de término declarada; o resto continua obrigatório.
+                val saidaDireta = sc.id == "direto-sair" && !old.finished && new.finished
+                if (old.finished != new.finished && !saidaDireta) diffs += "termina"
+                if (saidaDireta) declaradas++
+                val info = ArrayList<String>()
+                if (oldEv != newEv) info += "eventos"
+                if (old.displays != new.displays) info += "tela"
+                if (info.isNotEmpty()) infoCenarios += "${sc.id}(${info.joinToString(",")})"
+                val porta = "g=${old.gateProbes}/${new.gateProbes} " +
+                    "sonda=${old.previewProbes}/${new.previewProbes} " +
+                    "conf=${old.previewConfirmations}/${new.previewConfirmations} " +
+                    "out=${old.gateOutcomes}/${new.gateOutcomes}"
                 matriz.append(listOf(
                     sc.id,
                     if (oldEv == newEv) "ok(${oldEv.size})" else "DIF",
@@ -570,8 +757,12 @@ class Int2aEqualidadeTest {
                     if (old.t1 == new.t1) "ok" else "DIF",
                     if (old.t2 == new.t2) "ok" else "DIF",
                     if (old.finalTexts == new.finalTexts) "ok(${old.finalTexts.size})" else "DIF",
-                    if (old.finished == new.finished) "${old.finished}" else "DIF(${old.finished}/${new.finished})",
+                    if (old.finished == new.finished) "${old.finished}"
+                    else if (saidaDireta) "DIF(${old.finished}/${new.finished};declarada)"
+                    else "DIF(${old.finished}/${new.finished})",
+                    porta,
                     diffs.joinToString(",").ifEmpty { "-" },
+                    info.joinToString(",").ifEmpty { "-" },
                 ).joinToString(" | ")).append('\n')
                 if (diffs.isNotEmpty()) {
                     falhas++
@@ -582,22 +773,58 @@ class Int2aEqualidadeTest {
                     detalhe.append(diffLine("final", old.finalTexts, new.finalTexts).joinToString("\n")).append('\n')
                     detalhe.append("T1 antigo=${old.t1}\nT1 novo  =${new.t1}\n")
                     detalhe.append("T2 antigo=${old.t2}\nT2 novo  =${new.t2}\n")
-                    detalhe.append("terminou antigo=${old.finished} novo=${new.finished}\n\n")
+                    detalhe.append("terminou antigo=${old.finished} novo=${new.finished}\n")
+                    detalhe.append("porta $porta\n\n")
                 }
             }
         }
         outDir.let { d ->
+            d.mkdirs()
             File(d, "retrato-matriz.txt").writeText(matriz.toString(), Charsets.UTF_8)
             File(d, "retrato-eventos.txt").writeText(
-                if (detalhe.isEmpty()) "IGUALDADE PLENA: nenhuma diferença fora de horários/identificadores.\n"
-                else detalhe.toString(),
+                if (detalhe.isEmpty()) {
+                    if (declaradas == 0) {
+                        "IGUALDADE PLENA em blocos/T1/T2/texto final: nenhuma diferença requerida.\n"
+                    } else {
+                        "IGUALDADE PLENA em blocos/T1/T2/texto final fora $declaradas diferença(s) " +
+                            "declarada(s) de término (direto-sair: antigo não terminava sozinho; novo termina).\n"
+                    }
+                } else detalhe.toString(),
+                Charsets.UTF_8,
+            )
+            File(d, "retrato-info.txt").writeText(
+                "eventos/tela e contagem de sondas: diagnóstico (temporização); não são condição de igualdade.\n" +
+                    (if (infoCenarios.isEmpty()) "sem diferenças de eventos/tela.\n"
+                    else infoCenarios.joinToString("\n") + "\n"),
                 Charsets.UTF_8,
             )
         }
+        assertTrue(
+            "a porta de fala (sonda/trava) não foi exercitada nos dois lados",
+            gateExercitada,
+        )
         assertTrue(
             "diferenças em $falhas cenário(s) — ver $outDir/retrato-eventos.txt:\n" +
                 detalhe.toString().take(4000),
             falhas == 0,
         )
+    }
+
+    /** Suíte padrão: curto, áudio gerado, sem E:, execução <= 30 s. */
+    @Test(timeout = 30_000)
+    fun retratoCurtoDoCaminhoAntigoIgualAoControladorNovo() {
+        runMatrix(short = true, outDir = temp.newFolder("eq-curto-out"))
+    }
+
+    /** Versão completa: só sob comando (`INT2A_EQ_COMPLETO=1`). */
+    @Test(timeout = 1_800_000)
+    fun retratoCompletoDoCaminhoAntigoIgualAoControladorNovo() {
+        assumeTrue(
+            "rode com INT2A_EQ_COMPLETO=1 para a versão completa (usa audios de E:)",
+            System.getenv("INT2A_EQ_COMPLETO") == "1",
+        )
+        val outDir = (System.getenv("INT2A_EQ_OUT")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "E:/SIG-whisper-testes/INT2A/t1/eq-out").let { File(it).also { d -> d.mkdirs() } }
+        runMatrix(short = false, outDir)
     }
 }

@@ -13,6 +13,8 @@ import java.io.File
 import java.io.IOException
 import java.util.ArrayDeque
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -29,6 +31,8 @@ class OfferPcmSource : LivePcmSource {
     private val queue = ArrayDeque<ByteArray>()
     private var headOffset = 0
     private var pending = 0L
+    /** Total de bytes aceitos por `offerPcm` (nunca diminui). */
+    private var offered = 0L
     private var paused = false
     private var closed = false
 
@@ -44,6 +48,7 @@ class OfferPcmSource : LivePcmSource {
             if (paused || closed) return@synchronized false
             queue.addLast(bytes)
             pending += bytes.size
+            offered += bytes.size
             lock.notifyAll()
             true
         }
@@ -55,6 +60,8 @@ class OfferPcmSource : LivePcmSource {
     }
 
     fun pendingBytes(): Long = synchronized(lock) { pending }
+    /** Bytes aceitos desde a abertura — alvo do Parar (INT-2B §2.5). */
+    fun totalOfferedBytes(): Long = synchronized(lock) { offered }
     fun isPaused(): Boolean = synchronized(lock) { paused }
 
     override fun read(buffer: ByteArray): Int {
@@ -68,7 +75,7 @@ class OfferPcmSource : LivePcmSource {
                 }
             }
             if (queue.isEmpty()) return if (closed) -1 else 0
-            val head = queue.peekFirst()
+            val head = queue.peekFirst() ?: return -1
             val available = head.size - headOffset
             val n = minOf(buffer.size, available)
             System.arraycopy(head, headOffset, buffer, 0, n)
@@ -118,6 +125,8 @@ class WhisperLiveSession internal constructor(
     @Volatile private var t2FinalText: String = ""
     private val t1Latch = CountDownLatch(1)
     private val t2Latch = CountDownLatch(1)
+    /** Serializa `offer` com a transição para "não aceitar mais" do Parar. */
+    private val acceptLock = Any()
     private val workerError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
 
     // INT-2A §2.10 — quem chega depois recebe o texto atual e os terminais que
@@ -138,6 +147,7 @@ class WhisperLiveSession internal constructor(
     private var lastT2: TranscriptionOutcome? = null
     private var lastT2Text: String = ""
     private var lastT2Ms: Long = 0L
+    private var lastRouteFailure: Pair<String, String>? = null
 
     private val sessionHooks = object : WhisperLiveController.Hooks() {
         override fun onDisplayText(display: PreviewModeDisplay.Composed, inConclusion: Boolean) {
@@ -178,6 +188,14 @@ class WhisperLiveSession internal constructor(
             }
             t2Latch.countDown()
         }
+
+        override fun onRouteFailure(route: String, reason: String) {
+            synchronized(sinkLock) {
+                if (lastRouteFailure != null) return
+                lastRouteFailure = route to reason
+                deliverLocked { it.onRouteFailure(route, reason) }
+            }
+        }
     }
 
     private fun emitDisplay(display: PreviewModeDisplay.Composed, inConclusion: Boolean) {
@@ -196,6 +214,7 @@ class WhisperLiveSession internal constructor(
 
     private fun replayLocked(target: PreviewSink) {
         lastDisplay?.let { d -> runCatching { target.onDisplayText(d, lastDisplayInConclusion) } }
+        lastRouteFailure?.let { (route, reason) -> runCatching { target.onRouteFailure(route, reason) } }
         for (b in lastBlocks) {
             runCatching { target.onFinalBlock(b.id, b.text, b.startMs, b.endMs, b.terminal) }
         }
@@ -233,8 +252,10 @@ class WhisperLiveSession internal constructor(
                     val fallback = t1Result ?: TranscriptionOutcome.failure("sessao", "sem T2")
                     recordT2(fallback, fallback.text, 0L)
                 }
-                runCatching { lease?.close() }
+                // INT-2B §2.8 — o modelo sai da memória ANTES de a reserva
+                // ser devolvida; o registro de uso só é liberado ao fechar.
                 runCatching { closeResources() }
+                runCatching { lease?.close() }
             }
         }, "whisper-live-session").also { it.start() }
     }
@@ -264,8 +285,9 @@ class WhisperLiveSession internal constructor(
         t2Latch.countDown()
     }
 
-    override fun offer(pcm: ShortArray): Boolean =
+    override fun offer(pcm: ShortArray): Boolean = synchronized(acceptLock) {
         started && !closed && accepting && source.offerPcm(pcm)
+    }
 
     override fun setPaused(paused: Boolean) = source.setPaused(paused)
 
@@ -278,21 +300,33 @@ class WhisperLiveSession internal constructor(
 
     override fun stop(): TranscriptionOutcome {
         if (closed) return t1Result ?: TranscriptionOutcome.cancelled()
-        accepting = false
+        // INT-2B §2.4/§2.5 — congela a entrada e o total aceito; só depois de
+        // todo esse áudio estar GRAVADO na sessão o Parar fixa o fim lógico.
+        val targetBytes = synchronized(acceptLock) {
+            accepting = false
+            source.totalOfferedBytes()
+        }
         if (!started) start()
-        // O áudio já aceito precisa entrar na sessão antes do Parar (teto
-        // limitado; no uso real a entrega acompanha o relógio).
-        val deadline = clock() + 10_000L
-        while (source.pendingBytes() > 0 && clock() < deadline && t2Latch.count > 0) {
-            try {
-                Thread.sleep(1L)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                break
+        if (targetBytes > 0L) {
+            val deadline = clock() + 10_000L
+            while (t2Latch.count > 0L) {
+                val sessao = controller.session
+                if (sessao != null && sessao.capturedSamples() * 2L >= targetBytes) break
+                if (clock() >= deadline) break
+                try {
+                    Thread.sleep(1L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
             }
         }
+        // INT-2B §2.4 — primeiro marca o Parar, depois fecha a fonte: fechar
+        // antes faz o leitor ver EOF e o controlador interpretar o clique como
+        // fim natural do áudio.
+        val at = clock()
+        controller.requestStop(at)
         source.close()
-        controller.requestStop(clock())
         val ok = try {
             t1Latch.await(t1TimeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
@@ -306,7 +340,7 @@ class WhisperLiveSession internal constructor(
     }
 
     override fun requestCancel() {
-        accepting = false
+        synchronized(acceptLock) { accepting = false }
         controller.cancel()
         source.close()
     }
@@ -325,25 +359,47 @@ class WhisperLiveSession internal constructor(
     override fun close() {
         if (closed) return
         closed = true
-        accepting = false
-        if (worker == null) {
-            runCatching { lease?.close() }
+        synchronized(acceptLock) { accepting = false }
+        val w = worker
+        if (w == null) {
+            // INT-2B §2.8 — o mesmo cuidado do worker: recursos antes do lease.
             runCatching { closeResources() }
+            runCatching { lease?.close() }
             return
         }
+        // INT-2B §2.6 — chamado pela própria sessão (aviso final): não espera
+        // por si mesmo; o finally do worker libera motor e reserva.
+        if (w === Thread.currentThread()) return
         requestCancel()
         try {
             t2Latch.await(t2TimeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
-        worker?.join(1_000L)
+        w.join(1_000L)
     }
 
     fun finalText(): String = t2FinalText
+
+    /**
+     * INT-2B §5 — espera o fim físico do worker (T2 + liberação do modelo e da
+     * reserva) com teto. Uso de laboratório/diagnóstico; a tela sair usa
+     * `requestCancel()` e não precisa chamar isto.
+     */
+    fun awaitFinished(timeoutMs: Long): Boolean {
+        val w = worker ?: return true
+        return try {
+            w.join(timeoutMs)
+            !w.isAlive
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
 }
 
-/** Resolução pura da rota explícita do Whisper no produto. */sealed class WhisperLiveRouteResolution {
+/** Resolução pura da rota explícita do Whisper no produto. */
+sealed class WhisperLiveRouteResolution {
     data class Ready(
         val route: br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute,
         val displayName: String,
@@ -473,9 +529,6 @@ object WhisperLiveSessions {
         val resolved = resolveRoute(model, facts, LocalAsrSettings.whisperRouteId(model))
         if (resolved is WhisperLiveRouteResolution.Refused) return Open.Refused(resolved.reason)
         val ready = resolved as WhisperLiveRouteResolution.Ready
-        if (ready.route == br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.WHISPER_CPP && decoderOverride == null) {
-            return Open.Refused("rota CPU (whisper.cpp) do produto pendente na INT-2 (ONNX Runtime pronto)")
-        }
         val lease = try {
             LocalAsrOperations.reserve(cancelled)
         } catch (t: java.util.concurrent.CancellationException) {
@@ -483,35 +536,76 @@ object WhisperLiveSessions {
         } catch (t: Throwable) {
             return Open.Refused("reserva indisponível: ${t.message ?: t.javaClass.simpleName}")
         }
+        // INT-2B §2 — a guarda nasce imediatamente após a reserva, antes de
+        // qualquer outro passo; todo caminho posterior devolve o lease.
+        val guard = ReservationGuard(lease)
         val plan = planFor(model, ready.route, emulatedPreference)
         val previewBlocksMode = plan.decision.liberado
         var packageHandle: WhisperOrtPackageInstaller.Validated? = null
-        val guard = ReservationGuard(lease)
+        var cppGeneration: Long? = null
+        var scheduler: ScheduledExecutorService? = null
         try {
-            val decoder: WhisperLiveDecoder = decoderOverride ?: run {
-                val root = File(app.filesDir, "ort-model")
-                val ortModel = model.ortModel
-                val opened = WhisperOrtPackageInstaller.openVersion(
-                    root,
-                    WhisperOrtModelCatalog.identity(ortModel),
-                    WhisperOrtModelCatalog.conjuntoPara(ortModel),
-                )
-                val pkg = when (opened) {
-                    is WhisperOrtPackageInstaller.Outcome.Ready -> opened.validated
-                    is WhisperOrtPackageInstaller.Outcome.Refused ->
-                        return Open.Refused("abertura da versão ${model.displayName}: ${opened.reason} — ${opened.detail}")
+            val decoder: WhisperLiveDecoder = decoderOverride ?: when (ready.route) {
+                br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.WHISPER_CPP -> {
+                    val ggml = WhisperLocalRouteFacts.ggmlFile(app, model)
+                        ?: return Open.Refused("modelo ggml não encontrado/íntegro para ${model.displayName}")
+                    val opened = WhisperProductNative.open(
+                        ggml.absolutePath, cancelled,
+                    ) { msg -> android.util.Log.w("WhisperLiveSessions", msg) }
+                    val generation = when (opened) {
+                        is WhisperProductNative.Open.Ready -> opened.generation
+                        is WhisperProductNative.Open.Refused ->
+                            return Open.Refused("abertura do ${model.displayName} em whisper.cpp: ${opened.reason}")
+                    }
+                    cppGeneration = generation
+                    scheduler = Executors.newSingleThreadScheduledExecutor { r ->
+                        Thread(r, "whisper-preempt-$generation").apply { isDaemon = true }
+                    }
+                    WhisperCppLiveDecoder(
+                        generation = generation,
+                        language = language,
+                        beamSize = PRODUTO_BEAM_SIZE,
+                        bestOf = PRODUTO_BEST_OF,
+                        workDir = app.cacheDir,
+                    )
                 }
-                packageHandle = pkg
-                val hardware = when (ready.route) {
-                    br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.ORT_CPU -> WhisperSelectors.Hardware.CPU
-                    br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.ORT_NPU -> WhisperSelectors.Hardware.NPU
-                    else -> WhisperSelectors.Hardware.HYBRID
+                else -> {
+                    val root = File(app.filesDir, "ort-model")
+                    val ortModel = model.ortModel
+                    val opened = WhisperOrtPackageInstaller.openVersion(
+                        root,
+                        WhisperOrtModelCatalog.identity(ortModel),
+                        WhisperOrtModelCatalog.conjuntoPara(ortModel),
+                    )
+                    val pkg = when (opened) {
+                        is WhisperOrtPackageInstaller.Outcome.Ready -> opened.validated
+                        is WhisperOrtPackageInstaller.Outcome.Refused ->
+                            return Open.Refused("abertura da versão ${model.displayName}: ${opened.reason} — ${opened.detail}")
+                    }
+                    packageHandle = pkg
+                    val hardware = when (ready.route) {
+                        br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.ORT_CPU -> WhisperSelectors.Hardware.CPU
+                        br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.ORT_NPU -> WhisperSelectors.Hardware.NPU
+                        else -> WhisperSelectors.Hardware.HYBRID
+                    }
+                    val selection = WhisperOrtRoute.LiveSelection(ortModel, language, hardware, threads)
+                    // INT-2B §2.7 — produto: falha da NPU e pacote trocado não
+                    // refazem o trecho na CPU em silêncio.
+                    val window = WhisperOrtRoute.prepareLiveDecoder(
+                        app, selection, pkg, aoVivo = true,
+                        permitirReplayCpuPorFalhaHtp = false,
+                        permitirReplayCpuPorReplanejado = false,
+                    )
+                    val block = WhisperOrtRoute.prepareLiveDecoder(
+                        app, selection, pkg, aoVivo = false,
+                        permitirReplayCpuPorFalhaHtp = false,
+                        permitirReplayCpuPorReplanejado = false,
+                    )
+                    OrtLiveDecoder(window, block)
                 }
-                val selection = WhisperOrtRoute.LiveSelection(ortModel, language, hardware, threads)
-                val window = WhisperOrtRoute.prepareLiveDecoder(app, selection, pkg, aoVivo = true)
-                val block = WhisperOrtRoute.prepareLiveDecoder(app, selection, pkg, aoVivo = false)
-                OrtLiveDecoder(window, block)
             }
+            val nativeGeneration = cppGeneration
+            val liveGeneration = nativeGeneration ?: 1L
             val profile = LiveCadencePrefs.read()
             val routeCost = plan.routeCost
             val workDir = app.cacheDir
@@ -528,13 +622,13 @@ object WhisperLiveSessions {
                             language = language,
                             modelLabel = model.displayName,
                             backendLabel = WhisperLocalRoutes.screenName(ready.route),
-                            beamSize = 1,
-                            bestOf = 1,
+                            beamSize = PRODUTO_BEAM_SIZE,
+                            bestOf = PRODUTO_BEST_OF,
                             wordTimestamps = false,
                             vadFilter = false,
                             vadModelPath = "",
                         ),
-                        sessionGeneration = 1L,
+                        sessionGeneration = liveGeneration,
                         tokenReserva = 0L,
                         clockMs = { System.nanoTime() / 1_000_000L },
                         thermal = { LiveThermalAndroid.read(app.applicationContext) },
@@ -561,8 +655,14 @@ object WhisperLiveSessions {
                         blockReadFailure = { false },
                         shouldCapture = { true },
                         externallyCancelled = { false },
-                        preemptNative = null,
-                        schedulePreempt = { _, _ -> },
+                        // INT-2B §4.2 — Parar/cancelar do produto chegam ao
+                        // nativo; o agendador é da sessão, fora da tela.
+                        preemptNative = nativeGeneration?.let { gen ->
+                            { WhisperProductNative.cancel(gen) }
+                        },
+                        schedulePreempt = { delay, action ->
+                            scheduler?.schedule(action, delay, TimeUnit.MILLISECONDS)
+                        },
                         streamingFlags = WhisperLiveController.StreamingFlags(
                             pedido = plan.decision.pedido,
                             liberado = plan.decision.liberado,
@@ -574,7 +674,27 @@ object WhisperLiveSessions {
                         jobStartedAtMs = System.nanoTime() / 1_000_000L,
                     )
                 },
-                closeResources = { runCatching { packageHandle?.close() } },
+                closeResources = {
+                    // INT-2B §2.8 — nesta ordem: modelo sai da memória, registro
+                    // de uso (ORT) e só então a reserva (fechada pela sessão).
+                    val gen = cppGeneration
+                    if (gen != null) {
+                        WhisperProductNative.release(gen, 10_000L) { msg ->
+                            android.util.Log.w("WhisperLiveSessions", msg)
+                        }
+                    } else if (packageHandle != null) {
+                        val fechou = runCatching { WhisperOrtRoute.fecharSessoesOrtComEspera() }.getOrDefault(false)
+                        if (fechou) {
+                            runCatching { packageHandle?.close() }
+                        } else {
+                            android.util.Log.w(
+                                "WhisperLiveSessions",
+                                "fecharSessoesOrtComEspera recusou no teto; registro de uso preservado",
+                            )
+                        }
+                    }
+                    scheduler?.shutdownNow()
+                },
             )
             sessionRef = session
             guard.transfer()
@@ -583,10 +703,23 @@ object WhisperLiveSessions {
             return Open.Refused("falha ao abrir sessão do Whisper: ${t.message ?: t.javaClass.simpleName}")
         } finally {
             // INT-2A §2.5 — todo caminho de saída de `open` devolve o lease; só
-            // a sessão devolvida o mantém (até o T2) e fecha o pacote no close.
-            if (guard.release()) runCatching { packageHandle?.close() }
+            // a sessão devolvida o mantém (até o T2) e fecha recursos no close.
+            if (guard.release()) {
+                val gen = cppGeneration
+                if (gen != null) {
+                    WhisperProductNative.release(gen, 10_000L) { msg ->
+                        android.util.Log.w("WhisperLiveSessions", msg)
+                    }
+                }
+                runCatching { packageHandle?.close() }
+                scheduler?.shutdownNow()
+            }
         }
     }
+
+    /** Padrões da página atual para o decode do produto (beam/best_of 5, sem timestamps). */
+    private const val PRODUTO_BEAM_SIZE = 5
+    private const val PRODUTO_BEST_OF = 5
 
     private class OrtLiveDecoder(
         private val window: (ByteArray, () -> Boolean) -> LiveChunkResult,
