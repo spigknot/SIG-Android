@@ -5,6 +5,7 @@ import br.gov.sp.pcsp.launcher.livestream.LiveDecodeFailure
 import br.gov.sp.pcsp.launcher.livestream.LiveDecodePhase
 import br.gov.sp.pcsp.launcher.livestream.LivePassOutcome
 import br.gov.sp.pcsp.launcher.livestream.LivePassPlan
+import br.gov.sp.pcsp.launcher.livestream.LivePassStallGuard
 import br.gov.sp.pcsp.launcher.livestream.LivePcmWindowGate
 import br.gov.sp.pcsp.launcher.livestream.LivePcmWindowRead
 import br.gov.sp.pcsp.launcher.livestream.LiveRouteCost
@@ -28,6 +29,7 @@ import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechRule
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockState
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockStopPolicy
 import br.gov.sp.pcsp.launcher.livestream.PreviewPassDecode
+import br.gov.sp.pcsp.launcher.livestream.Reason
 import br.gov.sp.pcsp.launcher.livestream.SegmentTime
 import java.io.File
 import java.io.IOException
@@ -155,6 +157,15 @@ class WhisperLiveController(
     private val chunkIndexSeq = AtomicInteger(0)
     private val falhaDecode = AtomicReference<LiveDecodeFailure?>(null)
     private val preemptado = AtomicBoolean(false)
+    /** INT-3 §2.2 — passada presa: o vigia pediu cancelamento nativo fora do Parar. */
+    private val stallPreempt = AtomicBoolean(false)
+    private val passStall = LivePassStallGuard()
+    private data class DirectPassDecode(
+        val decode: br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode,
+        val stallPreempted: Boolean,
+        val elapsedMs: Long,
+        val startedAtMs: Long,
+    )
     private var eofDrained = false
     private var previewBlocksStopped = false
     private var previewBlocksEndSample = 0L
@@ -620,16 +631,38 @@ class WhisperLiveController(
                                 "\"pad_samples\":${plan.padSamples}"
                         )
                         val tracesAntes = sessao.traces.size
-                        val decodeStart = clockMs()
-                        val decode = decodificador.decode(plan.wsSample, plan.weSample, plan.level, plan.padSamples)
+                        val pass = decodeDirectPass(sessao, plan, decodificador)
+                        val decode = pass.decode
+                        val decodeStart = pass.startedAtMs
                         val falha = falhaDecode.getAndSet(null)
+                        val passPreempted = preemptado.getAndSet(false) || pass.stallPreempted
+                        // INT-3 §2.2 — passada presa interrompida no nativo:
+                        // descarta sem aplicar nem avançar; a próxima cobre o
+                        // mesmo trecho com mais áudio.
+                        if (pass.stallPreempted && falha == null &&
+                            decode.words.isEmpty() && decode.segments.isEmpty() &&
+                            !sessao.isStopRequested() && sessao.discardPreemptedPass(plan)
+                        ) {
+                            event(
+                                "live_stream_pass_preempted", plan.passIndex,
+                                "\"ws\":${plan.wsSample / 16},\"we\":${plan.weSample / 16}," +
+                                    "\"reason\":\"${plan.reason.name}\",\"elapsed_ms\":${pass.elapsedMs}," +
+                                    "\"budget_ms\":${passStall.orcamentoMs((plan.weSample - plan.wsSample).coerceAtLeast(0L))}," +
+                                    "\"razao_medida\":${passStall.razaoMedida() ?: -1.0}"
+                            )
+                            publishDirect(sessao)
+                            continue
+                        }
+                        if (!passPreempted && falha == null) {
+                            passStall.registrar((plan.weSample - plan.wsSample).coerceAtLeast(0L), pass.elapsedMs)
+                        }
                         val outcome = if (falha != null) {
                             registrarFalha(falha)
                             sessao.onPassFailed(plan, falha)
                         } else {
                             sessao.onPassCompleted(
                                 plan, decode,
-                                preempted = preemptado.getAndSet(false),
+                                preempted = passPreempted,
                                 decodeStartedAtMs = decodeStart,
                             )
                         }
@@ -658,14 +691,24 @@ class WhisperLiveController(
                         while (guard++ < 2000 && !sessao.isStopRequested()) {
                             val dp = sessao.nextDrainPlan() ?: break
                             val tracesAntes = sessao.traces.size
-                            val decodeStart = clockMs()
-                            val decode = decodificador.decode(dp.wsSample, dp.weSample, dp.level, dp.padSamples)
+                            val pass = decodeDirectPass(sessao, dp, decodificador)
+                            val decode = pass.decode
                             val falha = falhaDecode.getAndSet(null)
+                            val passPreempted = preemptado.getAndSet(false) || pass.stallPreempted
+                            if (pass.stallPreempted && falha == null &&
+                                decode.words.isEmpty() && decode.segments.isEmpty() &&
+                                !sessao.isStopRequested() && sessao.discardPreemptedPass(dp)
+                            ) {
+                                continue
+                            }
+                            if (!passPreempted && falha == null) {
+                                passStall.registrar((dp.weSample - dp.wsSample).coerceAtLeast(0L), pass.elapsedMs)
+                            }
                             if (falha != null) {
                                 registrarFalha(falha)
                                 sessao.failDrain(dp, falha)
                             } else {
-                                sessao.completeDrain(dp, decode, decodeStartedAtMs = decodeStart)
+                                sessao.completeDrain(dp, decode, decodeStartedAtMs = pass.startedAtMs)
                             }
                             for (i in tracesAntes until sessao.traces.size) registrarReciboPassada(sessao.traces[i])
                             publishDirect(sessao)
@@ -730,9 +773,19 @@ class WhisperLiveController(
                 JobTerminalState.ERROR -> WhisperResumoStatus.ERRO
             }
             val capturaMs = sessao.capturedSamples() * 1000L / 16_000L
+            // INT-3 §2.6 — no streaming direto o parcial precisa dizer o
+            // motivo (forçadas, descartadas, teto, laço, cobertura...). Sem
+            // isto a tela/resultado mostrava PARTIAL sem explicação.
+            val motivoParcial = if (previewBlocks == null) {
+                WhisperLiveDirectReason.parcial(receipt)
+            } else ""
+            val mensagemT1 = listOf(
+                routeNotices.joinToString("; "),
+                motivoParcial,
+            ).filter { it.isNotBlank() }.joinToString("; ")
             val t1Terminal = WhisperLiveTerminal(
                 terminal = terminal,
-                outcome = outcomeOf(terminal, textoFinal, previewBlocksConclusaoPendente, routeNotices.joinToString("; ")),
+                outcome = outcomeOf(terminal, textoFinal, previewBlocksConclusaoPendente, mensagemT1),
                 finalText = textoFinal,
                 pendingConclusion = previewBlocksConclusaoPendente,
                 capturedSamples = sessao.capturedSamples(),
@@ -856,6 +909,45 @@ class WhisperLiveController(
         return if (message.isBlank()) base else base.copy(message = message)
     }
 
+    /**
+     * INT-3 §2.2 — decodifica uma passada do streaming direto com o vigia de
+     * passada presa. O orçamento é adaptativo (tamanho da janela × velocidade
+     * medida); a passada FINAL do Parar nunca agenda o vigia. O cancelamento
+     * nativo chega pelo callback do decodificador/controller; se a passada
+     * concluir antes do vigia, a marca [`stallPreempt`] é consumida aqui.
+     */
+    private fun decodeDirectPass(
+        sessao: LiveStreamSession,
+        plan: LivePassPlan,
+        decodificador: LiveWindowDecoder,
+    ): DirectPassDecode {
+        val windowSamples = (plan.weSample - plan.wsSample).coerceAtLeast(0L)
+        val finalPass = plan.reason == Reason.FINAL_STOP
+        val budget = if (finalPass) null else passStall.orcamentoMs(windowSamples)
+        val preempt = preemptNative
+        if (budget != null && preempt != null) {
+            schedulePreempt(budget) {
+                if (sessao.isActivePlan(plan) && !sessao.isStopRequested() &&
+                    !sessao.isFinalized() && !sessao.isCancelled() &&
+                    !cancelled && !externallyCancelled()
+                ) {
+                    if (stallPreempt.compareAndSet(false, true)) {
+                        runCatching { preempt.invoke() }
+                    }
+                }
+            }
+        }
+        val start = clockMs()
+        inFlightStartedAtMs = start
+        inFlightEstimateMs = budget?.toDouble() ?: 0.0
+        val decode = decodificador.decode(plan.wsSample, plan.weSample, plan.level, plan.padSamples)
+        val elapsed = (clockMs() - start).coerceAtLeast(0L)
+        inFlightStartedAtMs = 0L
+        inFlightEstimateMs = 0.0
+        val stall = stallPreempt.getAndSet(false)
+        return DirectPassDecode(decode, stall, elapsed, start)
+    }
+
     private fun decodeWindow(
         sessao: LiveStreamSession,
         wsSample: Long,
@@ -924,7 +1016,9 @@ class WhisperLiveController(
                 telemetry = result.telemetry, pcmRead = leitura,
             )
             is LiveChunkResult.Cancelled -> {
-                if (!preemptado.get()) {
+                // INT-3 §2.2 — cancelamento pelo vigia de passada presa não é
+                // falha de rota: o laço do streaming direto descarta a passada.
+                if (!preemptado.get() && !stallPreempt.get()) {
                     falhaDecode.set(
                         LiveDecodeFailure(
                             exceptionType = "LiveChunkResult.Cancelled",
@@ -1244,3 +1338,30 @@ data class WhisperLiveResult(
     val t2: WhisperLiveTerminal,
     val capturaMs: Long,
 )
+
+/**
+ * INT-3 §2.6 — motivo legível do `PARTIAL` do streaming direto, derivado do
+ * recibo terminal (sem texto nem áudio). Cobre todas as chaves que o contrato
+ * usa para fechar parcial; se o contrato latchar parcial sem contador
+ * conhecido, devolve motivo genérico (nunca vazio).
+ */
+internal object WhisperLiveDirectReason {
+    fun parcial(receipt: LiveStopReceipt): String {
+        if (receipt.terminal != JobTerminalState.PARTIAL) return ""
+        val partes = ArrayList<String>()
+        if (receipt.forcedWords > 0) {
+            partes += "${receipt.forcedWords} palavra(s) forçada(s) sem confirmação"
+        }
+        if (receipt.unresolvedDropped > 0) {
+            partes += "${receipt.unresolvedDropped} palavra(s) descartada(s) sem confirmação"
+        }
+        if (receipt.loopHeld > 0) partes += "laço retido (${receipt.loopHeld})"
+        if (receipt.presenceHeld > 0) partes += "presença sem token (${receipt.presenceHeld})"
+        if (receipt.ceilingSeparated > 0) partes += "teto separou ${receipt.ceilingSeparated} palavra(s)"
+        if (receipt.coverageGap > 0) partes += "lacuna de cobertura (${receipt.coverageGap})"
+        if (receipt.lostSamples > 0) partes += "áudio perdido (${receipt.lostSamples} amostra(s))"
+        if (receipt.closureTail > 0) partes += "cauda não confirmada no fechamento (${receipt.closureTail})"
+        if (partes.isEmpty()) partes += "resultado parcial sem detalhe do contrato"
+        return "parcial: " + partes.joinToString(", ")
+    }
+}

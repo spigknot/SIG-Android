@@ -425,6 +425,8 @@ class LiveStreamSession(
 
     /** ASW5B §2.1 — preempções cooperativas disparadas depois do orçamento. */
     private var preemptions: Int = 0
+    /** INT-3 §2.2 — passadas presas interrompidas no nativo (fora do orçamento do clique). */
+    private var stallPreemptions: Int = 0
 
     private var draining: Boolean = false
     private var drainWs: Long = 0L
@@ -936,6 +938,39 @@ class LiveStreamSession(
         return atMs - stopClickMs >= LIVE_INFLIGHT_WAIT_MS
     }
 
+    /**
+     * INT-3 §2.2 — `true` quando [plan] ainda é a passada em voo. Usado pelo
+     * vigia de passada presa antes de cancelar no nativo (um callback atrasado
+     * de uma passada já concluída não pode atingir a seguinte).
+     */
+    @Synchronized
+    fun isActivePlan(plan: LivePassPlan): Boolean = inFlight === plan || drainPending === plan
+
+    /**
+     * INT-3 §2.2 — descarta a passada [plan] interrompida por demora excessiva:
+     * NÃO aplica o decode vazio, NÃO avança `schedWs` e NÃO conta falha; o
+     * áudio continua no buffer/spool e a próxima passada cobre o MESMO trecho
+     * com mais áudio. Vale também para o dreno de EOF (a próxima leitura do
+     * dreno recomeça no mesmo `drainWs`). A passada final (`FINAL_STOP`) nunca
+     * chega aqui.
+     */
+    @Synchronized
+    fun discardPreemptedPass(plan: LivePassPlan): Boolean {
+        if (finalized || cancelled) return false
+        if (plan.reason == Reason.FINAL_STOP) return false
+        if (inFlight === plan) {
+            inFlight = null
+            stallPreemptions += 1
+            return true
+        }
+        if (drainPending === plan) {
+            drainPending = null
+            stallPreemptions += 1
+            return true
+        }
+        return false
+    }
+
     /** Cancelamento do usuário: terminal `CANCELLED`; nada novo é confirmado (ESPEC §3.3). */
     @Synchronized
     fun cancel(): JobTerminalState {
@@ -1355,6 +1390,8 @@ class LiveStreamSession(
 
     /** ASW5B §2.1 — preempções cooperativas contadas (depois do orçamento do clique). */
     fun preemptionCount(): Int = preemptions
+    /** INT-3 §2.2 — passadas presas interrompidas no nativo (não contam como falha). */
+    fun stallPreemptionCount(): Int = stallPreemptions
 
     /** Marca que a passada em voo foi abortada por preempção cooperativa (orçamento do clique). */
     @Synchronized

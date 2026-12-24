@@ -15,7 +15,7 @@ package br.gov.sp.pcsp.launcher
  * `sig_attempt_request.h` → `transcribeOwnedReq`). O que faltava era o PRODUTO
  * pedir isso no caminho ao vivo: aqui está a decisão, PURA e testável em JVM.
  *
- * ## Onde o produto aplica `WinMode.WINDOW` (R06c — fechamento seguro)
+ * ## Onde o produto aplica `WinMode.WINDOW` (R06c + INT-3 §2.1)
  *
  * O produto pede janela **apenas nas PRÉVIAS DESCARTÁVEIS** do `Whisper.cpp`
  * (`WhisperActivity.transcribeLivePreviewCpp`, 2–8 s). É o ÚNICO sítio com
@@ -28,9 +28,11 @@ package br.gov.sp.pcsp.launcher
  * jogado fora. No TEXTO FINAL é inaceitável.
  *
  * Por isso o chunk DEFINITIVO (`transcribeLiveChunk`), o passe de reparo
- * (`transcribeLiveRepairPcm`) e o caminho de ARQUIVO continuam no default seguro
- * (`audio_ctx = 0`, 1.500 posições). A ausência de `WinMode.WINDOW` nesses três
- * caminhos é travada por teste (`R06bAudioCtxLiveTest`).
+ * (`transcribeLiveRepairPcm`), o stream direto do produto
+ * ([WhisperCppLiveDecoder.decodeWindow], INT-3 §2.1), o bloco final e o caminho
+ * de ARQUIVO continuam no default seguro (`audio_ctx = 0`, 1.500 posições). A
+ * ausência de `WinMode.WINDOW` nesses caminhos é travada por teste
+ * (`RevisorInt2cContraprovaTest.a_janelaDoTextoFinalUsaContextoCompleto`).
  *
  * Contrato (uma fonte só, espelhando o nativo):
  * - [amostrasDaJanela]: amostras = bytes de PCM16 mono / 2 (o WAV gravado é

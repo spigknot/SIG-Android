@@ -2,6 +2,7 @@ package br.gov.sp.pcsp.launcher
 
 import android.content.Context
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockFilterVadGate
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
 import org.json.JSONObject
 import java.io.File
@@ -942,48 +943,83 @@ internal class CppOfflineBackend(
         lastDiagnostics = null
         val segments = ArrayList<WhisperCppGapRepair.Segment>()
         val accumulated = StringBuilder()
-        val callback = object : WhisperNative.Callback {
-            override fun onSegment(text: String, startMs: Long, endMs: Long) {
-                segments += WhisperCppGapRepair.Segment(text, startMs, endMs)
-                val t = text.trim()
-                if (t.isEmpty()) return
-                if (accumulated.isNotEmpty()) accumulated.append(' ')
-                accumulated.append(t)
-                if (cancel()) return
-                runCatching { onPartialText(accumulated.toString()) }
-            }
+        fun callbackFor(dest: MutableList<WhisperCppGapRepair.Segment>): WhisperNative.Callback =
+            object : WhisperNative.Callback {
+                override fun onSegment(text: String, startMs: Long, endMs: Long) {
+                    dest += WhisperCppGapRepair.Segment(text, startMs, endMs)
+                    val t = text.trim()
+                    if (t.isEmpty()) return
+                    if (accumulated.isNotEmpty()) accumulated.append(' ')
+                    accumulated.append(t)
+                    if (cancel()) return
+                    runCatching { onPartialText(accumulated.toString()) }
+                }
 
-            override fun onProgress(progresso: Int) {
-                if (!cancel()) runCatching { progress(progresso) }
-            }
+                override fun onProgress(progresso: Int) {
+                    if (!cancel()) runCatching { progress(progresso) }
+                }
 
-            override fun onNativeLog(line: String) {}
-        }
+                override fun onNativeLog(line: String) {}
+            }
         val tempFiles = ArrayList<File>()
         return try {
-            val (raw, status) = executar(file, cancel, callback)
+            val (raw, status) = executar(file, cancel, callbackFor(segments))
             if (cancel()) return TranscriptionOutcome.cancelled()
             val parsed = WhisperResultParser.parse(raw, status)
-            if (parsed !is WhisperTranscriptResult.Success) {
+            if (parsed is WhisperTranscriptResult.Error) {
                 lastDiagnostics = WhisperOfflineDiagnostics(segments = relatarSegmentos(segments))
-                return when (parsed) {
-                    WhisperTranscriptResult.NoSpeech -> TranscriptionOutcome.noSpeech()
-                    is WhisperTranscriptResult.Cancelled -> TranscriptionOutcome.cancelled()
-                    is WhisperTranscriptResult.Error ->
-                        TranscriptionOutcome.failure("transcricao", parsed.message)
-                    is WhisperTranscriptResult.Success -> TranscriptionOutcome.noSpeech()
-                }
+                return TranscriptionOutcome.failure("transcricao", parsed.message)
             }
-            if (parsed.text.isBlank()) {
-                lastDiagnostics = WhisperOfflineDiagnostics(segments = relatarSegmentos(segments))
-                return TranscriptionOutcome.noSpeech()
-            }
+            if (parsed is WhisperTranscriptResult.Cancelled) return TranscriptionOutcome.cancelled()
             val durationMs = info.samples * 1000L / 16_000L
+            val baseText = (parsed as? WhisperTranscriptResult.Success)
+                ?.text?.let { WhisperCppAnnotations.strip(it) }.orEmpty()
+            if (baseText.isBlank()) {
+                // INT-3 §2.3 — arquivo inteiro sem texto NÃO vira "sem fala"
+                // sem conferir: o Silero decide se havia fala. Com fala, tenta
+                // uma vez mais na mesma rota; se continuar vazio, avisa.
+                val gate = avaliarPorta(file, info, 0L, info.samples)
+                val gateLabel = rotuloPorta(gate)
+                if (gate is PreviewBlockGateOutcome.NoSpeech) {
+                    lastDiagnostics = WhisperOfflineDiagnostics(segments = relatarSegmentos(segments))
+                    return TranscriptionOutcome.noSpeech()
+                }
+                lastDiagnostics = WhisperOfflineDiagnostics(segments = relatarSegmentos(segments))
+                val retrySegments = ArrayList<WhisperCppGapRepair.Segment>()
+                val (raw2, status2) = executar(file, cancel, callbackFor(retrySegments))
+                if (cancel()) return TranscriptionOutcome.cancelled()
+                val parsed2 = WhisperResultParser.parse(raw2, status2)
+                if (parsed2 is WhisperTranscriptResult.Error) {
+                    return TranscriptionOutcome.failure("transcricao", parsed2.message)
+                }
+                if (parsed2 is WhisperTranscriptResult.Cancelled) return TranscriptionOutcome.cancelled()
+                val text2 = (parsed2 as? WhisperTranscriptResult.Success)
+                    ?.text?.let { WhisperCppAnnotations.strip(it) }.orEmpty()
+                lastDiagnostics = WhisperOfflineDiagnostics(segments = relatarSegmentos(retrySegments))
+                if (text2.isNotBlank()) {
+                    return when (gate) {
+                        is PreviewBlockGateOutcome.Failure -> TranscriptionOutcome.partial(text2).copy(
+                            message = "porta de fala (Silero) falhou no arquivo 0-$durationMs ms: ${gate.reason}; " +
+                                "texto refeito entrou sem confirmação",
+                        )
+                        else -> TranscriptionOutcome.success(text2)
+                    }
+                }
+                val motivo = when (gate) {
+                    is PreviewBlockGateOutcome.Failure ->
+                        "porta de fala (Silero) falhou no arquivo 0-$durationMs ms: ${gate.reason}; " +
+                            "havia fala não reconhecida (sem texto após nova tentativa)"
+                    else -> "havia fala não reconhecida no arquivo 0-$durationMs ms " +
+                        "(porta=${gateLabel}, sem texto após nova tentativa)"
+                }
+                return TranscriptionOutcome.partial("").copy(message = motivo)
+            }
             val suspects = WhisperCppGapRepair.suspects(segments, durationMs)
             val replacements = arrayOfNulls<String>(suspects.size)
             val gaps = ArrayList<WhisperOfflineGap>()
             val redone = ArrayList<WhisperOfflineRedo>()
             val missing = ArrayList<WhisperCppGapRepair.Suspect>()
+            val gateFailures = ArrayList<Triple<Long, Long, String>>()
             for ((i, sus) in suspects.withIndex()) {
                 val ini = (sus.startMs * 16L).coerceIn(0L, info.samples)
                 val fim = (sus.endMs * 16L).coerceIn(ini, info.samples)
@@ -991,22 +1027,16 @@ internal class CppOfflineBackend(
                 if (count <= 0) continue
                 val slice = WhisperPcm16Wav.readSamples(file, info, ini, count)
                 val slicePcm = WhisperPcm16Wav.floatsToPcm16(slice)
-                val outcomePorta = try {
-                    speechGate?.evaluate(slicePcm, ini, fim)?.outcome
-                        ?: br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome.Failure("porta ausente")
-                } catch (t: Throwable) {
-                    br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome.Failure(
-                        "${t.javaClass.simpleName}: ${t.message}",
-                    )
-                }
-                val gateLabel = when (outcomePorta) {
-                    br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome.Speech -> "Speech"
-                    br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
-                    is br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome.Failure -> "Failure"
-                }
-                if (outcomePorta == br.gov.sp.pcsp.launcher.livestream.PreviewBlockGateOutcome.NoSpeech) {
+                val outcomePorta = avaliarPorta(slicePcm, ini, fim)
+                val gateLabel = rotuloPorta(outcomePorta)
+                if (outcomePorta is PreviewBlockGateOutcome.NoSpeech) {
                     gaps += WhisperOfflineGap(sus.startMs, sus.endMs, sus.kind, gateLabel, redone = false, stillEmpty = false)
                     continue
+                }
+                // INT-3 §2.5 — falha do Silero NÃO promove o texto refeito a
+                // certo: o resultado sai parcial com o intervalo e o motivo.
+                if (outcomePorta is PreviewBlockGateOutcome.Failure) {
+                    gateFailures += Triple(sus.startMs, sus.endMs, outcomePorta.reason)
                 }
                 if (cancel()) return TranscriptionOutcome.cancelled()
                 val tmp = File(workDir, "whisper-lacuna-$generation-${System.nanoTime()}.wav")
@@ -1020,7 +1050,10 @@ internal class CppOfflineBackend(
                 val (raw2, status2) = executar(tmp, cancel, cbRevisao)
                 if (cancel()) return TranscriptionOutcome.cancelled()
                 val parsed2 = WhisperResultParser.parse(raw2, status2)
-                val novo = (parsed2 as? WhisperTranscriptResult.Success)?.text?.trim().orEmpty()
+                // INT-3 §2.4 — "[música]" e anotações parecidas não contam
+                // como texto nem preenchem lacuna com fala.
+                val novo = (parsed2 as? WhisperTranscriptResult.Success)
+                    ?.text?.let { WhisperCppAnnotations.strip(it).trim() }.orEmpty()
                 if (novo.isNotEmpty()) replacements[i] = novo
                 val vazio = novo.isEmpty()
                 if (vazio) missing += sus
@@ -1033,20 +1066,54 @@ internal class CppOfflineBackend(
                 segments = relatarSegmentos(segments), gaps = gaps.toList(), redone = redone.toList(),
             )
             val finalText = WhisperCppGapRepair
-                .splice(parsed.text, segments, suspects, replacements.toList()).trim()
-            if (missing.isNotEmpty()) {
-                val intervalos = missing.joinToString("; ") { "${it.startMs}-${it.endMs} ms" }
+                .splice(baseText, segments, suspects, replacements.toList()).trim()
+            if (missing.isNotEmpty() || gateFailures.isNotEmpty()) {
+                val motivos = ArrayList<String>()
+                if (missing.isNotEmpty()) {
+                    motivos += "lacuna(s) sem texto após nova tentativa: " +
+                        missing.joinToString("; ") { "${it.startMs}-${it.endMs} ms" }
+                }
+                if (gateFailures.isNotEmpty()) {
+                    motivos += "porta de fala (Silero) falhou: " +
+                        gateFailures.joinToString("; ") { (a, b, reason) -> "$a-$b ms ($reason)" }
+                }
                 return TranscriptionOutcome.partial(finalText).copy(
-                    message = "lacuna(s) sem texto após nova tentativa: $intervalos",
+                    message = motivos.joinToString("; "),
                 )
             }
-            if (finalText.isBlank()) TranscriptionOutcome.noSpeech()
+            return if (finalText.isBlank()) TranscriptionOutcome.noSpeech()
             else TranscriptionOutcome.success(finalText)
         } catch (t: Throwable) {
             TranscriptionOutcome.failure("transcricao", "${t.javaClass.simpleName}: ${t.message}")
         } finally {
             for (f in tempFiles) runCatching { f.delete() }
         }
+    }
+
+    private fun avaliarPorta(file: File, info: WhisperPcm16Wav.Info, startSample: Long, endSampleExclusive: Long): PreviewBlockGateOutcome {
+        val count = (endSampleExclusive - startSample).coerceAtLeast(0L)
+        if (count <= 0L || count > Int.MAX_VALUE) return PreviewBlockGateOutcome.Failure("trecho de porta inválido")
+        return try {
+            val pcm = WhisperPcm16Wav.readPcm16(file, info, startSample, count.toInt())
+            avaliarPorta(pcm, startSample, endSampleExclusive)
+        } catch (t: Throwable) {
+            PreviewBlockGateOutcome.Failure("${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    private fun avaliarPorta(pcm16le: ByteArray, wsSample: Long, weSample: Long): PreviewBlockGateOutcome {
+        val gate = speechGate ?: return PreviewBlockGateOutcome.Failure("porta de fala ausente")
+        return try {
+            gate.evaluate(pcm16le, wsSample, weSample).outcome
+        } catch (t: Throwable) {
+            PreviewBlockGateOutcome.Failure("${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    private fun rotuloPorta(outcome: PreviewBlockGateOutcome): String = when (outcome) {
+        PreviewBlockGateOutcome.Speech -> "Speech"
+        PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
+        is PreviewBlockGateOutcome.Failure -> "Failure"
     }
 
     private fun relatarSegmentos(segments: List<WhisperCppGapRepair.Segment>): List<WhisperOfflineSegment> =
@@ -1062,11 +1129,74 @@ internal class CppOfflineBackend(
 }
 
 /**
+ * INT-3 §2.4 — anotações de som do `whisper.cpp` (`[música]`, `[risos]`,
+ * `[aplausos]`, `(música)`, `♪`...) NÃO são texto transcrito.
+ *
+ * O modelo às vezes devolve essas marcas no lugar da fala. Elas não contam
+ * como fala reconhecida, não preenchem lacuna e não entram no texto final. A
+ * regra é conservadora: só remove token entre `[]`, `()`, `*` ou símbolo
+ * musical cujo conteúdo seja de uma anotação conhecida; fala real entre
+ * parênteses permanece.
+ */
+internal object WhisperCppAnnotations {
+    private val TOKEN = Regex("""[\[\(*]\s*([^\[\]\(\)*]{1,80}?)\s*[\]\)*]""")
+    private val NOTES = Regex("""[♪♫]+""")
+    private val KNOWN = setOf(
+        "musica", "music", "cancao", "song", "cantando", "singing", "canto",
+        "risos", "risada", "risadas", "laughter", "laugh", "laughs",
+        "aplausos", "aplauso", "applause", "palmas", "clapping",
+        "silencio", "silence",
+        "inaudivel", "inaudible", "unintelligible", "ininteligivel",
+        "ruido", "ruidos", "noise", "barulho", "som", "sons", "sound", "sounds",
+        "tosse", "cough", "tossindo", "suspiro", "sigh", "gemido", "gemidos", "moan",
+        "grito", "gritos", "scream", "choro", "crying", "vozes", "voices",
+        "passaros", "birds", "vento", "wind", "batidas", "batendo", "knock", "knocking",
+        "fundo", "background", "trilha", "bgm", "sfx", "efeito", "efeitos", "estatica", "static",
+        "ao", "de", "da", "do", "em", "no", "na", "com",
+    )
+
+    private fun normalizar(s: String): String =
+        java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD)
+            .replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
+            .lowercase()
+
+    private fun tokenEhAnotacao(inner: String): Boolean {
+        val palavras = normalizar(inner).split(Regex("""[^a-z0-9]+""")).filter { it.isNotEmpty() }
+        if (palavras.isEmpty()) return false
+        return palavras.any { it in KNOWN }
+    }
+
+    /** Texto sem anotações de som; `""` quando só havia anotações. */
+    fun strip(text: String): String {
+        if (text.isBlank()) return ""
+        var mudou = false
+        var out = TOKEN.replace(text) { m ->
+            if (tokenEhAnotacao(m.groupValues[1])) {
+                mudou = true
+                " "
+            } else m.value
+        }
+        val semNotas = NOTES.replace(out) { mudou = true; " " }
+        if (!mudou) return text
+        out = semNotas
+        return out.lines()
+            .map { it.replace(Regex("""[ \t]+"""), " ").trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+    }
+
+    /** `true` quando o texto é só anotação de som (não é fala reconhecida). */
+    fun isOnly(text: String): Boolean = text.isNotBlank() && strip(text).isBlank()
+}
+
+/**
  * INT-2C §2.5 — detecção e encaixe dos trechos suspeitos do `whisper.cpp`
  * (sem texto no relatório; puro para calibrar e testar).
  *
  * Suspeito = lacuna de >= 3 s sem segmento (inclusive começo e fim do áudio)
  * ou segmento de >= 4 s com menos de 1 palavra por segundo de fala.
+ * INT-3 §2.4 — anotações de som ([WhisperCppAnnotations]) não contam como
+ * cobertura nem como palavra: a lacuna continua aberta.
  */
 internal object WhisperCppGapRepair {
     data class Segment(val text: String, val startMs: Long, val endMs: Long)
@@ -1086,16 +1216,22 @@ internal object WhisperCppGapRepair {
         val out = ArrayList<Suspect>()
         val limite = audioMs.coerceAtLeast(0L)
         var cursor = 0L
+        var ultimoIndice = -1
         for ((i, s) in segments.withIndex()) {
+            val texto = WhisperCppAnnotations.strip(s.text)
+            if (texto.isBlank()) continue
             val ini = s.startMs.coerceIn(0L, limite)
-            if (ini - cursor >= gapMs) out += Suspect("lacuna", cursor, ini, i - 1)
+            if (ini - cursor >= gapMs) out += Suspect("lacuna", cursor, ini, ultimoIndice)
             cursor = maxOf(cursor, s.endMs.coerceIn(0L, limite))
+            ultimoIndice = i
         }
-        if (limite - cursor >= gapMs) out += Suspect("lacuna", cursor, limite, segments.size - 1)
+        if (limite - cursor >= gapMs) out += Suspect("lacuna", cursor, limite, ultimoIndice)
         for ((i, s) in segments.withIndex()) {
+            val texto = WhisperCppAnnotations.strip(s.text)
+            if (texto.isBlank()) continue
             val dur = s.endMs - s.startMs
             if (dur >= longSegmentMs) {
-                val words = s.text.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+                val words = texto.trim().split(Regex("\\s+")).count { it.isNotBlank() }
                 val wps = words.toDouble() / (dur / 1000.0)
                 if (wps < minWordsPerSecond) out += Suspect("segmento_longo", s.startMs, s.endMs, i)
             }
@@ -1109,12 +1245,13 @@ internal object WhisperCppGapRepair {
         suspects: List<Suspect>,
         replacements: List<String?>,
     ): String {
-        if (suspects.isEmpty()) return rawText
+        val cleanRaw = WhisperCppAnnotations.strip(rawText)
+        if (suspects.isEmpty()) return cleanRaw
         val leading = StringBuilder()
         val after = HashMap<Int, StringBuilder>()
         val replace = HashMap<Int, String>()
         for ((i, sus) in suspects.withIndex()) {
-            val rep = replacements.getOrNull(i)?.trim().orEmpty()
+            val rep = WhisperCppAnnotations.strip(replacements.getOrNull(i).orEmpty()).trim()
             if (rep.isEmpty()) continue
             if (sus.kind == "lacuna") {
                 if (sus.segmentIndex < 0) {
@@ -1129,11 +1266,12 @@ internal object WhisperCppGapRepair {
                 replace[sus.segmentIndex] = rep
             }
         }
-        if (leading.isEmpty() && after.isEmpty() && replace.isEmpty()) return rawText
+        if (leading.isEmpty() && after.isEmpty() && replace.isEmpty()) return cleanRaw
         val parts = ArrayList<String>()
         if (leading.isNotEmpty()) parts += leading.toString()
         for ((i, s) in segments.withIndex()) {
-            val use = replace[i]?.takeIf { it.isNotBlank() } ?: s.text
+            val clean = WhisperCppAnnotations.strip(s.text)
+            val use = replace[i]?.takeIf { it.isNotBlank() } ?: clean
             if (use.isNotEmpty()) parts += use
             after[i]?.let { if (it.isNotEmpty()) parts += it.toString() }
         }

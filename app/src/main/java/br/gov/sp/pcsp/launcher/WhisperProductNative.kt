@@ -116,7 +116,7 @@ internal class WhisperCppLiveDecoder(
         wsSample: Long,
         weSample: Long,
         cancel: () -> Boolean,
-    ): LiveChunkResult = decode(pcm, cancel, janela = true, blocos = false)
+    ): LiveChunkResult = decode(pcm, cancel, blocos = false)
 
     override fun decodeBlock(
         pcm: ByteArray,
@@ -124,7 +124,7 @@ internal class WhisperCppLiveDecoder(
         cancel: () -> Boolean,
     ): PreviewBlockDecode {
         val t0 = System.nanoTime() / 1_000_000L
-        val r = decode(pcm, cancel, janela = false, blocos = true)
+        val r = decode(pcm, cancel, blocos = true)
         val s = (System.nanoTime() / 1_000_000L - t0) / 1000.0
         return when (r) {
             is LiveChunkResult.Success -> if (r.text.isBlank()) {
@@ -144,7 +144,6 @@ internal class WhisperCppLiveDecoder(
     private fun decode(
         pcm: ByteArray,
         cancel: () -> Boolean,
-        janela: Boolean,
         blocos: Boolean,
     ): LiveChunkResult {
         if (pcm.isEmpty() || pcm.size % 2 != 0) {
@@ -173,12 +172,12 @@ internal class WhisperCppLiveDecoder(
                 vadFilter = false,
                 vadModelPath = "",
                 callback = cb,
-                // INT-2B §4 — a janela de prévia mantém o contexto proporcional
-                // (o mesmo sítio do caminho antigo); o bloco final usa o default
-                // seguro (ASW7E4/R06c), que é o texto que vai para o T2.
-                audioCtxWindowSamples = if (janela) {
-                    LiveAudioCtxWindow.amostrasParaPedido(pcm.size, !WhisperLabSeams.audioCtxWindowOff())
-                } else 0L,
+                // INT-3 §2.1 — TODA janela que pode virar texto final usa o
+                // contexto completo (audio_ctx default = 1.500 posições). O
+                // contexto reduzido (win=window) só vale em prévia descartável
+                // (`WhisperActivity.transcribeLivePreviewCpp`): aqui a janela
+                // vira texto final e o modelo entrava em laço de até 54 s.
+                audioCtxWindowSamples = 0L,
             )
             if (cancel()) return LiveChunkResult.Cancelled("cpp cancelado depois do decode")
             when (val parsed = WhisperResultParser.parse(raw, status)) {
