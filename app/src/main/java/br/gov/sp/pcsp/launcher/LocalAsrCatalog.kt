@@ -110,7 +110,15 @@ object LocalAsrCatalog {
      * `false` (o apk de produção não muda de comportamento).
      */
     fun runtimeEnabled(packageName: String? = null, override: Boolean? = null): Boolean =
-        override ?: (packageName?.endsWith(".asracceptance") == true)
+        override ?: runtimeEnabledFrom(packageName, WHISPER_PRODUCT_ENABLED)
+
+    /**
+     * INT-3A §3.6 — núcleo testável da trava: a constante
+     * [WHISPER_PRODUCT_ENABLED] **ou** a variante de aceite ligam o Whisper.
+     * A constante continua `false`; ligar a trava na INT-4 passa a ter efeito.
+     */
+    internal fun runtimeEnabledFrom(packageName: String?, productEnabled: Boolean): Boolean =
+        productEnabled || packageName?.endsWith(".asracceptance") == true
 
     /** Modelo Whisper correspondente ao ID; `null` se o ID não for do Whisper. */
     fun whisperModelFor(id: String?): WhisperLocalModel? = WhisperLocalCatalog.modelFor(id)

@@ -515,7 +515,8 @@ object WhisperLiveSessions {
 
     sealed class Open {
         data class Ready(
-            val session: WhisperLiveSession,
+            /** INT-3A §4: contrato LocalAsrLive também aceita sessão simulada da variante de aceite. */
+            val session: LocalAsrLive,
             val route: br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute,
         ) : Open()
 
@@ -577,6 +578,9 @@ object WhisperLiveSessions {
         if (!WhisperLanguages.supported(language)) {
             return Open.Refused("idioma não suportado pelo Whisper: $language (use pt, en ou es)")
         }
+        // INT-3A §4 — sessão viva simulada apenas na variante de aceite.
+        AcceptanceSeams.liveOpen(app, modelId, language, emulatedPreference, routeOverride, cancelled)
+            ?.let { return it }
         val facts = WhisperLocalRouteFacts.collect(app, model)
         val resolved = if (routeOverride != null) {
             val decision = WhisperLocalRoutes.decide(model, routeOverride, facts)

@@ -300,7 +300,9 @@ class WhisperOfflineEngine internal constructor(
                             }
                         }
                         return if (base.isNotBlank()) {
-                            TranscriptionOutcome.partial(base).copy(message = message)
+                            // INT-3A §3.5 — o parcial guarda a origem (phase) para
+                            // o chamador oferecer refazer na CPU quando veio da NPU.
+                            TranscriptionOutcome.partial(base).copy(phase = result.phase, message = message)
                         } else {
                             TranscriptionOutcome.failure(result.phase, message)
                         }
@@ -537,6 +539,8 @@ object WhisperOfflineEngines {
         /** INT-2B §6.3 — cancelamento cooperativo da abertura (checkpoints). */
         cancelled: () -> Boolean = { false },
     ): Open {
+        // INT-3A §4 — motor simulado apenas na variante de aceite (null na produção).
+        AcceptanceSeams.offlineOpen(app, modelId, route, language, cancelled)?.let { return it }
         if (cancelled()) return Open.Refused("abertura cancelada")
         val model = WhisperLocalCatalog.modelFor(modelId)
             ?: return Open.Refused("modelo Whisper local desconhecido: $modelId")

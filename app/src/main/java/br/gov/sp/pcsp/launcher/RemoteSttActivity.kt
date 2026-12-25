@@ -371,9 +371,7 @@ class RemoteSttActivity : AppCompatActivity() {
     private var localLiveModelId: String? = null
     private var localLiveT2Handled = false
     private var localLiveDefinitive = true
-    private var pendingRetryWhisperRoute: PreviewBlockRoute? = null
-    private var pendingRestartAfterCancel = false
-    private var whisperOverrideRoute: PreviewBlockRoute? = null
+    private var pendingWhisperCpuFileRoute: PreviewBlockRoute? = null
     @Volatile private var batchGeneration = 0
     private var batchModelsButton: Button? = null
     @Volatile private var localLiveGeneration = 0
@@ -1372,10 +1370,24 @@ class RemoteSttActivity : AppCompatActivity() {
         val whisperModel = LocalAsrCatalog.isWhisper(modelId)
         LocalAsrHost.operations().submitOnce(LocalAsrOperations.sessionKey("white-local")) {
             val cancelled = { whiteLocalCancel.get() || generation != localLiveGeneration }
+            var openFailure: String? = null
             val outcome = try {
                 LocalAsrOperations.reserve(cancelled).use {
-                    val engine = openOffline(app, modelId, options, cancelled)
-                    try {
+                    // INT-3A §3.4 — abertura separada do decode: falha de abrir é
+                    // "load" (Whisper local indisponível), nunca "Falha na rota NPU".
+                    val engine = try {
+                        openOffline(app, modelId, options, cancelled)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        openFailure = error.message ?: error.javaClass.simpleName
+                        null
+                    }
+                    if (engine == null) {
+                        TranscriptionOutcome.failure(
+                            "load", openFailure ?: "falha ao abrir o modelo",
+                        )
+                    } else try {
                         engine.transcribe(
                             file,
                             cancelled,
@@ -1422,6 +1434,16 @@ class RemoteSttActivity : AppCompatActivity() {
                         status.text = if (outcome.partial) {
                             "Transcrição parcial: ${outcome.message.ifBlank { "texto incompleto" }}"
                         } else ""
+                        // INT-3A §3.5 — parcial originado na NPU também oferece refazer.
+                        if (outcome.partial && outcome.phase == "npu" && whisperModel) {
+                            val model = LocalAsrCatalog.whisperModelFor(modelId)
+                            if (model != null) {
+                                offerWhiteWhisperCpuRetry(
+                                    file, modelId, model, options,
+                                    outcome.message.ifBlank { "falha na rota NPU" },
+                                )
+                            }
+                        }
                     }
                     TranscriptionOutcome.Status.NO_SPEECH -> {
                         transcriptionTaskState = AssistantTaskState.ERROR
@@ -1438,14 +1460,15 @@ class RemoteSttActivity : AppCompatActivity() {
                         status.text = "Falha local (${outcome.phase}): $reason"
                         if (whisperModel) {
                             val model = LocalAsrCatalog.whisperModelFor(modelId)
-                            val route = model?.let { options.whisperRoutes[it.key] }
-                            val npuFailure = outcome.phase == "npu" ||
-                                route == PreviewBlockRoute.ORT_NPU ||
-                                route == PreviewBlockRoute.ORT_HYBRID
-                            if (npuFailure && model != null) {
+                            // INT-3A §3.4 — só a falha originada na NPU oferece CPU;
+                            // arquivo/abertura mostram o próprio motivo.
+                            if (outcome.phase == "npu" && model != null) {
                                 offerWhiteWhisperCpuRetry(file, modelId, model, options, reason)
                             } else {
-                                showWhisperOpenError(reason, modelId)
+                                showWhisperOpenError(
+                                    reason, modelId,
+                                    title = WhisperFailurePolicy.title(outcome.phase),
+                                )
                             }
                         }
                     }
@@ -1543,6 +1566,7 @@ class RemoteSttActivity : AppCompatActivity() {
         updateTextEditorsLock()
         buttonLiveMicTest?.visibility = View.VISIBLE
         buttonLiveMicTest?.alpha = 1f
+        buttonLiveMicTest?.setImageResource(R.drawable.ic_live_pause_yellow)
         buttonLiveMicTest?.contentDescription = "Pausar transcrição ao vivo"
         buttonLiveMicStop?.visibility = View.VISIBLE
         buttonLiveMicStop?.setImageResource(R.drawable.ic_check_green)
@@ -1555,13 +1579,9 @@ class RemoteSttActivity : AppCompatActivity() {
         val whisperModel = LocalAsrCatalog.whisperModelFor(modelId)
         var whisperRoute: PreviewBlockRoute? = null
         var whisperRouteError: String? = null
-        val forcedWhisperRoute = whisperOverrideRoute
-        whisperOverrideRoute = null
         if (LocalAsrCatalog.isWhisper(modelId)) {
             if (!LocalAsrCatalog.runtimeEnabled(packageName)) {
                 whisperRouteError = "Whisper local desligado nesta versão"
-            } else if (forcedWhisperRoute != null) {
-                whisperRoute = forcedWhisperRoute
             } else if (whisperModel == null) {
                 whisperRouteError = "Modelo Whisper local desconhecido: $modelId"
             } else {
@@ -1721,7 +1741,6 @@ class RemoteSttActivity : AppCompatActivity() {
                     localLiveModelId = modelId
                     localLiveT2Handled = false
                     localLiveDefinitive = true
-                    whisperOverrideRoute = null
                     session.setPreviewSink(whisperLiveSink(session))
                     liveTimerStarted = true
                     recordingStartedAt = SystemClock.elapsedRealtime()
@@ -1840,6 +1859,7 @@ class RemoteSttActivity : AppCompatActivity() {
         }
         handler.removeCallbacks(recordingTicker)
         resetLiveMicButtons()
+        if (whisper && generateDefinitive) showConclusionCancelButton()
         if (!generateDefinitive) session.requestCancel()
         Thread {
             producer?.join()
@@ -2008,23 +2028,20 @@ class RemoteSttActivity : AppCompatActivity() {
         resetLiveMicButtons()
         updateTextEditorsLock()
         activeMicChannel = null
-        val restart = pendingRestartAfterCancel
-        pendingRestartAfterCancel = false
+        val cpuFileRoute = pendingWhisperCpuFileRoute
+        pendingWhisperCpuFileRoute = null
         val modelIdAtEnd = localLiveModelId
-        if (restart) {
-            localLiveGeneration += 1
-            whisperOverrideRoute = pendingRetryWhisperRoute
-            pendingRetryWhisperRoute = null
-            resetRedAudio()
-            updateProviderOptionVisibility()
-            startLiveMicTranscription()
-            return
-        }
         val wasDefinitive = localLiveDefinitive
         localLiveIsWhisper = false
         localLiveModelId = null
         if (!wasDefinitive) {
             localLiveGeneration += 1
+            if (cpuFileRoute != null && modelIdAtEnd != null) {
+                // INT-3A §3.2 — preserva a gravação: refaz o áudio já gravado
+                // na CPU como arquivo; o texto anterior fica até o novo completo.
+                startWhisperRedFileRetry(cpuFileRoute, modelIdAtEnd)
+                return
+            }
             resetRedAudio()
             status.text = "Transcrição ao vivo encerrada."
             updateProviderOptionVisibility()
@@ -2056,7 +2073,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 refiningTaskState = AssistantTaskState.DONE
                 renderLiveProgress()
                 status.text = saved.warning
-                finishLiveTranscriptOutput(null)
+                finishLiveTranscriptOutput(null, saved.warning)
             }
             TranscriptionOutcome.Status.CANCELLED -> {
                 status.text = "Transcrição ao vivo encerrada."
@@ -2064,8 +2081,25 @@ class RemoteSttActivity : AppCompatActivity() {
             TranscriptionOutcome.Status.FAILURE -> {
                 transcriptionTaskState = AssistantTaskState.ERROR
                 renderLiveProgress()
-                status.text = "Falha local (${outcome.phase}): ${outcome.message}"
-                showWhisperOpenError(outcome.message.ifBlank { "falha ao abrir o Whisper local" }, modelIdAtEnd)
+                // INT-3A §3.8 — o texto já transcrito fica na tela, marcado como
+                // parcial; o título corresponde à falha (nunca o de abertura).
+                val partialText = finalText.trim().ifEmpty {
+                    liveTranscriptTextView.text?.toString()?.trim().orEmpty()
+                }
+                if (partialText.isNotBlank()) {
+                    liveTranscriptTextView.setText(partialText)
+                    liveTranscriptTextView.setMinLines(5)
+                    liveTranscriptTextView.visibility = View.VISIBLE
+                    status.text = "Transcrição parcial: " +
+                        WhisperFailurePolicy.partialReason(outcome.phase, outcome.message)
+                } else {
+                    status.text = "Falha local (${outcome.phase}): ${outcome.message}"
+                }
+                showWhisperOpenError(
+                    outcome.message.ifBlank { "falha ao transcrever o Whisper local" },
+                    modelIdAtEnd,
+                    title = WhisperFailurePolicy.title(outcome.phase),
+                )
             }
         }
         updateProviderOptionVisibility()
@@ -2120,21 +2154,91 @@ class RemoteSttActivity : AppCompatActivity() {
         }
     }
 
-    /** Refazer na CPU: rota só desta sessão, nunca gravada em preferências. */
+    /**
+     * Refazer na CPU: rota só desta sessão, nunca gravada em preferências.
+     * INT-3A §3.2 — encerra a captura e refaz o áudio já gravado como arquivo;
+     * nunca descarta a gravação nem começa outra gravação.
+     */
     private fun requestWhisperCpuRetry(route: PreviewBlockRoute) {
-        pendingRetryWhisperRoute = route
-        pendingRestartAfterCancel = true
-        val session = localLiveSession
-        liveTranscribing = false
-        localLiveGeneration += 1
-        if (session != null) {
-            session.requestCancel()
+        pendingWhisperCpuFileRoute = route
+        if (localLiveSession != null) {
+            stopLocalLiveMicTranscription(generateDefinitive = false)
         } else {
-            pendingRestartAfterCancel = false
-            whisperOverrideRoute = route
-            pendingRetryWhisperRoute = null
-            startLiveMicTranscription()
+            val modelId = localLiveModelId ?: currentSttState().streamId
+            val pending = pendingWhisperCpuFileRoute
+            pendingWhisperCpuFileRoute = null
+            if (pending != null) startWhisperRedFileRetry(pending, modelId)
         }
+    }
+
+    /** INT-3A §3.2 — transcrição na CPU do áudio já gravado; preserva o texto até o novo completo. */
+    private fun startWhisperRedFileRetry(route: PreviewBlockRoute, modelId: String) {
+        if (isFinishing || isDestroyed) return
+        val audio = redAudio
+        val file = audio?.finish()
+        val model = LocalAsrCatalog.whisperModelFor(modelId)
+        if (audio == null || file == null || model == null) {
+            status.text = "Áudio gravado indisponível para refazer na CPU; texto anterior preservado."
+            return
+        }
+        val app = applicationContext
+        val previousText = liveTranscriptTextView.text?.toString().orEmpty()
+        val baseOptions = snapshotLocalOptions(listOf(modelId))
+        val retryOptions = baseOptions.copy(
+            whisperRoutes = baseOptions.whisperRoutes + (model.key to route),
+            whisperErrors = baseOptions.whisperErrors - model.key,
+        )
+        refiningAudio = true
+        setProcessing(true)
+        buttonLiveMicStop?.isEnabled = false
+        updateTextEditorsLock()
+        status.text = "Refazendo na CPU o áudio gravado…"
+        liveThread = Thread {
+            var openFailure: String? = null
+            val outcome = try {
+                LocalAsrOperations.reserve { false }.use {
+                    val engine = try {
+                        openOffline(app, modelId, retryOptions) { false }
+                    } catch (error: Exception) {
+                        openFailure = error.message ?: error.javaClass.simpleName
+                        null
+                    }
+                    if (engine == null) {
+                        TranscriptionOutcome.failure(
+                            "load", openFailure ?: "falha ao abrir o modelo na CPU",
+                        )
+                    } else {
+                        try {
+                            engine.transcribe(file, { false }) { }
+                        } finally {
+                            engine.close()
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                TranscriptionOutcome.cancelled()
+            } catch (error: Exception) {
+                TranscriptionOutcome.failure(
+                    "transcricao", error.message ?: error.javaClass.simpleName,
+                )
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (redAudio !== audio) return@runOnUiThread
+                val decision = WhisperRedCpuRetry.decide(previousText, outcome)
+                status.text = decision.status
+                if (decision.replaceText && decision.newText != null) {
+                    wasDiarizationRequested = false
+                    storeReceivedTranscription(decision.newText)
+                }
+                refiningAudio = false
+                setProcessing(false)
+                buttonLiveMicStop?.isEnabled = true
+                updateTextEditorsLock()
+                updateProviderOptionVisibility()
+                offerRefinement(audio)
+            }
+        }.also { it.start() }
     }
 
     /** Falha da NPU no arquivo/branco: refazer na CPU só com confirmação (rota salva intacta). */
@@ -2197,11 +2301,15 @@ class RemoteSttActivity : AppCompatActivity() {
         }
     }
 
-    private fun showWhisperOpenError(reason: String, modelId: String?) {
+    private fun showWhisperOpenError(
+        reason: String,
+        modelId: String?,
+        title: String = WhisperFailurePolicy.TITLE_OPEN,
+    ) {
         if (isFinishing || isDestroyed) return
         val id = modelId ?: WhisperLocalModel.TINY.offlineId
         AlertDialog.Builder(this)
-            .setTitle("Whisper local indisponível")
+            .setTitle(title)
             .setMessage(reason.ifBlank { "Falha ao abrir o Whisper local." })
             .setPositiveButton("Modelos locais") { _, _ ->
                 val category = if (LocalAsrCatalog.purposeFor(id) == LocalAsrCatalog.Purpose.RED_STREAM) {
@@ -2304,6 +2412,16 @@ class RemoteSttActivity : AppCompatActivity() {
         val whisperLanguage: String = "pt",
         val whisperRoutes: Map<String, PreviewBlockRoute> = emptyMap(),
         val whisperErrors: Map<String, String> = emptyMap(),
+    )
+
+    /**
+     * INT-3A §3.3 — pedido de refazer no lote: resultados anteriores (para
+     * preservar os demais) + células (modelo → índices de entrada) que falharam
+     * ou ficaram parciais na NPU.
+     */
+    private data class BatchRetry(
+        val results: SttBatchPlan.BatchResults,
+        val cells: Map<String, Set<Int>>,
     )
 
     private fun snapshotLocalOptions(modelIds: Collection<String>): LocalOptions {
@@ -2724,6 +2842,7 @@ class RemoteSttActivity : AppCompatActivity() {
         }
         buttonLiveMicTest?.visibility = View.VISIBLE
         buttonLiveMicTest?.alpha = 1f
+        buttonLiveMicTest?.setImageResource(R.drawable.ic_live_pause_yellow)
         buttonLiveMicTest?.contentDescription = "Pausar transcrição ao vivo"
         buttonLiveMicStop?.visibility = View.VISIBLE
         buttonLiveMicStop?.setImageResource(R.drawable.ic_check_green)
@@ -3799,17 +3918,16 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun toggleLiveMicPause() {
-        if (!liveTranscribing && !(liveFinalizing && localLiveSession != null)) return
+        if (liveFinalizing) {
+            // INT-3A §3.7 — na conclusão não há Pausar (o motor continua
+            // trabalhando): o botão visível é Cancelar e ele encerra de fato.
+            stopLiveMicTranscription(generateDefinitive = false)
+            return
+        }
+        if (!liveTranscribing) return
         val now = SystemClock.elapsedRealtime()
         livePaused = !livePaused
         localLiveSession?.setPaused(livePaused)
-        if (liveFinalizing) {
-            buttonLiveMicTest?.alpha = if (livePaused) 0.55f else 1f
-            buttonLiveMicTest?.contentDescription =
-                if (livePaused) "Retomar transcrição ao vivo" else "Pausar transcrição ao vivo"
-            status.text = if (livePaused) "Transcrição pausada (em conclusão…)" else "Em conclusão…"
-            return
-        }
         if (livePaused) {
             livePausedAt = now
             if (liveUsesGrokWebSocket) {
@@ -3891,6 +4009,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 transcriptionTaskState = AssistantTaskState.RUNNING
                 refiningTaskState = AssistantTaskState.IDLE
                 liveFinalizing = true
+                showConclusionCancelButton()
                 grokFinishRequested = true
                 liveAiProgress.visibility = View.VISIBLE
                 renderLiveProgress()
@@ -3956,6 +4075,19 @@ class RemoteSttActivity : AppCompatActivity() {
         buttonLiveMicStop?.setImageResource(R.drawable.ic_mic_outline_red)
         buttonLiveMicStop?.setBackgroundResource(R.drawable.ffmpeg_outline_button_bg)
         buttonLiveMicStop?.contentDescription = "Transcrição ao vivo"
+    }
+
+    /**
+     * INT-3A §3.7 — durante a conclusão não há Pausar: o botão de pausa vira um
+     * Cancelar visível e funcional (o toque chama `toggleLiveMicPause`, que na
+     * conclusão cancela de verdade).
+     */
+    private fun showConclusionCancelButton() {
+        buttonLiveMicTest?.visibility = View.VISIBLE
+        buttonLiveMicTest?.alpha = 1f
+        buttonLiveMicTest?.setImageResource(R.drawable.ic_ffmpeg_cancel_red)
+        buttonLiveMicTest?.contentDescription = "Cancelar transcrição"
+        buttonLiveMicStop?.visibility = View.INVISIBLE
     }
 
     private fun stopMicrophonePreview() {
@@ -5465,7 +5597,10 @@ class RemoteSttActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun finishLiveTranscriptOutput(executor: ExecutorService?) {
+    private fun finishLiveTranscriptOutput(
+        executor: ExecutorService?,
+        finalStatus: String = "",
+    ) {
         Thread {
             executor?.awaitTermination(12, TimeUnit.SECONDS)
             val text = synchronized(liveTranscriptText) {
@@ -5507,7 +5642,8 @@ class RemoteSttActivity : AppCompatActivity() {
                     livePostActions?.visibility = View.VISIBLE
                     renderLiveProgress()
                     liveAiProgress.visibility = View.VISIBLE
-                    status.text = ""
+                    // INT-3A §3.8 — aviso de parcial do T2 sobrevive à escrita do arquivo.
+                    status.text = finalStatus
                     serverScroll.post { serverScroll.smoothScrollTo(0, livePostActions?.bottom ?: 0) }
                 } catch (e: Throwable) {
                     Log.e(TAG, "Could not create live transcription output", e)
@@ -6122,30 +6258,32 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     /**
-     * Falha da NPU no lote: mesma regra do branco — só com confirmação, rota
-     * salva intacta; o lote inteiro é refeito com a rota de CPU só em memória.
+     * Falha da NPU no lote: só com confirmação, rota salva intacta; refaz só
+     * as células do Whisper que falharam por NPU (`SttBatchRetry.npuCells`),
+     * sem reenviar nada à rede e preservando os outros resultados.
      */
     private fun offerBatchWhisperCpuRetry(
         models: List<SttBatchPlan.BatchModel>,
         localOptions: LocalOptions,
         results: SttBatchPlan.BatchResults,
-        remoteConfigs: Map<String, TranscriptionModelStore.Config?>,
-        remoteOptions: Map<String, RequestOptions?>,
         serial: Boolean,
         items: List<MediaItem>,
     ) {
-        val failedModels = models.filter { model ->
-            if (!model.isLocal || !LocalAsrCatalog.isWhisper(model.modelId)) return@filter false
-            val whisper = LocalAsrCatalog.whisperModelFor(model.modelId) ?: return@filter false
-            val route = localOptions.whisperRoutes[whisper.key] ?: return@filter false
-            if (route != PreviewBlockRoute.ORT_NPU && route != PreviewBlockRoute.ORT_HYBRID) return@filter false
-            results.inputs.indices.any { results.cell(it, model.modelId) is SttBatchPlan.CellResult.Failure }
+        val whisperModels = models.filter {
+            it.isLocal && LocalAsrCatalog.isWhisper(it.modelId)
         }
-        val target = failedModels.firstOrNull() ?: return
+        val npuCells = SttBatchPlan.SttBatchRetry.npuCells(results, whisperModels)
+        val targetModelId = npuCells.keys.firstOrNull() ?: return
+        val target = whisperModels.firstOrNull { it.modelId == targetModelId } ?: return
         val whisper = LocalAsrCatalog.whisperModelFor(target.modelId) ?: return
-        val failure = results.inputs.indices.firstNotNullOfOrNull { index ->
-            results.cell(index, target.modelId) as? SttBatchPlan.CellResult.Failure
-        }?.detail?.ifBlank { null } ?: "falha na rota NPU"
+        val failure = npuCells[target.modelId].orEmpty().sorted().firstNotNullOfOrNull { index ->
+            when (val cell = results.cell(index, target.modelId)) {
+                is SttBatchPlan.CellResult.Failure -> cell.detail.ifBlank { null }
+                is SttBatchPlan.CellResult.Success ->
+                    cell.note.ifBlank { null } ?: "resultado parcial na rota NPU"
+                else -> null
+            }
+        } ?: "falha na rota NPU"
         val facts = runCatching { WhisperLocalRouteFacts.collect(applicationContext, whisper) }.getOrNull()
         val retry = if (facts == null) {
             WhisperSelectorPolicy.CpuRetry.None
@@ -6157,7 +6295,14 @@ class RemoteSttActivity : AppCompatActivity() {
                 whisperRoutes = localOptions.whisperRoutes + (whisper.key to route),
                 whisperErrors = localOptions.whisperErrors - whisper.key,
             )
-            runBatchTranscription(items, models, remoteConfigs, remoteOptions, serial, retryOptions)
+            val cells = SttBatchPlan.SttBatchRetry.npuCells(results, whisperModels)
+                .filterKeys { it == target.modelId }
+            if (cells.isEmpty()) return
+            runBatchTranscription(
+                items, whisperModels.filter { it.modelId == target.modelId },
+                emptyMap(), emptyMap(), serial, retryOptions,
+                retry = BatchRetry(results, cells),
+            )
         }
         when (retry) {
             WhisperSelectorPolicy.CpuRetry.None -> {
@@ -6203,14 +6348,15 @@ class RemoteSttActivity : AppCompatActivity() {
         remoteConfigs: Map<String, TranscriptionModelStore.Config?>,
         remoteOptions: Map<String, RequestOptions?>,
         serial: Boolean,
-        localOptions: LocalOptions
+        localOptions: LocalOptions,
+        retry: BatchRetry? = null,
     ) {
         val generation = ++batchGeneration
         val plan = SttRunPlan.capture(
             generation = generation.toLong(),
             whiteId = currentSttState().restId,
             redId = currentSttState().streamId,
-            batchIds = models.map { it.routeId },
+            batchIds = (retry?.results?.models ?: models).map { it.routeId },
             language = "pt-BR",
             diarization = checkboxLiveDiarize.isChecked && checkboxLiveDiarize.isEnabled,
             keywords = activeSttKeywords().joinToString(", ")
@@ -6231,7 +6377,11 @@ class RemoteSttActivity : AppCompatActivity() {
         grokBatchMetrics = GrokSttRequestPolicy.Metrics()
         val startedAt = SystemClock.elapsedRealtime()
         val terminalLines = newTerminalSession(
-            "$ stt-lote --modelos ${models.joinToString(",") { it.routeId }}"
+            if (retry != null) {
+                "$ stt-lote --refazer-cpu ${models.joinToString(",") { it.routeId }}"
+            } else {
+                "$ stt-lote --modelos ${models.joinToString(",") { it.routeId }}"
+            }
         )
         val logLines = StringBuilder()
         val vadStats = VadRunStats()
@@ -6239,7 +6389,8 @@ class RemoteSttActivity : AppCompatActivity() {
         val serverStartedAt = AtomicLong(0L)
         val serverFinishedAt = AtomicLong(0L)
         val doneCells = java.util.concurrent.atomic.AtomicInteger(0)
-        val totalCells = items.size * models.size
+        val totalCells = retry?.cells?.values?.sumOf { it.size } ?: (items.size * models.size)
+        val reportModels = retry?.results?.models ?: models
 
         Thread {
             var sessionDir: File? = null
@@ -6253,7 +6404,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 appendTerminal(terminalLines, "output: ${sessionDir.absolutePath}")
                 TranscriptionReport.appendLog(logLines, "Pasta de saída: ${sessionDir.absolutePath}")
                 TranscriptionReport.appendLog(logLines, "Arquivos: ${items.size}")
-                TranscriptionReport.appendLog(logLines, "Modelos: ${models.joinToString(", ") { it.title }}")
+                TranscriptionReport.appendLog(logLines, "Modelos: ${reportModels.joinToString(", ") { it.title }}")
 
                 // Durações dos preparados para o bloco final de estatísticas
                 // (item 13): só entram os arquivos que de fato foram preparados.
@@ -6341,6 +6492,7 @@ class RemoteSttActivity : AppCompatActivity() {
                                             outcome.text, 0L,
                                             partial = outcome.partial,
                                             note = if (outcome.partial) outcome.message.ifBlank { "texto incompleto" } else "",
+                                            phase = outcome.phase,
                                         )
                                     TranscriptionOutcome.Status.NO_SPEECH ->
                                         SttBatchPlan.CellResult.Success("", 0L)
@@ -6348,7 +6500,8 @@ class RemoteSttActivity : AppCompatActivity() {
                                         SttBatchPlan.CellResult.Failure("cancelado")
                                     TranscriptionOutcome.Status.FAILURE ->
                                         SttBatchPlan.CellResult.Failure(
-                                            sanitizeFailureDetail(outcome.message)
+                                            sanitizeFailureDetail(outcome.message),
+                                            phase = outcome.phase,
                                         )
                                 }
                             }
@@ -6413,12 +6566,22 @@ class RemoteSttActivity : AppCompatActivity() {
                         }
                     }
                 )
-                val results = runner.run(
-                    runId = "batch-$generation",
-                    inputs = items.map { it.name },
-                    models = models,
-                    cancel = { cancelRequested }
-                )
+                val results = if (retry != null) {
+                    // INT-3A §3.3 — só as células NPU do Whisper; nada de rede.
+                    runner.runSelected(
+                        results = retry.results,
+                        models = models,
+                        selected = retry.cells,
+                        cancel = { cancelRequested },
+                    )
+                } else {
+                    runner.run(
+                        runId = "batch-$generation",
+                        inputs = items.map { it.name },
+                        models = models,
+                        cancel = { cancelRequested }
+                    )
+                }
 
                 val finalText = results.exportText(transcriptionDir)
 
@@ -6429,9 +6592,9 @@ class RemoteSttActivity : AppCompatActivity() {
                     method = "Requisições individuais",
                     fileCount = items.size,
                     modeLabel = prepareMode.label,
-                    serverLabel = models.firstOrNull()?.title ?: "",
-                    modelLabels = models.map { it.title },
-                    multiModel = models.size > 1,
+                    serverLabel = reportModels.firstOrNull()?.title ?: "",
+                    modelLabels = reportModels.map { it.title },
+                    multiModel = reportModels.size > 1,
                     parallelRequests = if (serial) 1 else 2,
                     totalSentBytes = results.totalSentBytes(),
                     vadSpeechText = vadSnapshot?.let {
@@ -6456,7 +6619,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 )
                 val (mainHtml, problemsHtml) = SttBatchHtml.buildDocuments(
                     htmlJobs,
-                    models.map { it.title },
+                    reportModels.map { it.title },
                     SttBatchHtml.buildStats(statsInput)
                 )
                 val txtFile = File(sessionDir, "transcricoes.txt")
@@ -6526,8 +6689,7 @@ class RemoteSttActivity : AppCompatActivity() {
                     serverScroll.post { serverScroll.fullScroll(View.FOCUS_DOWN) }
                     if (!cancelRequested) {
                         offerBatchWhisperCpuRetry(
-                            models, localOptions, results, remoteConfigs, remoteOptions,
-                            serial, items,
+                            reportModels, localOptions, results, serial, items,
                         )
                     }
                 }

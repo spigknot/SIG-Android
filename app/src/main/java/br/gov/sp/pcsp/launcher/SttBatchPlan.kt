@@ -33,9 +33,43 @@ object SttBatchPlan {
             val sentName: String? = null,
             val partial: Boolean = false,
             val note: String = "",
+            /** INT-3A §3.5 — origem do parcial (ex.: "npu") para a oferta de refazer. */
+            val phase: String = "",
         ) : CellResult
-        data class Failure(val detail: String) : CellResult
+        data class Failure(
+            val detail: String,
+            /** INT-3A §3.4 — fase de origem; só "npu" habilita a oferta de CPU. */
+            val phase: String = "",
+        ) : CellResult
         data object Pending : CellResult
+    }
+
+    /**
+     * INT-3A §3.3 — seleção das células que podem ser refeitas na CPU no lote:
+     * só células do Whisper com falha/parcial de origem NPU (`phase == "npu"`).
+     * Nada de modelos remotos ou de células já completas.
+     */
+    object SttBatchRetry {
+        fun npuCells(
+            results: BatchResults,
+            models: List<BatchModel>,
+        ): Map<String, Set<Int>> {
+            val out = LinkedHashMap<String, MutableSet<Int>>()
+            for (model in models) {
+                if (!model.isLocal) continue
+                for (index in results.inputs.indices) {
+                    val phase = when (val cell = results.cell(index, model.modelId)) {
+                        is CellResult.Failure -> cell.phase
+                        is CellResult.Success -> if (cell.partial) cell.phase else ""
+                        else -> ""
+                    }
+                    if (phase == "npu") {
+                        out.getOrPut(model.modelId) { linkedSetOf() }.add(index)
+                    }
+                }
+            }
+            return out
+        }
     }
 
     /** Celula no formato do relatorio Windows: texto + erro por modelo. */

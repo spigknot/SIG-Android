@@ -25,6 +25,9 @@ object WhisperLocalRouteFacts {
 
     /** Fatos de todos os modelos (ou de um só, quando [model] é informado). */
     fun collect(context: Context, model: WhisperLocalModel? = null): WhisperRouteFacts {
+        // INT-3A §4 — a variante de aceite injeta fatos simulados; produção
+        // recebe null e segue o caminho real.
+        AcceptanceSeams.routeFacts(context, model)?.let { return it }
         val states = LinkedHashMap<String, WhisperPackageState>()
         states[WhisperPackageKind.NATIVE.id] =
             if (NativeDependencyManager.isInstalled(context)) {

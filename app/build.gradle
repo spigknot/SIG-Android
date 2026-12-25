@@ -179,11 +179,17 @@ android {
     // traz o loader de laboratório de src/whisperlab/java.
     sourceSets {
         main {
-            java.srcDirs = ["src/main/java", "src/main/loader-prod"]
+            java.srcDirs = ["src/main/java", "src/main/loader-prod", "src/main/loader-default"]
         }
         if (whisperLab) {
-            main.java.srcDirs = ["src/main/java"]
+            main.java.srcDirs = ["src/main/java", "src/main/loader-default"]
             whisperlab.java.srcDirs = ["src/whisperlab/java"]
+        }
+        // INT-3A §4 — só a variante de aceite troca o AcceptanceSeams inerte
+        // pelo simulador de motor/rotas; o APK de produção não compila
+        // src/main/loader-acceptance (o simulador não entra no APK normal).
+        if (localAsrAcceptance) {
+            main.java.srcDirs = ["src/main/java", "src/main/loader-prod", "src/main/loader-acceptance"]
         }
     }
 

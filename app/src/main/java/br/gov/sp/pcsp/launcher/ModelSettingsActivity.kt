@@ -7,9 +7,11 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
+import android.widget.LinearLayout
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.ImageButton
@@ -69,6 +71,12 @@ class ModelSettingsActivity : AppCompatActivity() {
     private lateinit var partsReasoningLabel: View
     private lateinit var partsReasoningGroup: RadioGroup
     private var populating = false
+    // INT-3A §3 — o Spinner entrega `onItemSelected` atrasado depois de
+    // trocar o adapter; sem uma janela de silêncio, abrir a tela ou cancelar o
+    // diálogo de rota reabria o chooser e trocava a seleção sozinho.
+    private var selectionSuppressedUntil = 0L
+    private val selectionSuppressHandler = Handler(Looper.getMainLooper())
+    private val clearSelectionSuppression = Runnable { selectionSuppressedUntil = 0L }
     private val modelHandler = Handler(Looper.getMainLooper())
     private val modelClient = OkHttpClient()
     private var modelCall: Call? = null
@@ -109,7 +117,7 @@ class ModelSettingsActivity : AppCompatActivity() {
         emulatedHelp.setOnClickListener { showEmulatedHelp() }
         restSelector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (populating) return
+                if (populating || SystemClock.uptimeMillis() < selectionSuppressedUntil) return
                 val descriptor = currentWhite.getOrNull(position) ?: return
                 if (handleWhisperSelection(descriptor.id, white = true)) return
                 if (descriptor.id == LocalAsrCatalog.QUALCOMM_NPU_ID) {
@@ -139,7 +147,7 @@ class ModelSettingsActivity : AppCompatActivity() {
         }
         streamSelector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (populating) return
+                if (populating || SystemClock.uptimeMillis() < selectionSuppressedUntil) return
                 val descriptor = currentRed.getOrNull(position) ?: return
                 if (handleWhisperSelection(descriptor.id, white = false)) return
                 LocalAsrSettings.setStreamId(descriptor.id)
@@ -307,6 +315,31 @@ class ModelSettingsActivity : AppCompatActivity() {
             if (whiteIndex >= 0) restSelector.setSelection(whiteIndex)
             if (redIndex >= 0) streamSelector.setSelection(redIndex)
             refreshWhisperControls(state)
+            suppressSpinnerCallbacks()
+        } finally {
+            populating = wasPopulating
+        }
+    }
+
+    private fun suppressSpinnerCallbacks() {
+        selectionSuppressedUntil = SystemClock.uptimeMillis() + 500L
+        selectionSuppressHandler.removeCallbacks(clearSelectionSuppression)
+        selectionSuppressHandler.postDelayed(clearSelectionSuppression, 600L)
+    }
+
+    private fun restoreRouteSelection(white: Boolean) {
+        val state = LocalAsrSettings.readStateRaw()
+        val list = if (white) currentWhite else currentRed
+        val wanted = if (white) state.restId else state.streamId
+        val index = list.indexOfFirst { it.id == wanted }
+        val wasPopulating = populating
+        populating = true
+        try {
+            if (index >= 0) {
+                if (white) restSelector.setSelection(index) else streamSelector.setSelection(index)
+            }
+            refreshWhisperControls(state)
+            suppressSpinnerCallbacks()
         } finally {
             populating = wasPopulating
         }
@@ -354,17 +387,38 @@ class ModelSettingsActivity : AppCompatActivity() {
         unavailable: Boolean,
     ) {
         val labels = options.map { it.label }.toTypedArray()
+        val title = if (unavailable) "Rota indisponível — escolha outra" else "Escolha a rota de ${model.title}"
+        val reasonText = reason.ifBlank { "Mais de uma rota pronta; escolha explicitamente." }
+        // INT-3A §3.1 — o Android mostra só a mensagem quando o Builder recebe
+        // setMessage e setItems juntos (a lista não aparece e não dá para
+        // escolher). O motivo vai num título customizado e a lista fica no
+        // corpo do diálogo (setItems), que é o próprio ListView.
+        val titleView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(16), dp(24), dp(4))
+        }
+        titleView.addView(TextView(this).apply {
+            text = title
+            setTextColor(Color.WHITE)
+            textSize = 20f
+        })
+        if (reasonText.isNotBlank()) {
+            titleView.addView(TextView(this).apply {
+                text = reasonText
+                setTextColor(0xFFB8F7FF.toInt())
+                textSize = 14f
+            })
+        }
         AlertDialog.Builder(this)
-            .setTitle(if (unavailable) "Rota indisponível — escolha outra" else "Escolha a rota de ${model.title}")
-            .setMessage(reason.ifBlank { "Mais de uma rota pronta; escolha explicitamente." })
+            .setCustomTitle(titleView)
             .setItems(labels) { _, which ->
                 val option = options[which]
                 LocalAsrSettings.selectWhisperRoute(model, option.route.id)
                 if (white) LocalAsrSettings.setRestId(id) else LocalAsrSettings.setStreamId(id)
                 populateSttSelectors()
             }
-            .setNegativeButton("Cancelar") { _, _ -> populateSttSelectors() }
-            .setOnCancelListener { populateSttSelectors() }
+            .setNegativeButton("Cancelar") { _, _ -> restoreRouteSelection(white) }
+            .setOnCancelListener { restoreRouteSelection(white) }
             .show()
     }
 

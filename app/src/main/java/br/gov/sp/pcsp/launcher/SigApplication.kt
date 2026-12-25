@@ -21,6 +21,7 @@ class SigApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        AcceptanceSeams.install(this)
         RedMicAudio.cleanOrphans(cacheDir)
         // ASW5G §2.1 — crash/morte do processo deixa o spool do caminho ao vivo
         // no cache privado; remove só o padrão exclusivo do spool e registra.

@@ -128,6 +128,83 @@ class SttBatchRunner(
         }
     }
 
+    /**
+     * INT-3A §3.3 — refaz SÓ as células selecionadas (modelo → índices de
+     * entrada) sobre o mesmo [SttBatchPlan.BatchResults], preservando todas as
+     * demais (inclusive de modelos remotos, que nem são abertos). Usado pelo
+     * "Refazer na CPU" do lote.
+     */
+    fun runSelected(
+        results: SttBatchPlan.BatchResults,
+        models: List<SttBatchPlan.BatchModel>,
+        selected: Map<String, Set<Int>>,
+        cancel: () -> Boolean
+    ): SttBatchPlan.BatchResults {
+        if (models.isEmpty() || selected.isEmpty()) return results
+        val runModel: (SttBatchPlan.BatchModel) -> Unit = { model ->
+            val indices = selected[model.modelId]?.sorted().orEmpty()
+            if (indices.isNotEmpty() && !cancel()) {
+                if (model.isLocal) {
+                    val reservation = try {
+                        LocalAsrOperations.reserve(cancel)
+                    } catch (_: java.util.concurrent.CancellationException) {
+                        null
+                    }
+                    if (reservation != null) {
+                        reservation.use { executeColumnSelected(model, indices, results, cancel) }
+                    }
+                } else {
+                    executeColumnSelected(model, indices, results, cancel)
+                }
+            }
+        }
+        if (serial) {
+            for (model in models) runModel(model)
+            return results
+        }
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val futures = models.map { model -> executor.submit<Unit> { runModel(model) } }
+            futures.forEach { it.get(10, TimeUnit.HOURS) }
+        } finally {
+            executor.shutdownNow()
+        }
+        return results
+    }
+
+    private fun executeColumnSelected(
+        model: SttBatchPlan.BatchModel,
+        indices: List<Int>,
+        results: SttBatchPlan.BatchResults,
+        cancel: () -> Boolean
+    ) {
+        if (cancel()) return
+        val session = try {
+            columnFactory.open(model)
+        } catch (error: Exception) {
+            val failure = SttBatchPlan.CellResult.Failure(
+                error.message ?: error.javaClass.simpleName
+            )
+            indices.forEach { index ->
+                if (!cancel()) record(results, index, model, failure)
+            }
+            return
+        }
+        try {
+            for (index in indices) {
+                if (cancel()) break
+                val result = runCatching { session.transcribe(index, cancel) }.getOrElse { error ->
+                    SttBatchPlan.CellResult.Failure(error.message ?: error.javaClass.simpleName)
+                }
+                if (result !is SttBatchPlan.CellResult.Pending &&
+                    (!cancel() || result is SttBatchPlan.CellResult.Success)
+                ) record(results, index, model, result)
+            }
+        } finally {
+            runCatching { session.close() }
+        }
+    }
+
     private fun record(
         results: SttBatchPlan.BatchResults,
         inputIndex: Int,

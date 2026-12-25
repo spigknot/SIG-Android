@@ -2298,7 +2298,9 @@ class WhisperLabActivity : Activity() {
         val waitMs = intent?.getLongExtra("waitMs", 180_000L) ?: 180_000L
         val previousRoute = LocalAsrSettings.whisperRouteId(model)
         LocalAsrSettings.setWhisperRoute(model, rota.id)
-        var session: WhisperLiveSession? = null
+        // INT-3A §4: `Open.Ready.session` também aceita a sessão simulada
+        // (LocalAsrLive); só a sessão real tem trabalhador a esperar.
+        var session: LocalAsrLive? = null
         try {
             val aberto = WhisperLiveSessions.open(
                 this, model.offlineId, language,
@@ -2423,7 +2425,7 @@ class WhisperLabActivity : Activity() {
             }
             produtoSalvarTexto("produto-ao-vivo-$runId.txt", texto)
             s.close()
-            val terminou = s.awaitFinished(20_000L)
+            val terminou = (s as? WhisperLiveSession)?.awaitFinished(20_000L) ?: true
             session = null
             val pssDepois = produtoPssKb()
             labLog(
@@ -2452,7 +2454,7 @@ class WhisperLabActivity : Activity() {
             done("FAIL", "reason" to "excecao", "error" to t.toString())
         } finally {
             runCatching { session?.close() }
-            runCatching { session?.awaitFinished(20_000L) }
+            runCatching { (session as? WhisperLiveSession)?.awaitFinished(20_000L) }
             runCatching { LocalAsrSettings.setWhisperRoute(model, previousRoute) }
         }
     }
@@ -2516,7 +2518,9 @@ class WhisperLabActivity : Activity() {
             "chars" to text.length, "rota" to rota.id,
         )
         s.close()
-        s.awaitFinished(20_000L)
+        // INT-3A §4: `Open.Ready.session` também aceita a sessão simulada
+        // (LocalAsrLive); só a sessão real do produto tem trabalhador a esperar.
+        (s as? WhisperLiveSession)?.awaitFinished(20_000L)
         return got && t2 != null && t2.status != TranscriptionOutcome.Status.FAILURE
     }
 

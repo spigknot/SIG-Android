@@ -95,7 +95,74 @@ interface LocalAsrLive : Closeable {
 }
 
 /**
- * INT-3 §3.3 — decisão pura do texto no microfone vermelho.
+ * INT-3A §3.2 — "Refazer na CPU" no microfone vermelho: a gravação é
+ * preservada; o texto anterior só sai da tela quando o novo resultado da CPU
+ * estiver pronto e COMPLETO. Parcial, cancelamento, falha ou vazio mantêm o
+ * texto anterior e explicam o motivo no status.
+ */
+object WhisperRedCpuRetry {
+    data class Decision(
+        val replaceText: Boolean,
+        val newText: String?,
+        val status: String,
+    )
+
+    fun decide(previousText: String, outcome: TranscriptionOutcome): Decision {
+        val previous = previousText.trim()
+        val keeps = if (previous.isBlank()) "Nenhum texto anterior." else "Texto anterior preservado."
+        return when (outcome.status) {
+            TranscriptionOutcome.Status.SUCCESS -> {
+                val text = outcome.text.trim()
+                when {
+                    outcome.partial -> {
+                        val motivo = outcome.message.trim().ifBlank { "texto incompleto" }
+                        Decision(false, null, "Refeito na CPU saiu parcial: $motivo. $keeps")
+                    }
+                    text.isEmpty() ->
+                        Decision(false, null, "Refazer na CPU não reconheceu fala. $keeps")
+                    else -> Decision(true, text, "Refeito na CPU.")
+                }
+            }
+            TranscriptionOutcome.Status.NO_SPEECH ->
+                Decision(false, null, "Refazer na CPU não reconheceu fala. $keeps")
+            TranscriptionOutcome.Status.CANCELLED ->
+                Decision(false, null, "Refazer na CPU cancelado. $keeps")
+            TranscriptionOutcome.Status.FAILURE -> {
+                val motivo = outcome.message.trim().ifBlank { outcome.phase.trim().ifBlank { "falha desconhecida" } }
+                Decision(false, null, "Falha ao refazer na CPU: $motivo. $keeps")
+            }
+        }
+    }
+}
+
+/**
+ * INT-3A §3.4/§3.8 — título do aviso de falha do Whisper local conforme a
+ * origem (nunca "Whisper local indisponível" para falha durante a fala) e o
+ * marcador de parcial que mantém o texto já transcrito na tela.
+ */
+object WhisperFailurePolicy {
+    const val TITLE_OPEN: String = "Whisper local indisponível"
+    const val TITLE_SPEECH: String = "Falha na transcrição local"
+    const val TITLE_NPU: String = "Falha na rota NPU"
+
+    fun title(phase: String): String = when (phase.trim()) {
+        "npu" -> TITLE_NPU
+        "load", "abertura", "abrir" -> TITLE_OPEN
+        else -> TITLE_SPEECH
+    }
+
+    fun partialReason(phase: String, message: String): String {
+        return message.trim().ifBlank {
+            phase.trim().ifBlank { "falha desconhecida" }
+        }
+    }
+
+    fun partialStatus(phase: String, message: String): String =
+        "Transcrição parcial: " + partialReason(phase, message)
+}
+
+/**
+ * INT-3A §3.3 — decisão pura do texto no microfone vermelho.
  *
  * O retorno do Parar (T1) NUNCA carrega texto gravável: no streaming direto o
  * T1 pode ser apenas a marca `[PARCIAL …]` e o texto em conclusão. O T2 é a
