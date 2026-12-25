@@ -162,6 +162,9 @@ class PreviewBlockOpenPreview(
             ?: (session.speechFramesIn(plan.wsSample, plan.weSample) > 0)
         val emptyWithSpeech = text.isEmpty() && hasSpeech
         val badReason = when {
+            // INT-4 §3 (D) — passada descartável interrompida no nativo por
+            // bloco fechado/Parar: nunca vira texto, mantém a hipótese anterior.
+            preempted && text.isEmpty() -> "interrompida"
             loop -> "loop"
             trunc -> "truncada"
             emptyWithSpeech -> "vazia com fala no trecho"

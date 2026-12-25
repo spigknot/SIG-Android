@@ -112,6 +112,12 @@ class WhisperLiveController(
      */
     private val blockPreviewEnabled: Boolean = true,
     private val blockPreviewOnlyWhenIdle: Boolean = false,
+    /**
+     * INT-4 §3 (variante D) — a prévia descartável em voo é interrompida no
+     * nativo quando um bloco fecha ou quando o usuário toca em Parar. O texto
+     * final não muda (a prévia nunca é texto final).
+     */
+    private val preemptPreviewOnBlockClose: Boolean = false,
     private val event: (String, Int, String) -> Unit = { _, _, _ -> },
     private val hooks: Hooks = Hooks(),
     private val blockReadFailure: (Int) -> Boolean = { false },
@@ -168,6 +174,10 @@ class WhisperLiveController(
     private val preemptado = AtomicBoolean(false)
     /** INT-3 §2.2 — passada presa: o vigia pediu cancelamento nativo fora do Parar. */
     private val stallPreempt = AtomicBoolean(false)
+    // INT-4 §3 (D) — prévia em voo interrompida no nativo por bloco/Parar.
+    private val previewLock = Any()
+    private var previewDecodeInFlight = false
+    private val previewPreempt = AtomicBoolean(false)
     private val passStall = LivePassStallGuard()
     private data class DirectPassDecode(
         val decode: br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode,
@@ -241,6 +251,15 @@ class WhisperLiveController(
         stopClickAtMs = nowMs
         if (previewBlocksMode) {
             stopEndSample = stopRes.finalAudioEndSample
+            // INT-4 §3 (D) — Parar com prévia em voo: interrompe no nativo
+            // agora, em vez de esperar a prévia descartável terminar.
+            if (preemptPreviewOnBlockClose) {
+                synchronized(previewLock) {
+                    if (previewDecodeInFlight && previewPreempt.compareAndSet(false, true)) {
+                        runCatching { preemptNative?.invoke() }
+                    }
+                }
+            }
             val emVoo = inFlightStartedAtMs > 0L
             stopRemainingMs = if (emVoo) {
                 (inFlightEstimateMs - (nowMs - inFlightStartedAtMs)).coerceAtLeast(0.0)
@@ -360,6 +379,17 @@ class WhisperLiveController(
                     speechRule = previewSpeechRule,
                     gate = speechGate,
                     previewProbesEnabled = blockPreviewEnabled,
+                    onBlockClosed = {
+                        if (preemptPreviewOnBlockClose) {
+                            synchronized(previewLock) {
+                                if (previewDecodeInFlight &&
+                                    previewPreempt.compareAndSet(false, true)
+                                ) {
+                                    runCatching { preemptNative?.invoke() }
+                                }
+                            }
+                        }
+                    },
                 )
             }.getOrElse { t ->
                 logWarn("ASW7A: não foi possível abrir a sessão de blocos: ${t.message}")
@@ -597,10 +627,39 @@ class WhisperLiveController(
                     preview = previewEngine,
                     blockEngine = blockEngine,
                     previewDecoder = { plan, _ ->
-                        val decode = decodificador.decode(plan.wsSample, plan.weSample, plan.level, plan.padSamples)
-                        val falha = falhaDecode.getAndSet(null)
-                        val preempt = preemptado.getAndSet(false)
-                        PreviewPassDecode(decode = decode, failure = falha, preempted = preempt)
+                        // INT-4 §3 (D) — prévia descartável: se um bloco já
+                        // fechou (ou o Parar chegou) antes de começar, não
+                        // decodifica; em voo, o nativo é interrompido no evento.
+                        val skip = synchronized(previewLock) {
+                            if (preemptPreviewOnBlockClose &&
+                                (pb.pendingCount() > 0 || stopRequested)
+                            ) {
+                                true
+                            } else {
+                                previewPreempt.set(false)
+                                previewDecodeInFlight = true
+                                false
+                            }
+                        }
+                        if (skip) {
+                            PreviewPassDecode(
+                                decode = br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode(),
+                                failure = null,
+                                preempted = true,
+                            )
+                        } else {
+                            try {
+                                val decode = decodificador.decode(
+                                    plan.wsSample, plan.weSample, plan.level, plan.padSamples,
+                                )
+                                val falha = falhaDecode.getAndSet(null)
+                                val preempt = preemptado.getAndSet(false) ||
+                                    previewPreempt.getAndSet(false)
+                                PreviewPassDecode(decode = decode, failure = falha, preempted = preempt)
+                            } finally {
+                                synchronized(previewLock) { previewDecodeInFlight = false }
+                            }
+                        }
                     },
                     clockMs = { clockMs() },
                     hooks = hooksOrch,
@@ -989,9 +1048,12 @@ class WhisperLiveController(
             return br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode(pcmRead = leitura)
         }
         val cancelar = {
-            val p = sessao.isStopRequested() &&
-                (cancelled || externallyCancelled() || sessao.shouldPreempt(clockMs()))
-            if (p && !(cancelled || externallyCancelled())) preemptado.set(true)
+            val p = (sessao.isStopRequested() &&
+                (cancelled || externallyCancelled() || sessao.shouldPreempt(clockMs()))) ||
+                (preemptPreviewOnBlockClose && previewPreempt.get())
+            if (p && !(cancelled || externallyCancelled()) && !previewPreempt.get()) {
+                preemptado.set(true)
+            }
             p
         }
         val result: LiveChunkResult = try {
@@ -1030,7 +1092,9 @@ class WhisperLiveController(
             is LiveChunkResult.Cancelled -> {
                 // INT-3 §2.2 — cancelamento pelo vigia de passada presa não é
                 // falha de rota: o laço do streaming direto descarta a passada.
-                if (!preemptado.get() && !stallPreempt.get()) {
+                // INT-4 §3 (D) — a prévia interrompida por bloco/Parar também
+                // é descarte, nunca falha do decodificador.
+                if (!preemptado.get() && !stallPreempt.get() && !previewPreempt.get()) {
                     falhaDecode.set(
                         LiveDecodeFailure(
                             exceptionType = "LiveChunkResult.Cancelled",

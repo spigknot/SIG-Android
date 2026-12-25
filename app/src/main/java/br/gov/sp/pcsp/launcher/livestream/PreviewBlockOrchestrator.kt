@@ -463,7 +463,16 @@ class PreviewBlockOrchestrator(
         val t0 = clockMs()
         var decode: PreviewBlockDecode
         try {
-            decode = blockEngine.decodeLiveBlock(rec)
+            // INT-4 §3 (D) — bloco que o Silero JÁ marcou como sem fala não é
+            // decodificado, mesmo na cauda do Parar (antes decodificava e
+            // descartava o texto depois).
+            val semFala = awaitGate &&
+                session.gateOutcomeNow(rec.index) is PreviewBlockGateOutcome.NoSpeech
+            decode = if (semFala) {
+                PreviewBlockDecode(PreviewBlockDecodeKind.NO_SPEECH, route = "filterVad")
+            } else {
+                blockEngine.decodeLiveBlock(rec)
+            }
         } catch (t: Throwable) {
             decode = PreviewBlockDecode(
                 PreviewBlockDecodeKind.IO_FAILED,

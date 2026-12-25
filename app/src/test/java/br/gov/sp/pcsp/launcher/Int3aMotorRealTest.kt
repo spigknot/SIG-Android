@@ -174,7 +174,9 @@ class Int3aMotorRealTest {
         val cfg = ::cfg
         assumeTrue("teste de motor real fora da suíte padrão", cfg("INT3A_MOTOR_REAL", null) == "1")
         val variant = cfg("INT3A_VARIANT", null) ?: "B"
-        require(variant == "B" || variant == "C") { "INT3A_VARIANT deve ser B ou C: $variant" }
+        require(variant == "B" || variant == "C" || variant == "D") {
+            "INT3A_VARIANT deve ser B, C ou D: $variant"
+        }
         val fixture = File(
             cfg("INT3A_FIXTURE", null) ?: "E:/SIG-whisper-testes/ASW5/20261216/fixtures/N1-A.pcm"
         )
@@ -210,7 +212,8 @@ class Int3aMotorRealTest {
                         decoder = WhisperCppLiveDecoder(g, "pt", 5, 5, dir, c),
                         previewBlocksMode = true,
                         blockPreviewEnabled = variant != "C",
-                        blockPreviewOnlyWhenIdle = variant == "B",
+                        blockPreviewOnlyWhenIdle = variant == "B" || variant == "D",
+                        preemptPreviewOnBlockClose = variant == "D",
                         event = { name, idx, fields ->
                             if (name == "live_preview_blocks_terminal" ||
                                 name == "live_stream_terminal" ||

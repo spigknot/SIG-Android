@@ -63,6 +63,11 @@ class PreviewBlockSession(
      * blocos fechados roda). Default = comportamento anterior.
      */
     private val previewProbesEnabled: Boolean = true,
+    /**
+     * INT-4 §3 (variante D) — avisa que um bloco fechou e vai precisar de
+     * decode; a prévia descartável em voo é interrompida no nativo.
+     */
+    private val onBlockClosed: (() -> Unit)? = null,
 ) : Closeable {
 
     private val lock = java.lang.Object()
@@ -270,24 +275,34 @@ class PreviewBlockSession(
      * fala roda em thread própria; a captura nunca a executa. Devolve `false`
      * se a sessão já foi fechada/cancelada (o PCM é ignorado).
      */
-    fun onCapturePcm(bytes: ByteArray, length: Int = bytes.size): Boolean = synchronized(lock) {
-        if (stopped || eof) return@synchronized false
-        try {
-            audio.writePcm16(bytes, length)
-        } catch (t: Throwable) {
-            // O áudio da sessão falha observável, mas a transcrição de blocos
-            // segue com o MESMO PCM entregue ao segmentador.
-            audioError = t.message ?: t.javaClass.simpleName
+    fun onCapturePcm(bytes: ByteArray, length: Int = bytes.size): Boolean {
+        var closedNeedingWork = false
+        val accepted = synchronized(lock) {
+            if (stopped || eof) return@synchronized false
+            try {
+                audio.writePcm16(bytes, length)
+            } catch (t: Throwable) {
+                // O áudio da sessão falha observável, mas a transcrição de blocos
+                // segue com o MESMO PCM entregue ao segmentador.
+                audioError = t.message ?: t.javaClass.simpleName
+            }
+            val closed = segmenter.feed(bytes, 0, length)
+            for (b in closed) {
+                val rec = track.addClosed(b)
+                registerGateForBlock(rec.index, b.wsSample, b.weSample)
+            }
+            // Só um bloco com fala vai ao motor; bloco sem fala fecha NO_SPEECH
+            // direto e não justifica interromper a prévia.
+            closedNeedingWork = closed.any { it.hasSpeech }
+            // ASW7E4 §2.1 — a sonda do bloco aberto nasce da captura (não segura a
+            // prévia nem o Parar); a thread da porta avalia depois dos blocos.
+            schedulePreviewProbeLocked()
+            true
         }
-        val closed = segmenter.feed(bytes, 0, length)
-        for (b in closed) {
-            val rec = track.addClosed(b)
-            registerGateForBlock(rec.index, b.wsSample, b.weSample)
-        }
-        // ASW7E4 §2.1 — a sonda do bloco aberto nasce da captura (não segura a
-        // prévia nem o Parar); a thread da porta avalia depois dos blocos.
-        schedulePreviewProbeLocked()
-        true
+        // INT-4 §3 (D) — fora do lock da sessão: a prévia em voo, se houver, é
+        // interrompida no nativo para o bloco fechado não esperar por ela.
+        if (accepted && closedNeedingWork) runCatching { onBlockClosed?.invoke() }
+        return accepted
     }
 
     /** Amostras já entregues ao segmentador pelo chamador da captura. */
