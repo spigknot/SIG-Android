@@ -156,11 +156,11 @@ internal class WhisperCppLiveDecoder(
             WhisperPcm16Wav.write(wav, pcm)
             val cb = object : WhisperNative.Callback {
                 override fun onSegment(text: String, startMs: Long, endMs: Long) {
-                    if (!blocos) {
-                        val t = text.trim()
-                        if (t.isNotEmpty() && startMs >= 0 && endMs >= startMs) {
-                            segments += LiveSegmentTime(t, startMs, endMs)
-                        }
+                    // INT-4B §2.1 — anotação de som do whisper.cpp nunca entra
+                    // no texto (nem na prévia); bloco só com anotação é sem fala.
+                    val t = WhisperCppAnnotations.strip(text).trim()
+                    if (!blocos && t.isNotEmpty() && startMs >= 0 && endMs >= startMs) {
+                        segments += LiveSegmentTime(t, startMs, endMs)
                     }
                 }
                 override fun onProgress(progress: Int) {}
@@ -181,9 +181,11 @@ internal class WhisperCppLiveDecoder(
             )
             if (cancel()) return LiveChunkResult.Cancelled("cpp cancelado depois do decode")
             when (val parsed = WhisperResultParser.parse(raw, status)) {
-                is WhisperTranscriptResult.Success ->
-                    if (parsed.text.isBlank()) LiveChunkResult.NoSpeech("texto vazio com status ok")
-                    else LiveChunkResult.Success(parsed.text, segments)
+                is WhisperTranscriptResult.Success -> {
+                    val limpo = WhisperCppAnnotations.strip(parsed.text).trim()
+                    if (limpo.isEmpty()) LiveChunkResult.NoSpeech("texto vazio ou só anotação de som")
+                    else LiveChunkResult.Success(limpo, segments)
+                }
                 WhisperTranscriptResult.NoSpeech -> LiveChunkResult.NoSpeech("no_speech do modelo")
                 is WhisperTranscriptResult.Cancelled -> LiveChunkResult.Cancelled(parsed.message)
                 is WhisperTranscriptResult.Error -> LiveChunkResult.Failed(parsed.message)

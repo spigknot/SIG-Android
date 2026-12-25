@@ -144,6 +144,44 @@ class WhisperGgmlDownload(
 }
 
 /**
+ * INT-4B §2.5 — **download pausado do ggml** (`.part` deixado por um download
+ * interrompido). O arquivo parcial pode ter até 1,6 GB (Large V3 Turbo) e
+ * precisa aparecer no cartão e no detalhe, com o quanto falta e as ações
+ * Continuar (retoma pelo instalador) e Apagar download.
+ */
+object WhisperGgmlPartials {
+
+    data class Paused(
+        val model: WhisperLocalModel,
+        val bytes: Long,
+        val totalBytes: Long,
+    ) {
+        val missingBytes: Long get() = (totalBytes - bytes).coerceAtLeast(0L)
+
+        /** Texto curto e único usado no cartão e no detalhe. */
+        val text: String get() = "Download pausado, falta ${DownloadSizeFormat.legivel(missingBytes)}"
+    }
+
+    /** `.part` existente e ainda incompleto para [model]; `null` quando não há. */
+    fun of(dir: File, model: WhisperLocalModel): Paused? {
+        val part = File(dir, model.ggmlFileName + ".part")
+        if (!part.isFile) return null
+        val bytes = part.length()
+        if (bytes >= model.ggmlBytes) return null
+        return Paused(model, bytes, model.ggmlBytes)
+    }
+
+    /** Apaga o `.part` e o metadado de retomada; `true` quando o `.part` saiu. */
+    fun delete(dir: File, model: WhisperLocalModel): Boolean {
+        val part = File(dir, model.ggmlFileName + ".part")
+        val meta = File(part.path + ".meta.json")
+        val ok = if (part.isFile) part.delete() else true
+        runCatching { meta.delete() }
+        return ok
+    }
+}
+
+/**
  * INT-4 §4.3 — motivos claros para as falhas de instalação (espaço, rede,
  * arquivo corrompido, cancelamento), sempre dizendo o que aconteceu e que
  * tentar de novo funciona. Seam puro para a tela e os testes.
@@ -156,19 +194,52 @@ object WhisperInstallFailure {
             "Libere espaço e tente de novo."
     }
 
+    private fun ehRede(text: String): Boolean =
+        text.contains("rede", ignoreCase = true) ||
+            text.contains("Unable to resolve", ignoreCase = true) ||
+            text.contains("UnknownHost", ignoreCase = true) ||
+            text.contains("timeout", ignoreCase = true) ||
+            text.contains("EOF", ignoreCase = true) ||
+            text.contains("connect", ignoreCase = true)
+
+    private fun ehCorrompido(text: String): Boolean =
+        text.contains("SHA-256", ignoreCase = true) ||
+            text.contains("corrompido", ignoreCase = true) ||
+            text.contains("incompleto", ignoreCase = true)
+
+    private fun ehEspaco(text: String): Boolean =
+        text.contains("espaço", ignoreCase = true) ||
+            text.contains("espaco", ignoreCase = true) ||
+            text.contains("insuficiente", ignoreCase = true) ||
+            text.contains("disco cheio", ignoreCase = true)
+
+    /** Frase curta e clara; o detalhe técnico (com endereço, por exemplo) fica em Detalhes. */
     fun downloadReason(message: String): String {
         val text = message.trim()
         return when {
-            text.contains("SHA-256", ignoreCase = true) ||
-                text.contains("corrompido", ignoreCase = true) ->
-                "Arquivo corrompido ($text). Tente de novo; o download recomeça do zero."
-            text.startsWith("rede", ignoreCase = true) ||
-                text.contains("EOF", ignoreCase = true) ||
-                text.contains("timeout", ignoreCase = true) ->
-                "Falha de rede ($text). Tentar de novo continua do ponto em que parou."
-            text.contains("espaço", ignoreCase = true) || text.contains("espaco", ignoreCase = true) ->
-                "Espaço insuficiente ($text). Libere espaço e tente de novo."
-            else -> "Falha no download: $text. Tente de novo."
+            ehCorrompido(text) -> "O arquivo veio corrompido. Tente de novo; o download recomeça do zero."
+            ehRede(text) -> "Sem conexão com a internet. Verifique a rede e tente de novo."
+            ehEspaco(text) -> "Não há espaço suficiente. Libere espaço e tente de novo."
+            else -> "Não foi possível baixar o arquivo. Tente de novo."
+        }
+    }
+
+    /**
+     * INT-4B §2.7 — traduz a mensagem de trabalho para o texto curto da tela.
+     * O `detail` (motivo cru do instalador) vai para a seção "Detalhes" e nunca
+     * aparece na mensagem principal.
+     */
+    fun userMessage(message: String, detail: String = ""): String {
+        val msg = message.trim()
+        if (msg.contains("cancelad", ignoreCase = true)) return msg
+        val tudo = "$msg $detail"
+        return when {
+            ehRede(tudo) -> downloadReason(tudo)
+            ehEspaco(tudo) -> downloadReason(tudo)
+            ehCorrompido(tudo) -> downloadReason(tudo)
+            msg.contains("falha ao instalar", ignoreCase = true) ->
+                "Não foi possível instalar. Veja o detalhe em Detalhes e tente de novo."
+            else -> msg
         }
     }
 }

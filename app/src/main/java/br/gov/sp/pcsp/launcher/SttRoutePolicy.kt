@@ -12,6 +12,33 @@ package br.gov.sp.pcsp.launcher
  * listas das telas são idênticas às do commit base.
  */
 object SttRoutePolicy {
+    /** Item do seletor de STT: o modelo gravado aparece mesmo indisponível. */
+    data class SelectorItem(
+        val id: String,
+        val label: String,
+        val unavailable: Boolean = false,
+    )
+
+    /**
+     * INT-4B §2.6 — composição dos itens dos dois seletores (branco e
+     * vermelho). A lista de elegíveis não contém o modelo gravado depois que
+     * ele deixa de estar instalado/disponível; nesse caso o modelo gravado
+     * entra na lista, marcado como indisponível, e continua sendo a escolha
+     * visível — o app nunca mostra outro modelo no lugar do gravado.
+     */
+    fun selectorItems(
+        eligible: List<LocalAsrCatalog.Descriptor>,
+        storedId: String?,
+        labelOf: (LocalAsrCatalog.Descriptor) -> String,
+        labelForMissing: (String) -> String,
+    ): List<SelectorItem> {
+        val items = eligible.map { SelectorItem(it.id, labelOf(it), false) }.toMutableList()
+        if (!storedId.isNullOrBlank() && items.none { it.id == storedId }) {
+            items.add(0, SelectorItem(storedId, labelForMissing(storedId), unavailable = true))
+        }
+        return items
+    }
+
     /** ID local (`local.*`) nunca é servidor nem API. */
     fun isLocalId(id: String): Boolean = id.startsWith(LocalAsrCatalog.LOCAL_PREFIX)
 

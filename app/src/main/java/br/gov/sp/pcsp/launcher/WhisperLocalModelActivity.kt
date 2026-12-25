@@ -184,8 +184,10 @@ class WhisperLocalModelActivity : AppCompatActivity() {
             WhisperRouteChoiceStatus.PEDIR_ESCOLHA ->
                 "Nenhuma rota escolhida — ${choice.reason}"
             WhisperRouteChoiceStatus.INDISPONIVEL ->
-                if (stored != null) "Rota escolhida indisponível: ${choice.reason}"
-                else "Nenhuma rota pronta: ${choice.reason}"
+                if (stored != null) {
+                    "Rota escolhida indisponível: " +
+                        choice.reason.removePrefix("rota gravada indisponível: ")
+                } else "Nenhuma rota pronta para ${model.title}."
         }
         val installing = LocalAsrHost.operations().stateOf(packageKey) == "INSTALLING"
         routesContainer.removeAllViews()
@@ -200,8 +202,16 @@ class WhisperLocalModelActivity : AppCompatActivity() {
                 packageFacts = packageFacts,
                 externalReferences = externalRefs,
             )
+            // INT-4B §2.5 — o `.part` do ggml é visível no detalhe e tem as
+            // mesmas ações do cartão (Continuar e Apagar download).
+            val pausado = if (route == PreviewBlockRoute.WHISPER_CPP &&
+                decision.status != WhisperRouteStatus.PRONTA
+            ) {
+                WhisperGgmlPartials.of(WhisperLocalAndroid.ggmlDir(this), model)
+            } else null
             row.findViewById<TextView>(R.id.route_name).text = WhisperLocalRoutes.screenName(route)
             row.findViewById<TextView>(R.id.route_state).text = when {
+                pausado != null -> "Download pausado"
                 decision.status == WhisperRouteStatus.PRONTA -> "Pronta"
                 decision.status == WhisperRouteStatus.INCOMPATIVEL -> "Incompatível"
                 decision.corruptPackages.isNotEmpty() -> "Corrompida"
@@ -210,6 +220,7 @@ class WhisperLocalModelActivity : AppCompatActivity() {
             row.findViewById<TextView>(R.id.route_reason).text = decision.reason
             row.findViewById<TextView>(R.id.route_size).apply {
                 text = when {
+                    pausado != null -> pausado.text
                     decision.status == WhisperRouteStatus.INCOMPATIVEL -> ""
                     decision.status == WhisperRouteStatus.PRONTA -> "Instalada — nada a baixar."
                     installPlan.remainingBytes > 0L ->
@@ -236,7 +247,12 @@ class WhisperLocalModelActivity : AppCompatActivity() {
                     ).apply { marginEnd = dp(6) },
                 )
             }
-            if (decision.status != WhisperRouteStatus.INCOMPATIVEL &&
+            if (pausado != null) {
+                addAction("Continuar", !installing && !removing) { confirmInstall(route) }
+                addAction("Apagar download", !installing && !removing) {
+                    confirmDeleteDownload(model, pausado)
+                }
+            } else if (decision.status != WhisperRouteStatus.INCOMPATIVEL &&
                 decision.status != WhisperRouteStatus.PRONTA
             ) {
                 addAction("Instalar", !installing && !removing) { confirmInstall(route) }
@@ -308,6 +324,11 @@ class WhisperLocalModelActivity : AppCompatActivity() {
             append("Rota gravada: ${LocalAsrSettings.whisperRouteId(model) ?: "nenhuma"}\n")
             append("Arquivos ORT ficam em ${WhisperOrtPackageFlow.raiz(this@WhisperLocalModelActivity).path}\n")
             append("ggml em ${WhisperLocalAndroid.ggmlDir(this@WhisperLocalModelActivity).path}\n")
+            // INT-4B §2.7 — o motivo técnico da última falha fica só aqui.
+            val detalheTecnico = LocalAsrHost.operations().technicalDetail(packageKey)
+            if (!detalheTecnico.isNullOrBlank()) {
+                append("\nÚltimo detalhe técnico: $detalheTecnico\n")
+            }
         }
     }
 
@@ -335,6 +356,7 @@ class WhisperLocalModelActivity : AppCompatActivity() {
             lastRoute != null && !removing
         retryButton.visibility = if (showRetry) View.VISIBLE else View.GONE
         if (showRetry) retryButton.isEnabled = true
+        if (detailsVisible) renderDetails()
     }
 
     // -------------------------------------------------------------- instalar
@@ -381,8 +403,9 @@ class WhisperLocalModelActivity : AppCompatActivity() {
         route: PreviewBlockRoute,
         plan: WhisperInstallPlan,
     ) {
-        val required = WhisperLocalAndroid.requiredBytes(plan)
-        val free = WhisperLocalAndroid.freeBytes(this)
+        // INT-4B §2.4 — a conta vem dos instaladores e olha o disco de cada
+        // pacote (interno para ZIP/extração/ORT/NPU; externo para o ggml).
+        val space = WhisperLocalAndroid.spaceFor(this, plan)
         val temNativos = plan.filesToDownload.any { it.kind == WhisperPackageKind.NATIVE }
         val itens = plan.filesToDownload
             // O Silero viaja no ZIP dos nativos; listar "0 B" só confundiria.
@@ -394,21 +417,33 @@ class WhisperLocalModelActivity : AppCompatActivity() {
                     "• ${friendlyPackage(pkg)} — ${DownloadSizeFormat.legivel(pkg.bytes)}"
                 }
             }
+        val avisoRede = runCatching { WhisperOrtNpuPacote.politicaDeRede(this) }.getOrNull()
         val msg = buildString {
             append(itens)
             append("\n\nTotal a baixar: ${DownloadSizeFormat.legivel(plan.remainingBytes)}")
-            append("\nEspaço necessário (com folga para descompactar): ${DownloadSizeFormat.legivel(required)}")
-            append("\nEspaço livre: ${DownloadSizeFormat.legivel(free)}")
-            append("\n\nRede medida: se estiver usando dados móveis, este download consome ")
-            append("${DownloadSizeFormat.legivel(plan.remainingBytes)}.")
+            append("\nEspaço necessário: ${DownloadSizeFormat.legivel(space.totalRequired)}")
+            append(" (${DownloadSizeFormat.legivel(space.internalRequired)} interno")
+            if (space.externalRequired > 0L) append(" + ${DownloadSizeFormat.legivel(space.externalRequired)} externo")
+            append(")")
+            append("\nEspaço livre: ${DownloadSizeFormat.legivel(space.internalFree)} interno")
+            if (space.externalRequired > 0L) append(" · ${DownloadSizeFormat.legivel(space.externalFree)} externo")
+            if (avisoRede == "rede medida") {
+                append("\n\nRede medida: este download consome ")
+                append("${DownloadSizeFormat.legivel(plan.remainingBytes)} dos seus dados móveis.")
+            }
         }
-        if (free < required) {
+        if (!space.ok) {
+            val faltas = buildList {
+                if (space.internalMissing > 0L) {
+                    add("${DownloadSizeFormat.legivel(space.internalMissing)} no armazenamento interno")
+                }
+                if (space.externalMissing > 0L) {
+                    add("${DownloadSizeFormat.legivel(space.externalMissing)} no externo")
+                }
+            }.joinToString(" e ")
             AlertDialog.Builder(this)
                 .setTitle("Espaço insuficiente")
-                .setMessage(
-                    "Necessários ${DownloadSizeFormat.legivel(required)}; livres ${DownloadSizeFormat.legivel(free)}. " +
-                        "Libere espaço e tente de novo."
-                )
+                .setMessage("Faltam $faltas. Libere espaço e tente de novo.")
                 .setPositiveButton("OK", null)
                 .show()
             return
@@ -422,55 +457,18 @@ class WhisperLocalModelActivity : AppCompatActivity() {
     }
 
     private fun startInstall(model: WhisperLocalModel, route: PreviewBlockRoute) {
-        val app = applicationContext
-        val ops = LocalAsrHost.operations()
-        if (ops.stateOf(packageKey) == "INSTALLING") {
-            Toast.makeText(this, "Já existe uma instalação em andamento para ${model.displayName}.", Toast.LENGTH_SHORT).show()
-            return
-        }
         lastRoute = route
-        val jobKey = installJobKey
-        val submitted = ops.submitPackage("install", packageKey) {
-            ops.clearWork(packageKey)
-            ops.publishWorkMessage(packageKey, "")
-            ops.setState(packageKey, "INSTALLING")
-            ops.publishWork(packageKey, "Preparando…", 0)
-            val f = runCatching { WhisperLocalRouteFacts.collect(app) }.getOrNull()
-            val pf = if (f != null) {
-                runCatching { WhisperLocalRouteFacts.packageFactsWithSizes(app, f) }.getOrDefault(emptyMap())
-            } else {
-                emptyMap()
-            }
-            val plan = if (f != null) {
-                WhisperInstallPlanner.forRoute(model, route, f, pf)
-            } else {
-                WhisperInstallPlan(model, route, compatible = false, reason = "não consegui ler o estado dos pacotes", packages = emptyList())
-            }
-            val result = WhisperLocalAndroid.installer(app).run(
-                plan = plan,
-                cancel = { ops.cancelled(jobKey) },
-                progress = { label, pct -> ops.publishWork(packageKey, label, pct) },
-                verify = {
-                    val agora = WhisperLocalRouteFacts.collect(app)
-                    val decision = WhisperLocalRoutes.decide(model, route, agora)
-                    if (decision.status == WhisperRouteStatus.PRONTA) null
-                    else "a rota não ficou pronta depois de instalar: ${decision.reason}"
-                },
-            )
-            ops.publishWorkMessage(packageKey, result.message)
-            ops.setState(
-                packageKey,
-                when (result.status) {
-                    WhisperInstallOrchestrator.Status.DONE -> "DONE"
-                    WhisperInstallOrchestrator.Status.CANCELLED -> "CANCELLED"
-                    WhisperInstallOrchestrator.Status.FAILED -> "FAILED"
-                },
-            )
-            if (result.status != WhisperInstallOrchestrator.Status.DONE) lastRoute = route
-            result
-        }
+        // INT-4B §2.5 — o mesmo job único usado pelo "Continuar" do cartão.
+        val submitted = WhisperLocalAndroid.startInstallJob(
+            context = applicationContext,
+            model = model,
+            route = route,
+            ops = LocalAsrHost.operations(),
+            packageKey = packageKey,
+            jobKey = installJobKey,
+        )
         if (submitted == null) {
-            Toast.makeText(this, "Já existe uma operação para este modelo.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Já existe uma instalação em andamento para ${model.displayName}.", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -528,6 +526,11 @@ class WhisperLocalModelActivity : AppCompatActivity() {
                 append("• nada\n")
             } else {
                 for (pkg in plan.kept) {
+                    // INT-4B §2.7 — o Silero já vem dentro dos componentes
+                    // nativos; não listar os dois como itens separados.
+                    if (pkg.kind == WhisperPackageKind.SILERO &&
+                        plan.kept.any { it.kind == WhisperPackageKind.NATIVE }
+                    ) continue
                     append("• ${friendlyPackage(pkg)} — ${plan.keptReasons[pkg.id] ?: "em uso"}\n")
                 }
             }
@@ -619,6 +622,28 @@ class WhisperLocalModelActivity : AppCompatActivity() {
             }
             removidos
         }
+    }
+
+    // ------------------------------------------------------------------ pausado
+
+    private fun confirmDeleteDownload(model: WhisperLocalModel, pausado: WhisperGgmlPartials.Paused) {
+        AlertDialog.Builder(this)
+            .setTitle("Apagar download")
+            .setMessage(
+                "Apagar o download pausado de ${model.displayName} " +
+                    "(${DownloadSizeFormat.legivel(pausado.bytes)} já baixados)?"
+            )
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Apagar download") { _, _ ->
+                val apagou = WhisperGgmlPartials.delete(WhisperLocalAndroid.ggmlDir(this), model)
+                Toast.makeText(
+                    this,
+                    if (apagou) "Download apagado." else "Não consegui apagar o download.",
+                    Toast.LENGTH_LONG,
+                ).show()
+                refreshFacts()
+            }
+            .show()
     }
 
     // --------------------------------------------------------------- ajudantes

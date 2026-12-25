@@ -138,6 +138,9 @@ object QairtDependencyManager {
 
     fun downloadSize(): Long = PACKAGE_BYTES
 
+    /** Soma do conteúdo descompactado declarado (INT-4B §2.4 — conta de espaço). */
+    fun conteudoBytes(): Long = conteudo.sumOf { it.second }
+
     /**
      * Tamanho de cada biblioteca dentro do ZIP do QAIRT.
      *

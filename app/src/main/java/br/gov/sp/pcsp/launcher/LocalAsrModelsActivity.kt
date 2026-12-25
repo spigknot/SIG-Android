@@ -471,6 +471,12 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             val progressBar = root.findViewById<ProgressBar>(R.id.item_progress)
             val installing = ops.stateOf(card.packageId) == "INSTALLING"
             val progress = ops.workProgress(card.packageId)
+            val decisions = if (installing) emptyList() else WhisperLocalRoutes.decideAll(model, facts)
+            val ready = decisions.filter { it.status == WhisperRouteStatus.PRONTA }
+            // INT-4B §2.5 — o `.part` do ggml deixado por download interrompido
+            // aparece no cartão com o quanto falta e as ações de retomar/apagar.
+            val pausado = if (installing) null else
+                WhisperGgmlPartials.of(WhisperLocalAndroid.ggmlDir(this), model)
             if (installing) {
                 val cancelando = ops.cancelled("install:${card.packageId}")
                 status.text = if (cancelando) "Cancelando…" else "Instalando… ${progress?.percent ?: 0}%"
@@ -481,16 +487,21 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                 progressBar.progress = progress?.percent ?: 0
                 // No apply abaixo, `progress` resolveria para a propriedade do
                 // próprio ProgressBar; o percentual já ficou aplicado acima.
+            } else if (pausado != null) {
+                status.text = pausado.text
+                size.visibility = View.VISIBLE
+                size.text = "Rotas prontas: ${ready.size} de " +
+                    "${decisions.count { it.status != WhisperRouteStatus.INCOMPATIVEL }} compatíveis."
+                progressBar.visibility = View.GONE
             } else {
-                val decisions = WhisperLocalRoutes.decideAll(model, facts)
-                val ready = decisions.filter { it.status == WhisperRouteStatus.PRONTA }
                 val choice = WhisperLocalRoutes.choose(model, decisions, LocalAsrSettings.whisperRouteId(model))
                 status.text = when {
                     ready.isNotEmpty() -> when (choice.status) {
                         WhisperRouteChoiceStatus.USAR -> "Pronta — em uso: ${choice.displayName ?: "rota pronta"}"
                         WhisperRouteChoiceStatus.PEDIR_ESCOLHA -> "Pronta — escolha uma rota no detalhe"
                         WhisperRouteChoiceStatus.INDISPONIVEL ->
-                            "Pronta — rota escolhida indisponível: ${choice.reason}"
+                            "Pronta — rota escolhida indisponível: " +
+                                choice.reason.removePrefix("rota gravada indisponível: ")
                     }
                     decisions.any { it.corruptPackages.isNotEmpty() } ->
                         "Parcial — pacote corrompido; use Rotas para reinstalar"
@@ -503,14 +514,63 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                     "${decisions.count { it.status != WhisperRouteStatus.INCOMPATIVEL }} compatíveis."
                 progressBar.visibility = View.GONE
             }
-            root.findViewById<Button>(R.id.item_download).visibility = View.GONE
-            root.findViewById<Button>(R.id.item_delete).visibility = View.GONE
+            val downloadButton = root.findViewById<Button>(R.id.item_download)
+            val deleteButton = root.findViewById<Button>(R.id.item_delete)
+            if (pausado != null && !installing) {
+                downloadButton.visibility = View.VISIBLE
+                downloadButton.text = "Continuar"
+                downloadButton.isEnabled = true
+                downloadButton.setOnClickListener { startWhisperContinuar(model) }
+                deleteButton.visibility = View.VISIBLE
+                deleteButton.text = "Apagar download"
+                deleteButton.isEnabled = true
+                deleteButton.setOnClickListener { confirmWhisperDownloadDelete(model, pausado) }
+            } else {
+                downloadButton.visibility = View.GONE
+                downloadButton.setOnClickListener(null)
+                deleteButton.visibility = View.GONE
+                deleteButton.setOnClickListener(null)
+            }
             root.findViewById<Button>(R.id.item_configure).apply {
                 visibility = View.VISIBLE
                 text = "Rotas"
                 isEnabled = true
             }
         }
+    }
+
+    /** INT-4B §2.5 — "Continuar" do cartão retoma o `.part` pela rota whisper.cpp. */
+    private fun startWhisperContinuar(model: WhisperLocalModel) {
+        val pkg = WhisperModelKey.forModel(model)
+        val submitted = WhisperLocalAndroid.startInstallJob(
+            context = applicationContext,
+            model = model,
+            route = br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.WHISPER_CPP,
+            ops = LocalAsrHost.operations(),
+            packageKey = pkg,
+            jobKey = "install:$pkg",
+        )
+        if (submitted == null) busyPackage()
+    }
+
+    private fun confirmWhisperDownloadDelete(model: WhisperLocalModel, pausado: WhisperGgmlPartials.Paused) {
+        AlertDialog.Builder(this)
+            .setTitle("Apagar download")
+            .setMessage(
+                "Apagar o download pausado de ${model.title} " +
+                    "(${DownloadSizeFormat.legivel(pausado.bytes)} já baixados)?"
+            )
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Apagar download") { _, _ ->
+                val apagou = WhisperGgmlPartials.delete(WhisperLocalAndroid.ggmlDir(this), model)
+                Toast.makeText(
+                    this,
+                    if (apagou) "Download apagado." else "Não consegui apagar o download.",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                refreshCards()
+            }
+            .show()
     }
 
     /** Atualização barata do cartão durante o job do Whisper (sem recolher fatos). */

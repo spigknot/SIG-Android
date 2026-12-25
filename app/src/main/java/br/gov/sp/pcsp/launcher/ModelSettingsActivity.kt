@@ -118,9 +118,13 @@ class ModelSettingsActivity : AppCompatActivity() {
         restSelector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (populating || SystemClock.uptimeMillis() < selectionSuppressedUntil) return
-                val descriptor = currentWhite.getOrNull(position) ?: return
-                if (handleWhisperSelection(descriptor.id, white = true)) return
-                if (descriptor.id == LocalAsrCatalog.QUALCOMM_NPU_ID) {
+                val item = currentWhite.getOrNull(position) ?: return
+                if (item.unavailable) {
+                    refreshWhisperControls(LocalAsrSettings.readStateRaw())
+                    return
+                }
+                if (handleWhisperSelection(item.id, white = true)) return
+                if (item.id == LocalAsrCatalog.QUALCOMM_NPU_ID) {
                     val eligibility = npuEligibilityNow()
                     if (!eligibility.eligible) {
                         Toast.makeText(
@@ -132,14 +136,14 @@ class ModelSettingsActivity : AppCompatActivity() {
                         return
                     }
                 }
-                if (LocalAsrCatalog.isQualcomm(descriptor.id) &&
-                    !qualcommVariantQuickInstalled(descriptor.id)
+                if (LocalAsrCatalog.isQualcomm(item.id) &&
+                    !qualcommVariantQuickInstalled(item.id)
                 ) {
                     offerLocalModels(LocalAsrModelsActivity.CATEGORY_OFFLINE)
                     populateSttSelectors()
                     return
                 }
-                LocalAsrSettings.setRestId(descriptor.id)
+                LocalAsrSettings.setRestId(item.id)
                 refreshWhisperControls(LocalAsrSettings.readStateRaw())
             }
 
@@ -148,9 +152,13 @@ class ModelSettingsActivity : AppCompatActivity() {
         streamSelector.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (populating || SystemClock.uptimeMillis() < selectionSuppressedUntil) return
-                val descriptor = currentRed.getOrNull(position) ?: return
-                if (handleWhisperSelection(descriptor.id, white = false)) return
-                LocalAsrSettings.setStreamId(descriptor.id)
+                val item = currentRed.getOrNull(position) ?: return
+                if (item.unavailable) {
+                    refreshWhisperControls(LocalAsrSettings.readStateRaw())
+                    return
+                }
+                if (handleWhisperSelection(item.id, white = false)) return
+                LocalAsrSettings.setStreamId(item.id)
                 refreshWhisperControls(LocalAsrSettings.readStateRaw())
             }
 
@@ -230,8 +238,8 @@ class ModelSettingsActivity : AppCompatActivity() {
         refreshVisibility()
     }
 
-    private var currentWhite: List<LocalAsrCatalog.Descriptor> = emptyList()
-    private var currentRed: List<LocalAsrCatalog.Descriptor> = emptyList()
+    private var currentWhite: List<SttRoutePolicy.SelectorItem> = emptyList()
+    private var currentRed: List<SttRoutePolicy.SelectorItem> = emptyList()
 
     private fun populateTranscription() {
         refreshSttSelectorsAsync()
@@ -292,26 +300,48 @@ class ModelSettingsActivity : AppCompatActivity() {
             LocalAsrSettings.ensureMigrated(validNames)
             val state = LocalAsrSettings.readStateRaw()
             val remote = TranscriptionModelStore.remoteDescriptors()
-            currentWhite = SttRoutePolicy.eligibleForWhite(remote, sttInstalled, whisperOn)
-            currentRed = SttRoutePolicy.eligibleForRed(remote, sttInstalled, whisperOn)
+            val whiteElegiveis = SttRoutePolicy.eligibleForWhite(remote, sttInstalled, whisperOn)
+            val redElegiveis = SttRoutePolicy.eligibleForRed(remote, sttInstalled, whisperOn)
+            // INT-4B §2.6 — o modelo gravado aparece marcado como indisponível
+            // nos dois seletores, em vez de o Spinner mostrar outro modelo.
+            currentWhite = SttRoutePolicy.selectorItems(
+                eligible = whiteElegiveis,
+                storedId = state.restId,
+                labelOf = { descriptorLabel(it) },
+                labelForMissing = { id -> selectorLabelForMissing(id) },
+            )
+            currentRed = SttRoutePolicy.selectorItems(
+                eligible = redElegiveis,
+                storedId = state.streamId,
+                labelOf = { descriptorLabel(it) },
+                labelForMissing = { id -> selectorLabelForMissing(id) },
+            )
             val whiteLabels = if (!sttInventoryReady) {
                 listOf("Carregando modelos locais…")
             } else {
-                currentWhite.map { descriptorLabel(it) }
+                currentWhite.map { it.label }
             }
             val redLabels = if (!sttInventoryReady) {
                 listOf("Carregando modelos locais…")
             } else {
-                currentRed.map { descriptorLabel(it) }
+                currentRed.map { it.label }
             }
             restSelector.adapter = modelSpinnerAdapter(this, whiteLabels)
             streamSelector.adapter = modelSpinnerAdapter(this, redLabels)
             val whiteIndex = currentWhite.indexOfFirst { it.id == state.restId }
             val redIndex = currentRed.indexOfFirst { it.id == state.streamId }
-            restUnavailable.text = "Modelo indisponível — selecione outro"
-            streamUnavailable.text = "Modelo indisponível — selecione outro"
-            restUnavailable.visibility = if (sttInventoryReady && whiteIndex < 0) View.VISIBLE else View.GONE
-            streamUnavailable.visibility = if (sttInventoryReady && redIndex < 0) View.VISIBLE else View.GONE
+            restUnavailable.text = if (currentWhite.getOrNull(whiteIndex)?.unavailable == true) {
+                "Modelo escolhido indisponível — selecione outro"
+            } else "Modelo indisponível — selecione outro"
+            streamUnavailable.text = if (currentRed.getOrNull(redIndex)?.unavailable == true) {
+                "Modelo escolhido indisponível — selecione outro"
+            } else "Modelo indisponível — selecione outro"
+            restUnavailable.visibility =
+                if (sttInventoryReady && (state.restId.isBlank() || whiteIndex < 0 ||
+                        currentWhite.getOrNull(whiteIndex)?.unavailable == true)) View.VISIBLE else View.GONE
+            streamUnavailable.visibility =
+                if (sttInventoryReady && (state.streamId.isBlank() || redIndex < 0 ||
+                        currentRed.getOrNull(redIndex)?.unavailable == true)) View.VISIBLE else View.GONE
             if (whiteIndex >= 0) restSelector.setSelection(whiteIndex)
             if (redIndex >= 0) streamSelector.setSelection(redIndex)
             refreshWhisperControls(state)
@@ -319,6 +349,17 @@ class ModelSettingsActivity : AppCompatActivity() {
         } finally {
             populating = wasPopulating
         }
+    }
+
+    /** Rótulo do modelo gravado que saiu da lista de elegíveis (Whisper, API ou servidor). */
+    private fun selectorLabelForMissing(id: String): String {
+        val remoto = TranscriptionModelStore.remoteDescriptors().firstOrNull { it.id == id }
+        val base = when {
+            remoto != null -> descriptorLabel(remoto)
+            LocalAsrCatalog.isWhisper(id) -> LocalAsrCatalog.titleFor(id)
+            else -> LocalAsrCatalog.titleFor(id).takeIf { it != id } ?: id
+        }
+        return "$base (indisponível)"
     }
 
     private fun suppressSpinnerCallbacks() {
@@ -476,7 +517,8 @@ class ModelSettingsActivity : AppCompatActivity() {
             }
             is WhisperSelectorPolicy.RouteChoice.Unavailable -> {
                 routeView.visibility = View.GONE
-                unavailable.text = "Modelo indisponível: ${c.reason}"
+                unavailable.text = "Modelo indisponível: " +
+                    c.reason.removePrefix("rota gravada indisponível: ")
                 unavailable.visibility = View.VISIBLE
             }
         }

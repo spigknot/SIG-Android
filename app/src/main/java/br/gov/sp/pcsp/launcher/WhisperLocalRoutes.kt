@@ -293,7 +293,7 @@ object WhisperLocalRoutes {
             )
             else -> WhisperRouteChoice(
                 model, WhisperRouteChoiceStatus.INDISPONIVEL, null, null,
-                "nenhuma rota pronta para ${model.title}",
+                "falta instalar uma rota para ${model.title}",
             )
         }
     }

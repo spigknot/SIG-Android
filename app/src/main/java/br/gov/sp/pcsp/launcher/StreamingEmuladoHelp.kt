@@ -49,10 +49,8 @@ object StreamingEmuladoHelp {
     /**
      * INT-4A §2.3 — medições reais no PC da rota `whisper.cpp` (Base, 4 threads,
      * contexto completo, Silero real), variante D (prévia descartável só quando
-     * ociosa, interrompida no nativo no fecho/Parar): uma N1-A e uma LONG-300S
-     * depois da correção (`D-N1A-2` e `D-LONG-1`). Só os números medidos entram
-     * no texto; a primeira execução N1-A (`D-N1A-1`, T2 10,4 s) ficou no
-     * relatório como variação observada.
+     * ociosa, interrompida no nativo no fecho/Parar). Mantidas como histórico;
+     * o texto usa os números válidos da INT-4B (abaixo).
      */
     const val INT4A_D_WER_N1A_PCT: Double = 19.66
     const val INT4A_D_WER_LONG_PCT: Double = 16.79
@@ -64,16 +62,38 @@ object StreamingEmuladoHelp {
     const val INT4A_D_T2_MAX_MS: Long = 8_296
     const val INT4A_D_LOST_MAX_WORDS: Long = 5
 
+    /**
+     * INT-4B §2 — números válidos da rota `whisper.cpp`/Base no PC: três N1-A
+     * refeitas com a sonda VAD da INT-3A (porta_falhas=0) e as quatro LONG-300S
+     * válidas da INT-4 (3) e da INT-4A (1), todas reavaliadas com o
+     * `wer_eval.py` da INT-4. Critérios: WER ≤ 21%, nenhum trecho de 6+ palavras
+     * perdido, T2 ≤ 10 s, nenhuma anotação de som no texto.
+     */
+    const val INT4B_D_N1A_RUNS: Int = 3
+    const val INT4B_D_LONG_RUNS: Int = 4
+    const val INT4B_D_WER_N1A_PCT: Double = 19.66
+    const val INT4B_D_WER_LONG_PCT: Double = 15.89
+    const val INT4B_D_MEDIAN_GAP_LONG_MIN_MS: Long = 5_020
+    const val INT4B_D_MEDIAN_GAP_LONG_MAX_MS: Long = 6_736
+    const val INT4B_D_MAX_GAP_LONG_MIN_MS: Long = 14_657
+    const val INT4B_D_MAX_GAP_LONG_MAX_MS: Long = 23_190
+    const val INT4B_D_FIRST_TEXT_LONG_MIN_MS: Long = 3_146
+    const val INT4B_D_FIRST_TEXT_LONG_MAX_MS: Long = 6_932
+    const val INT4B_D_T2_MIN_MS: Long = 6_111
+    const val INT4B_D_T2_MAX_MS: Long = 9_601
+    const val INT4B_D_LOST_MAX_WORDS: Long = 0
+
     /** Texto do "?" para a rota `whisper.cpp` medida na sessão inteira (Base). */
     const val CPP_BASE_TEXT: String =
         "Streaming emulado (whisper.cpp)\n\n" +
             "Nesta rota o texto aparece durante a fala como prévia, e cada trecho fechado é " +
             "transcrito de novo para valer; quando um trecho está sendo transcrito, a prévia do " +
             "trecho seguinte espera. Medido no PC com o modelo Base: na sessão de 5 min o texto " +
-            "mudou a cada 5,7 s em média (mediana), com o maior intervalo de 21,7 s; o primeiro " +
-            "texto apareceu por volta de 7 s.\n\n" +
-            "Depois de tocar em Parar, o texto final fica pronto em 7,2 a 8,3 s.\n\n" +
-            "Precisão medida no PC: 17 a 20 erros a cada 100 palavras, sem perder trechos de 6 " +
+            "mudou a cada 5,0 a 6,7 s em média (mediana), com o maior intervalo de 14,7 a 23,2 s; " +
+            "o primeiro texto apareceu por volta de 3 a 7 s.\n\n" +
+            "Depois de tocar em Parar, o texto final ficou pronto em 6,1 a 9,6 s " +
+            "(7 execuções válidas).\n\n" +
+            "Precisão medida no PC: 16 a 20 erros a cada 100 palavras, sem perder trechos de 6 " +
             "ou mais palavras. O streaming direto, na mesma medição do PC, erra mais e pode " +
             "perder palavras. No aparelho, a confirmação ainda será feita.\n\n" +
             "Sua escolha fica salva."

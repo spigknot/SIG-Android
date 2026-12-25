@@ -381,7 +381,7 @@ class Int4ParteCPolicyTest {
         assertTrue(space!!.contains("Espaço insuficiente"))
         assertTrue(space.contains("50"))
         val network = WhisperInstallFailure.downloadReason("rede: timeout")
-        assertTrue(network.contains("Falha de rede"))
+        assertTrue(network.contains("Sem conexão"))
         val retry = WhisperInstallFailure.downloadReason("HTTP 503")
         assertTrue(retry.contains("Tente de novo"))
     }

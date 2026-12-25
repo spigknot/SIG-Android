@@ -208,7 +208,7 @@ class WhisperLocalRoutesTest {
         // Nenhuma rota pronta.
         val nenhuma = WhisperLocalRoutes.choose(turbo, WhisperLocalRoutes.decideAll(turbo, facts()), null)
         assertEquals(WhisperRouteChoiceStatus.INDISPONIVEL, nenhuma.status)
-        assertEquals("nenhuma rota pronta para ${turbo.title}", nenhuma.reason)
+        assertEquals("falta instalar uma rota para ${turbo.title}", nenhuma.reason)
     }
 
     @Test

@@ -111,8 +111,7 @@ class WhisperInstallOrchestrator(
                 StepOutcome.Cancelled -> {
                     return Result(
                         Status.CANCELLED,
-                        "cancelado durante o pacote ${index + 1} de $total (${pkg.label}); " +
-                            "os ${completed.size} pacote(s) já terminados ficaram instalados",
+                        mensagemCancelada(completed),
                         completed,
                         stoppedAt = pkg.id,
                     )
@@ -133,7 +132,7 @@ class WhisperInstallOrchestrator(
                 return if (next != null) cancelled(completed, next, index + 1, total)
                 else Result(
                     Status.CANCELLED,
-                    "cancelado depois do último pacote; o que terminou ficou instalado",
+                    mensagemCancelada(completed),
                     completed,
                     stoppedAt = null,
                 )
@@ -142,7 +141,7 @@ class WhisperInstallOrchestrator(
         if (cancel()) {
             return Result(
                 Status.CANCELLED,
-                "cancelado depois do último pacote; o que terminou ficou instalado",
+                mensagemCancelada(completed),
                 completed,
                 stoppedAt = null,
             )
@@ -165,11 +164,15 @@ class WhisperInstallOrchestrator(
         total: Int,
     ): Result = Result(
         Status.CANCELLED,
-        "cancelado antes do pacote ${index + 1} de $total (${pkg.label}); " +
-            "os ${completed.size} pacote(s) já terminados ficaram instalados",
+        mensagemCancelada(completed),
         completed,
         stoppedAt = pkg.id,
     )
+
+    /** INT-4B §2.7 — frase curta: nada de "os 0 pacote(s) já terminados ficaram instalados". */
+    private fun mensagemCancelada(completed: List<String>): String =
+        if (completed.isEmpty()) "Instalação cancelada. Nada foi instalado."
+        else "Instalação cancelada. O que já tinha terminado ficou instalado."
 
     private fun percentBase(done: Int, total: Int): Int = if (total <= 0) 0 else 100 * done / total
 }

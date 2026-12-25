@@ -162,8 +162,8 @@ class StreamingEmuladoOptionTest {
         assertTrue(base.decisao.liberado)
         assertTrue(base.motivo.contains("6,38 s"))
         assertEquals(StreamingEmuladoHelp.CPP_BASE_TEXT, base.ajuda)
-        assertTrue(base.ajuda.contains("5,7 s"))
-        assertTrue(base.ajuda.contains("7,2 a 8,3 s"))
+        assertTrue(base.ajuda.contains("5,0 a 6,7 s"))
+        assertTrue(base.ajuda.contains("6,1 a 9,6 s"))
 
         val tiny = StreamingEmuladoOption.state(
             LocalAsrCatalog.WHISPER_TINY_STREAM_ID, PreviewBlockRoute.WHISPER_CPP,

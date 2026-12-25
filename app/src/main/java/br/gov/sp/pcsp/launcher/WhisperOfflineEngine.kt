@@ -1148,7 +1148,8 @@ internal class CppOfflineBackend(
 internal object WhisperCppAnnotations {
     private val TOKEN = Regex("""[\[\(*]\s*([^\[\]\(\)*]{1,80}?)\s*[\]\)*]""")
     private val NOTES = Regex("""[♪♫]+""")
-    private val KNOWN = setOf(
+    /** Palavras que, sozinhas, caracterizam um som: ao menos uma é obrigatória. */
+    private val SOUND = setOf(
         "musica", "music", "cancao", "song", "cantando", "singing", "canto",
         "risos", "risada", "risadas", "laughter", "laugh", "laughs",
         "aplausos", "aplauso", "applause", "palmas", "clapping",
@@ -1159,8 +1160,13 @@ internal object WhisperCppAnnotations {
         "grito", "gritos", "scream", "choro", "crying", "vozes", "voices",
         "passaros", "birds", "vento", "wind", "batidas", "batendo", "knock", "knocking",
         "fundo", "background", "trilha", "bgm", "sfx", "efeito", "efeitos", "estatica", "static",
-        "ao", "de", "da", "do", "em", "no", "na", "com",
     )
+    /** Conectivos/preposições aceitos entre palavras de som: nunca bastam sozinhos. */
+    private val CONNECTORS = setOf(
+        "ao", "de", "da", "do", "em", "no", "na", "com", "e", "a", "o", "as", "os",
+        "um", "uma", "para", "por",
+    )
+    private val KNOWN = SOUND + CONNECTORS
 
     private fun normalizar(s: String): String =
         java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD)
@@ -1170,7 +1176,9 @@ internal object WhisperCppAnnotations {
     private fun tokenEhAnotacao(inner: String): Boolean {
         val palavras = normalizar(inner).split(Regex("""[^a-z0-9]+""")).filter { it.isNotEmpty() }
         if (palavras.isEmpty()) return false
-        return palavras.any { it in KNOWN }
+        // Todas as palavras precisam ser conhecidas e ao menos uma tem de ser
+        // de som: "(de novo)" é fala real e fica; "(música de fundo)" sai.
+        return palavras.all { it in KNOWN } && palavras.any { it in SOUND }
     }
 
     /** Texto sem anotações de som; `""` quando só havia anotações. */

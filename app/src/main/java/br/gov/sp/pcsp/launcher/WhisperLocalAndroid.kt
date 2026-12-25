@@ -2,6 +2,7 @@ package br.gov.sp.pcsp.launcher
 
 import android.content.Context
 import android.os.StatFs
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
 import okhttp3.OkHttpClient
 import java.io.File
 
@@ -28,15 +29,115 @@ object WhisperLocalAndroid {
     /** Progresso em bytes/percentual para a tela. */
     data class RemovalResult(val ok: Boolean, val message: String, val removedIds: List<String>)
 
+    /**
+     * INT-4B §2.4 — espaço necessário por volume. Os pacotes ZIP precisam do
+     * ZIP (cache, interno) **e** do conteúdo extraído (interno); o ORT precisa
+     * da cópia do staging para a versão instalada; o ggml grava no diretório
+     * externo do app (dados do modelo).
+     */
+    data class InstallSpace(
+        val internalRequired: Long,
+        val externalRequired: Long,
+        val internalFree: Long,
+        val externalFree: Long,
+    ) {
+        val totalRequired: Long get() = internalRequired + externalRequired
+        val ok: Boolean get() = internalFree >= internalRequired && externalFree >= externalRequired
+        val internalMissing: Long get() = (internalRequired - internalFree).coerceAtLeast(0L)
+        val externalMissing: Long get() = (externalRequired - externalFree).coerceAtLeast(0L)
+    }
+
+    private const val MARGEM_BYTES = 64L * 1024L * 1024L
+
     private val http: OkHttpClient by lazy { OkHttpClient() }
 
     /** Diretório onde os ggml (e `.part`) vivem — o mesmo de `WhisperGgmlDownload`. */
     fun ggmlDir(context: Context): File =
         context.getExternalFilesDir("whisper_models") ?: File(context.filesDir, "whisper_models")
 
-    /** Espaço necessário para baixar e descompactar com folga (64 MB). */
-    fun requiredBytes(plan: WhisperInstallPlan): Long =
-        plan.remainingBytes + 64L * 1024L * 1024L
+    /**
+     * INT-4B §2.4 — espaço necessário para a ação inteira, somando as contas
+     * dos próprios instaladores: nativos = ZIP + extração; ORT = download +
+     * cópia da instalação; QAIRT e NPU = ZIP + conteúdo (735/[espacoNecessario]);
+     * ggml = o que falta do arquivo. Margem de 64 MiB por pacote, como fazem
+     * os instaladores que já tinham essa conta.
+     *
+     * @param context quando informado, desconta o `.part` do ggml já baixado.
+     */
+    fun requiredBytes(plan: WhisperInstallPlan, context: Context? = null): Long {
+        val (internal, external) = needByVolume(plan, context)
+        return internal + external
+    }
+
+    /** Conta de espaço por volume: interno (cache/files/noBackup) e externo (ggml). */
+    fun needByVolume(plan: WhisperInstallPlan, context: Context? = null): Pair<Long, Long> {
+        var internal = 0L
+        var external = 0L
+        val abi = runCatching { NativeDependencyManager.supportedAbi() ?: LocalAsrEngines.abi() }.getOrNull()
+        for (pkg in plan.filesToDownload) {
+            when (pkg.kind) {
+                WhisperPackageKind.NATIVE -> {
+                    val zip = runCatching { NativeDependencyManager.packageSpec()?.downloadBytes ?: 0L }.getOrDefault(0L)
+                    val conteudo = if (abi == null) 0L else runCatching {
+                        NativeDependencyManager.conteudoInstalado(abi).sumOf { it.bytes }
+                    }.getOrDefault(0L)
+                    internal += zip + conteudo + MARGEM_BYTES
+                }
+                WhisperPackageKind.SILERO -> Unit // viaja no ZIP dos nativos
+                WhisperPackageKind.GGML -> {
+                    val model = WhisperLocalModel.entries.firstOrNull { "ggml:${it.key}" == pkg.id }
+                    val total = model?.ggmlBytes ?: pkg.bytes
+                    val baixado = if (context != null && model != null) {
+                        runCatching { WhisperGgmlPartials.of(ggmlDir(context), model)?.bytes ?: 0L }.getOrDefault(0L)
+                    } else 0L
+                    external += (total - baixado).coerceAtLeast(0L) + MARGEM_BYTES
+                }
+                WhisperPackageKind.ORT_MODEL -> {
+                    // WhisperOrtModelDownload baixa no staging (cache) e a
+                    // instalação copia para a versão em filesDir.
+                    internal += 2L * pkg.bytes.coerceAtLeast(0L) + MARGEM_BYTES
+                }
+                WhisperPackageKind.QAIRT -> {
+                    val zip = runCatching { QairtDependencyManager.downloadSize() }.getOrDefault(0L)
+                    val conteudo = runCatching { QairtDependencyManager.conteudoBytes() }.getOrDefault(0L)
+                    internal += zip + conteudo + MARGEM_BYTES
+                }
+                WhisperPackageKind.NPU_MODEL -> {
+                    val model = WhisperLocalModel.entries.firstOrNull { "npu-model:${it.ortModel}" == pkg.id }
+                    internal += if (model == WhisperLocalModel.V3TURBO) {
+                        // Conta do próprio instalador (ZIP + 987 MB de conteúdo + margem).
+                        runCatching { WhisperOrtNpuPacote.espacoNecessario(qairtInstalado = true, npuInstalado = false) }
+                            .getOrDefault(0L)
+                    } else {
+                        val contrato = runCatching { WhisperNpuFloatPacotes.contratoComPacote(model?.ortModel) }.getOrNull()
+                        if (contrato == null) 0L else WhisperNpuPromocao.espacoNecessario(
+                            zipBytes = contrato.zipBytes,
+                            bytesDescompactados = contrato.zipBytes,
+                            bytesPacoteAnterior = pkg.bytes.coerceAtLeast(0L),
+                            margem = WhisperNpuPromocao.MARGEM_BYTES,
+                        )
+                    }
+                }
+            }
+        }
+        return internal to external
+    }
+
+    /**
+     * Confere o disco onde cada pacote é gravado (INT-4B §2.4): o interno
+     * (cache/files/noBackupFiles) e o externo (diretório dos ggml) podem ser
+     * volumes diferentes — o diálogo precisa olhar o livre de cada um.
+     */
+    fun spaceFor(context: Context, plan: WhisperInstallPlan): InstallSpace {
+        val app = context.applicationContext
+        val (internal, external) = needByVolume(plan, app)
+        val internalFree = runCatching {
+            StatFs(app.noBackupFilesDir.absolutePath).availableBytes
+        }.getOrDefault(0L)
+        val externo = ggmlDir(app).apply { mkdirs() }
+        val externalFree = runCatching { StatFs(externo.absolutePath).availableBytes }.getOrDefault(0L)
+        return InstallSpace(internal, external, internalFree, externalFree)
+    }
 
     fun freeBytes(context: Context): Long = runCatching {
         val dir = context.getExternalFilesDir(null) ?: context.filesDir
@@ -215,6 +316,76 @@ object WhisperLocalAndroid {
         return WhisperInstallOrchestrator.StepOutcome.Failed(error.message ?: error.javaClass.simpleName)
     }
 
+    /**
+     * INT-4B §2.5/§2.7 — instalação de UMA rota como job único (usada pelo
+     * detalhe e pelo "Continuar" do cartão, que retoma o `.part` do ggml).
+     *
+     * A mensagem de tela é curta ([WhisperInstallFailure.userMessage]); o
+     * motivo cru fica em [LocalAsrOperations.technicalDetail] para "Detalhes".
+     * Devolve `null` quando já há instalação em andamento para o modelo.
+     */
+    fun startInstallJob(
+        context: Context,
+        model: WhisperLocalModel,
+        route: PreviewBlockRoute,
+        ops: LocalAsrOperations,
+        packageKey: String,
+        jobKey: String,
+    ): LocalAsrOperations.JobHandle<WhisperInstallOrchestrator.Result>? {
+        val app = context.applicationContext
+        if (ops.stateOf(packageKey) == "INSTALLING") return null
+        return ops.submitPackage("install", packageKey) {
+            ops.clearWork(packageKey)
+            ops.publishWorkMessage(packageKey, "")
+            ops.publishTechnicalDetail(packageKey, "")
+            ops.setState(packageKey, "INSTALLING")
+            ops.publishWork(packageKey, "Preparando…", 0)
+            val f = runCatching { WhisperLocalRouteFacts.collect(app) }.getOrNull()
+            val pf = if (f != null) {
+                runCatching { WhisperLocalRouteFacts.packageFactsWithSizes(app, f) }.getOrDefault(emptyMap())
+            } else {
+                emptyMap()
+            }
+            val plan = if (f != null) {
+                WhisperInstallPlanner.forRoute(model, route, f, pf)
+            } else {
+                WhisperInstallPlan(
+                    model, route, compatible = false,
+                    reason = "não consegui ler o estado dos pacotes", packages = emptyList(),
+                )
+            }
+            val result = installer(app).run(
+                plan = plan,
+                cancel = { ops.cancelled(jobKey) },
+                progress = { label, pct -> ops.publishWork(packageKey, label, pct) },
+                verify = {
+                    val agora = WhisperLocalRouteFacts.collect(app)
+                    val decision = WhisperLocalRoutes.decide(model, route, agora)
+                    if (decision.status == WhisperRouteStatus.PRONTA) null
+                    else "a rota não ficou pronta depois de instalar: ${decision.reason}"
+                },
+            )
+            ops.publishTechnicalDetail(packageKey, result.message)
+            ops.publishWorkMessage(
+                packageKey,
+                if (result.status == WhisperInstallOrchestrator.Status.FAILED) {
+                    WhisperInstallFailure.userMessage(result.message, result.message)
+                } else {
+                    result.message
+                },
+            )
+            ops.setState(
+                packageKey,
+                when (result.status) {
+                    WhisperInstallOrchestrator.Status.DONE -> "DONE"
+                    WhisperInstallOrchestrator.Status.CANCELLED -> "CANCELLED"
+                    WhisperInstallOrchestrator.Status.FAILED -> "FAILED"
+                },
+            )
+            result
+        }
+    }
+
     private fun nativeInstaller(app: Context) = object : WhisperInstallOrchestrator.PackageInstaller {
         override fun install(
             pkg: WhisperInstallPackage,
@@ -263,12 +434,17 @@ object WhisperLocalAndroid {
     }
 
     /**
-     * INT-4A §2.2/§3.4 — outro motor ou a página antiga ainda usa o QAIRT?
-     * O LocalAsr Qualcomm NPU instalado e a escolha NPU/HYBRID da página
-     * antiga seguram o QAIRT; nesse caso `externalReferences` leva `qairt` e a
-     * remoção o mantém.
+     * INT-4A §2.2/§3.4 + INT-4B §2.3 — outro motor ou a página antiga ainda usa
+     * o QAIRT? O LocalAsr Qualcomm NPU instalado, o **Granite** instalado
+     * (Turbo ou NAR, ambos usam QAIRT) e a escolha NPU/HYBRID da página antiga
+     * seguram o QAIRT; nesse caso `externalReferences` leva `qairt` e a remoção
+     * o mantém.
      */
     fun otherEnginesNeedQairt(context: Context): Boolean {
+        val granite = runCatching {
+            GraniteEngine.packageComplete(context) || GraniteNarEngine.packageComplete(context)
+        }.getOrDefault(false)
+        if (granite) return true
         val localNpu = runCatching {
             val manifest = LocalAsrHost.manifest(context)
             LocalAsrHost.installer(context).packageInstalledQuick("qualcomm-npu", manifest)

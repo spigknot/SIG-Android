@@ -68,9 +68,20 @@ class LocalAsrOperations(
     /** INT-4A §3.3 — progresso e mensagem de trabalhos com vários pacotes (Whisper). */
     private val works = ConcurrentHashMap<String, Progress>()
     private val messages = ConcurrentHashMap<String, String>()
+    private val technical = ConcurrentHashMap<String, String>()
 
     fun workProgress(key: String): Progress? = works[key]
     fun workMessage(key: String): String? = messages[key]
+
+    /** INT-4B §2.7 — detalhe técnico da última falha, mostrado só em "Detalhes". */
+    fun technicalDetail(key: String): String? = technical[key]
+
+    fun publishTechnicalDetail(key: String, detail: String) {
+        synchronized(listeners) {
+            if (detail.isBlank()) technical.remove(key) else technical[key] = detail
+            setState("work-detail:$key", detail)
+        }
+    }
 
     fun publishWork(key: String, label: String, percent: Int) {
         synchronized(listeners) {
@@ -91,8 +102,10 @@ class LocalAsrOperations(
         synchronized(listeners) {
             works.remove(key)
             messages.remove(key)
+            technical.remove(key)
             states.remove("work:$key")
             states.remove("work-message:$key")
+            states.remove("work-detail:$key")
         }
     }
     fun publishProgress(key: String, file: String, bytes: Long, size: Long, total: Long, expected: Long) {
