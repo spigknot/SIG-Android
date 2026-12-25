@@ -85,9 +85,17 @@ object WhisperLocalRouteFacts {
     private fun ggmlState(context: Context, model: WhisperLocalModel): WhisperPackageState {
         val dir = context.getExternalFilesDir("whisper_models")
             ?: File(context.filesDir, "whisper_models")
-        val file = File(dir, model.ggmlFileName)
+        return ggmlStateOf(File(dir, model.ggmlFileName), model.ggmlBytes)
+    }
+
+    /**
+     * INT-4 §4.3 — estado de um ggml só pelo arquivo: **rota pronta exige o
+     * arquivo completo** (o tamanho esperado é a âncora rápida; o instalar
+     * confere também o SHA-256 antes de ativar). Puro sobre [File].
+     */
+    internal fun ggmlStateOf(file: File, expectedBytes: Long): WhisperPackageState {
         if (!file.isFile) return WhisperPackageState.AUSENTE
-        return if (DownloadFileStorage.isComplete(file, model.ggmlBytes)) {
+        return if (DownloadFileStorage.isComplete(file, expectedBytes)) {
             WhisperPackageState.PRESENTE
         } else {
             WhisperPackageState.CORROMPIDO

@@ -298,3 +298,213 @@ object WhisperLocalRoutes {
         }
     }
 }
+
+/**
+ * INT-4 §4.3 — **plano puro de instalação** de um modelo/rota do Whisper.
+ *
+ * A lista vem de [WhisperLocalRoutes.packagesFor]; pacote compartilhado
+ * (nativos, Silero, QAIRT, pacote ORT do modelo) entra **uma vez** e não é
+ * baixado de novo se já estiver íntegro. `remainingBytes` é o que falta baixar;
+ * rota incompatível não oferece download (`filesToDownload` vazia). Sem Android,
+ * sem I/O e sem relógio: os tamanhos e estados chegam pelo chamador.
+ */
+data class WhisperPackageFact(
+    val state: WhisperPackageState = WhisperPackageState.AUSENTE,
+    val bytes: Long = 0L,
+)
+
+data class WhisperInstallPackage(
+    val id: String,
+    val kind: WhisperPackageKind,
+    val label: String,
+    val shared: Boolean,
+    val state: WhisperPackageState,
+    val bytes: Long,
+) {
+    val present: Boolean get() = state == WhisperPackageState.PRESENTE
+    val needsDownload: Boolean get() = state != WhisperPackageState.PRESENTE
+}
+
+data class WhisperInstallPlan(
+    val model: WhisperLocalModel,
+    val route: PreviewBlockRoute,
+    val compatible: Boolean,
+    val reason: String,
+    /** Pacotes deduplicados por id, na ordem de [WhisperLocalRoutes.packagesFor]. */
+    val packages: List<WhisperInstallPackage>,
+) {
+    val filesToDownload: List<WhisperInstallPackage> get() = packages.filter { it.needsDownload }
+    val totalBytes: Long get() = packages.sumOf { it.bytes }
+    val presentBytes: Long get() = packages.filter { it.present }.sumOf { it.bytes }
+    val remainingBytes: Long get() = filesToDownload.sumOf { it.bytes }
+    val blockedReason: String? get() = if (compatible) null else reason
+}
+
+object WhisperInstallPlanner {
+    private fun dedupe(
+        requirements: List<WhisperPackageRequirement>,
+        packageFacts: Map<String, WhisperPackageFact>,
+    ): List<WhisperInstallPackage> {
+        val seen = LinkedHashMap<String, WhisperInstallPackage>()
+        for (requirement in requirements) {
+            if (seen.containsKey(requirement.id)) continue
+            val fact = packageFacts[requirement.id] ?: WhisperPackageFact()
+            seen[requirement.id] = WhisperInstallPackage(
+                id = requirement.id,
+                kind = requirement.kind,
+                label = requirement.label,
+                shared = requirement.shared,
+                state = fact.state,
+                bytes = fact.bytes.coerceAtLeast(0L),
+            )
+        }
+        return seen.values.toList()
+    }
+
+    /** Plano de UMA rota; incompatível devolve plano sem pacotes (nada a baixar). */
+    fun forRoute(
+        model: WhisperLocalModel,
+        route: PreviewBlockRoute,
+        facts: WhisperRouteFacts,
+        packageFacts: Map<String, WhisperPackageFact>,
+    ): WhisperInstallPlan {
+        val decision = WhisperLocalRoutes.decide(model, route, facts)
+        if (decision.status == WhisperRouteStatus.INCOMPATIVEL) {
+            return WhisperInstallPlan(model, route, false, decision.reason, emptyList())
+        }
+        return WhisperInstallPlan(
+            model = model,
+            route = route,
+            compatible = true,
+            reason = decision.reason,
+            packages = dedupe(WhisperLocalRoutes.packagesFor(model, route), packageFacts),
+        )
+    }
+
+    /**
+     * Soma sem repetição para várias rotas/modelos (ex.: todas as rotas de um
+     * modelo). Rotas incompatíveis ficam de fora; pacote com o mesmo id entra
+     * uma única vez e só é baixado se não estiver íntegro.
+     */
+    fun forRoutes(
+        pairs: List<Pair<WhisperLocalModel, PreviewBlockRoute>>,
+        facts: WhisperRouteFacts,
+        packageFacts: Map<String, WhisperPackageFact>,
+    ): List<WhisperInstallPackage> {
+        val all = LinkedHashMap<String, WhisperPackageRequirement>()
+        for ((model, route) in pairs) {
+            if (!WhisperLocalRoutes.routeOffered(model, route)) continue
+            if (WhisperLocalRoutes.decide(model, route, facts).status == WhisperRouteStatus.INCOMPATIVEL) continue
+            WhisperLocalRoutes.packagesFor(model, route).forEach { all.putIfAbsent(it.id, it) }
+        }
+        return dedupe(all.values.toList(), packageFacts)
+    }
+}
+
+/**
+ * INT-4 §4.4 — **plano puro de remoção** de uma rota (`route != null`) ou do
+ * modelo inteiro (`route == null`).
+ *
+ * Um arquivo compartilhado só sai quando nada mais o usa: outra rota, outro
+ * modelo, outro motor do app ou a página antiga do Whisper (os dois últimos
+ * entram por [externalReferences], com o id do pacote). Modelo em uso é
+ * recusado com motivo. O aviso lembra que o arquivo sai dos dois microfones
+ * (offline e streaming); a seleção depois mostra o modelo indisponível.
+ */
+data class WhisperRemovalPlan(
+    val allowed: Boolean,
+    val reason: String,
+    val requested: List<WhisperInstallPackage>,
+    /** Pacotes presentes que serão apagados agora. */
+    val removed: List<WhisperInstallPackage>,
+    /** Pacotes presentes que ficam por estarem em uso em outro lugar. */
+    val kept: List<WhisperInstallPackage>,
+    val freedBytes: Long,
+    val warning: String,
+    val unavailableReason: String?,
+)
+
+object WhisperRemovalPlanner {
+    fun plan(
+        model: WhisperLocalModel,
+        route: PreviewBlockRoute?,
+        facts: WhisperRouteFacts,
+        packageFacts: Map<String, WhisperPackageFact>,
+        inUseModels: Set<WhisperLocalModel> = emptySet(),
+        externalReferences: Set<String> = emptySet(),
+    ): WhisperRemovalPlan {
+        val warning = "Os arquivos removidos saem dos dois microfones (offline e streaming)."
+        if (model in inUseModels) {
+            return WhisperRemovalPlan(
+                allowed = false,
+                reason = "modelo em uso: ${model.title} não pode ser removido agora",
+                requested = emptyList(),
+                removed = emptyList(),
+                kept = emptyList(),
+                freedBytes = 0L,
+                warning = warning,
+                unavailableReason = null,
+            )
+        }
+        if (route != null && !WhisperLocalRoutes.routeOffered(model, route)) {
+            return WhisperRemovalPlan(
+                allowed = false,
+                reason = "rota não existe para ${model.title}: ${WhisperLocalRoutes.screenName(route)}",
+                requested = emptyList(),
+                removed = emptyList(),
+                kept = emptyList(),
+                freedBytes = 0L,
+                warning = warning,
+                unavailableReason = null,
+            )
+        }
+        val routes = if (route != null) listOf(route) else
+            WhisperLocalRoutes.routes.filter { WhisperLocalRoutes.routeOffered(model, it) }
+        val requirements = LinkedHashMap<String, WhisperPackageRequirement>()
+        for (r in routes) {
+            // Rota incompatível não instalou nada e não tem o que remover.
+            if (WhisperLocalRoutes.decide(model, r, facts).status == WhisperRouteStatus.INCOMPATIVEL) continue
+            WhisperLocalRoutes.packagesFor(model, r).forEach { requirements.putIfAbsent(it.id, it) }
+        }
+        val requested = requirements.values.map { req ->
+            val fact = packageFacts[req.id] ?: WhisperPackageFact()
+            WhisperInstallPackage(
+                id = req.id, kind = req.kind, label = req.label, shared = req.shared,
+                state = fact.state, bytes = fact.bytes.coerceAtLeast(0L),
+            )
+        }.filter { it.present }
+        val removed = requested.filter { !stillUsed(it.id, model, route, externalReferences) }
+        val kept = requested.filter { stillUsed(it.id, model, route, externalReferences) }
+        return WhisperRemovalPlan(
+            allowed = true,
+            reason = if (route == null) {
+                "remover ${model.title} (todas as rotas)"
+            } else {
+                "remover a rota ${WhisperLocalRoutes.screenName(route)} de ${model.title}"
+            },
+            requested = requested,
+            removed = removed,
+            kept = kept,
+            freedBytes = removed.sumOf { it.bytes },
+            warning = warning,
+            unavailableReason = "arquivos do modelo removidos",
+        )
+    }
+
+    private fun stillUsed(
+        id: String,
+        model: WhisperLocalModel,
+        route: PreviewBlockRoute?,
+        externalReferences: Set<String>,
+    ): Boolean {
+        if (id in externalReferences) return true
+        for (other in WhisperLocalModel.entries) {
+            for (r in WhisperLocalRoutes.routes) {
+                if (!WhisperLocalRoutes.routeOffered(other, r)) continue
+                if (other == model && (route == null || r == route)) continue
+                if (WhisperLocalRoutes.packagesFor(other, r).any { it.id == id }) return true
+            }
+        }
+        return false
+    }
+}

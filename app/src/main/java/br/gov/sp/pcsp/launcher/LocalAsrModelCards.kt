@@ -34,7 +34,9 @@ object LocalAsrModelCards {
         val whisper = WhisperLocalModel.entries.map { model ->
             val modelId = if (category == CATEGORY_STREAMING) model.streamId else model.offlineId
             LocalAsrModelCard(
-                packageId = modelId,
+                // INT-4 §4.1 — um download só para os dois usos: a chave é do
+                // modelo, nunca o ID da categoria.
+                packageId = WhisperModelKey.forModel(model),
                 modelId = modelId,
                 title = model.title,
                 description = "Whisper local: a rota (whisper.cpp/Onnx RT) é escolhida no detalhe do modelo.",

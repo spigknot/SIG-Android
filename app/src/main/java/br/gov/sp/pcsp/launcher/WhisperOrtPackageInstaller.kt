@@ -549,6 +549,52 @@ object WhisperOrtPackageInstaller {
         return if (dir.isDirectory) dir.deleteRecursively() else false
     }
 
+    /**
+     * INT-4 §4.4 — remove uma versão ORT **inclusive a ativa**, sem deixar o
+     * ponteiro [ACTIVE] apontando para uma versão apagada.
+     *
+     * Recusa chave fora do formato/caminho canônico e versão em uso (conjunto
+     * do chamador ou contagem de consumidores). Se a versão removida era a
+     * ativa, o ponteiro é primeiro republicado para outra versão íntegra
+     * disponível (marcador presente) ou, se não houver outra, apagado; só então
+     * a pasta é removida. Se a remoção da pasta falhar, o ponteiro é restaurado
+     * quando possível e a função devolve `false`.
+     */
+    fun removerVersao(root: File, versionKey: String, inUse: Set<String>): Boolean {
+        if (!isSafeVersionKey(root, versionKey)) return false
+        if (versionKey in inUse || inUseCount(root, versionKey) > 0) return false
+        val dir = versionDir(root, versionKey) ?: return false
+        if (!dir.isDirectory) return false
+        val ponteiro = File(root, ACTIVE)
+        val ativa = if (ponteiro.isFile) ponteiro.readText(Charsets.UTF_8).trim() else ""
+        val eraAtiva = ativa == versionKey
+        if (eraAtiva) {
+            val outra = outraVersaoIntegra(root, versionKey)
+            if (outra != null) {
+                if (publishActive(root, outra) != null) return false
+            } else {
+                if (ponteiro.isFile && !ponteiro.delete()) return false
+            }
+        }
+        val apagou = dir.deleteRecursively()
+        if (!apagou) {
+            if (eraAtiva && dir.isDirectory) publishActive(root, versionKey)
+            return false
+        }
+        return true
+    }
+
+    /** Versão (chave) de outra pasta com marcador presente, para onde o active pode ir. */
+    private fun outraVersaoIntegra(root: File, excluir: String): String? {
+        val versions = File(root, VERSIONS)
+        val filhos = versions.listFiles() ?: return null
+        return filhos.asSequence()
+            .filter { it.isDirectory && it.name != excluir }
+            .map { it.name }
+            .filter { isSafeVersionKey(root, it) }
+            .firstOrNull { File(File(versions, it), MARKER).isFile }
+    }
+
     /** Chave no formato gerado e caminho canônico DENTRO de versions/. */
     fun isSafeVersionKey(root: File, chave: String): Boolean = versionDir(root, chave) != null
 

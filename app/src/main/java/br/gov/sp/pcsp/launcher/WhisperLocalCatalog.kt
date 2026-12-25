@@ -44,6 +44,22 @@ object WhisperLocalCatalog {
 }
 
 /**
+ * INT-4 §4.1 — **chave única por modelo** na tela de modelos locais: os dois
+ * usos (offline/branco e streaming/vermelho) e as quatro rotas compartilham o
+ * mesmo estado, progresso e trava de operação. O ID de catálogo (`...-stream`)
+ * continua indicando o uso; a chave de pacote é sempre a do modelo.
+ */
+object WhisperModelKey {
+    fun forModel(model: WhisperLocalModel): String = "whisper-${model.key}"
+
+    fun forCatalogId(id: String?): String? =
+        WhisperLocalModel.fromCatalogId(id)?.let(::forModel)
+
+    /** Chave de operação/estado do cartão/pacote; IDs não-Whisper passam intactos. */
+    fun packageId(catalogId: String): String = forCatalogId(catalogId) ?: catalogId
+}
+
+/**
  * ID estável de um modelo do Whisper local. Os valores são constantes de
  * compilação para serem usados por `LocalAsrCatalog` sem ciclo de inicialização.
  */
@@ -79,6 +95,8 @@ enum class WhisperLocalModel(
     val ggmlFileName: String,
     /** Tamanho exato esperado do arquivo ggml (bytes). */
     val ggmlBytes: Long,
+    /** SHA-256 do arquivo publicado no R2 (conferido antes de ativar). */
+    val ggmlSha256: String,
     /** Modelo equivalente na admissão/Streaming emulado. */
     val previewModel: PreviewBlockModel,
 ) {
@@ -88,6 +106,7 @@ enum class WhisperLocalModel(
         ortModel = WhisperOrtModelCatalog.MODEL_TINY,
         ggmlFileName = "ggml-tiny.bin",
         ggmlBytes = 77_691_713L,
+        ggmlSha256 = "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
         previewModel = PreviewBlockModel.TINY,
     ),
     BASE(
@@ -96,6 +115,7 @@ enum class WhisperLocalModel(
         ortModel = WhisperOrtModelCatalog.MODEL_BASE,
         ggmlFileName = "ggml-base.bin",
         ggmlBytes = 147_951_465L,
+        ggmlSha256 = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
         previewModel = PreviewBlockModel.BASE,
     ),
     SMALL(
@@ -104,6 +124,7 @@ enum class WhisperLocalModel(
         ortModel = WhisperOrtModelCatalog.MODEL_SMALL,
         ggmlFileName = "ggml-small.bin",
         ggmlBytes = 487_601_967L,
+        ggmlSha256 = "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
         previewModel = PreviewBlockModel.SMALL,
     ),
     V3TURBO(
@@ -112,6 +133,7 @@ enum class WhisperLocalModel(
         ortModel = WhisperOrtModelCatalog.MODEL,
         ggmlFileName = "ggml-large-v3-turbo.bin",
         ggmlBytes = 1_624_555_275L,
+        ggmlSha256 = "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
         previewModel = PreviewBlockModel.LARGE_V3_TURBO,
     ),
     ;
