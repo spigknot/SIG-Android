@@ -58,10 +58,10 @@ object StreamingEmuladoHelp {
     const val INT4A_D_WER_LONG_PCT: Double = 16.79
     const val INT4A_D_MEDIAN_GAP_LONG_MS: Long = 5_678
     const val INT4A_D_MAX_GAP_LONG_MS: Long = 21_666
-    const val INT4A_D_FIRST_TEXT_N1A_MS: Long = 5_986
+    const val INT4A_D_FIRST_TEXT_N1A_MS: Long = 7_502
     const val INT4A_D_FIRST_TEXT_LONG_MS: Long = 6_932
     const val INT4A_D_T2_MIN_MS: Long = 7_173
-    const val INT4A_D_T2_MAX_MS: Long = 8_004
+    const val INT4A_D_T2_MAX_MS: Long = 8_296
     const val INT4A_D_LOST_MAX_WORDS: Long = 5
 
     /** Texto do "?" para a rota `whisper.cpp` medida na sessão inteira (Base). */
@@ -72,7 +72,7 @@ object StreamingEmuladoHelp {
             "trecho seguinte espera. Medido no PC com o modelo Base: na sessão de 5 min o texto " +
             "mudou a cada 5,7 s em média (mediana), com o maior intervalo de 21,7 s; o primeiro " +
             "texto apareceu por volta de 7 s.\n\n" +
-            "Depois de tocar em Parar, o texto final fica pronto em 7,2 a 8,0 s.\n\n" +
+            "Depois de tocar em Parar, o texto final fica pronto em 7,2 a 8,3 s.\n\n" +
             "Precisão medida no PC: 17 a 20 erros a cada 100 palavras, sem perder trechos de 6 " +
             "ou mais palavras. O streaming direto, na mesma medição do PC, erra mais e pode " +
             "perder palavras. No aparelho, a confirmação ainda será feita.\n\n" +

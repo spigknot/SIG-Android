@@ -40,7 +40,7 @@ class StreamingEmuladoTest {
         assertTrue("usa prévia (variante D)", t.contains("como prévia"))
         assertTrue("intervalo mediano da D (5,7 s)", t.contains("5,7 s"))
         assertTrue("maior intervalo da D (21,7 s)", t.contains("21,7 s"))
-        assertTrue("tempo depois do Parar medido (7,2 a 8,0 s)", t.contains("7,2 a 8,0 s"))
+        assertTrue("tempo depois do Parar medido (7,2 a 8,3 s)", t.contains("7,2 a 8,3 s"))
         assertTrue("WER medido (17 a 20 erros)", t.contains("17 a 20 erros"))
         assertTrue("sem trecho perdido de 6+ palavras", t.contains("sem perder trechos de 6"))
         assertFalse("não afirma mais o texto da variante C", t.contains("sem prévia"))
@@ -49,10 +49,10 @@ class StreamingEmuladoTest {
         assertEquals(16.79, StreamingEmuladoHelp.INT4A_D_WER_LONG_PCT, 0.0)
         assertEquals(5_678L, StreamingEmuladoHelp.INT4A_D_MEDIAN_GAP_LONG_MS)
         assertEquals(21_666L, StreamingEmuladoHelp.INT4A_D_MAX_GAP_LONG_MS)
-        assertEquals(5_986L, StreamingEmuladoHelp.INT4A_D_FIRST_TEXT_N1A_MS)
+        assertEquals(7_502L, StreamingEmuladoHelp.INT4A_D_FIRST_TEXT_N1A_MS)
         assertEquals(6_932L, StreamingEmuladoHelp.INT4A_D_FIRST_TEXT_LONG_MS)
         assertEquals(7_173L, StreamingEmuladoHelp.INT4A_D_T2_MIN_MS)
-        assertEquals(8_004L, StreamingEmuladoHelp.INT4A_D_T2_MAX_MS)
+        assertEquals(8_296L, StreamingEmuladoHelp.INT4A_D_T2_MAX_MS)
         assertEquals(5L, StreamingEmuladoHelp.INT4A_D_LOST_MAX_WORDS)
 
         val tinyCpp = PreviewBlockRouteAdmission.decide(
