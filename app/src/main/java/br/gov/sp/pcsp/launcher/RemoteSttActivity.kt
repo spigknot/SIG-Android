@@ -373,6 +373,8 @@ class RemoteSttActivity : AppCompatActivity() {
     private var localLiveDefinitive = true
     /** INT-4 §2.6 — indicador do Whisper perto do texto (null = fluxo comum). */
     @Volatile private var whisperIndicator: WhisperLiveIndicatorState? = null
+    /** INT-4A §2.1 — o indicador só pertence à sessão do Whisper; outra tarefa o limpa. */
+    @Volatile private var whisperIndicatorOwnedByWhisper = false
     private var pendingWhisperCpuFileRoute: PreviewBlockRoute? = null
     @Volatile private var batchGeneration = 0
     private var batchModelsButton: Button? = null
@@ -1367,6 +1369,7 @@ class RemoteSttActivity : AppCompatActivity() {
         modelId: String,
         optionsOverride: LocalOptions? = null,
     ) {
+        beginOtherTaskProgress()
         whiteLocalCancel.set(false)
         val generation = ++localLiveGeneration
         activeMicChannel = SttControlPolicy.MicChannel.WHITE_REST
@@ -1553,7 +1556,7 @@ class RemoteSttActivity : AppCompatActivity() {
         wasDiarizationRequested = false
         val generation = ++localLiveGeneration
         localLiveIsWhisper = false
-        whisperIndicator = null
+        setWhisperIndicator(null)
         localLiveModelId = modelId
         localLiveT2Handled = false
         localLiveDefinitive = true
@@ -1750,7 +1753,7 @@ class RemoteSttActivity : AppCompatActivity() {
                     localLiveModelId = modelId
                     localLiveT2Handled = false
                     localLiveDefinitive = true
-                    whisperIndicator = WhisperLiveIndicatorState.RUNNING
+                    setWhisperIndicator(WhisperLiveIndicatorState.RUNNING)
                     renderLiveProgress()
                     session.setPreviewSink(whisperLiveSink(session))
                     liveTimerStarted = true
@@ -1880,7 +1883,7 @@ class RemoteSttActivity : AppCompatActivity() {
         resetLiveMicButtons()
         if (whisper && generateDefinitive) {
             showConclusionCancelButton()
-            whisperIndicator = WhisperLiveIndicatorState.CONCLUSION
+            setWhisperIndicator(WhisperLiveIndicatorState.CONCLUSION)
             renderLiveProgress()
         }
         if (!generateDefinitive) session.requestCancel()
@@ -1990,7 +1993,7 @@ class RemoteSttActivity : AppCompatActivity() {
                     // INT-4 §2.6 — texto final em conclusão: o indicador perto do
                     // texto diz "Em conclusão…" e o status acompanha.
                     if (inConclusion && liveFinalizing) {
-                        whisperIndicator = WhisperLiveIndicatorState.CONCLUSION
+                        setWhisperIndicator(WhisperLiveIndicatorState.CONCLUSION)
                         renderLiveProgress()
                         status.text = "Em conclusão…"
                     }
@@ -2003,7 +2006,7 @@ class RemoteSttActivity : AppCompatActivity() {
         override fun onConclusionPending(t1: TranscriptionOutcome) {
             runOnUiThread {
                 if (localLiveSession === session && !isFinishing && !isDestroyed && liveFinalizing) {
-                    whisperIndicator = WhisperLiveIndicatorState.CONCLUSION
+                    setWhisperIndicator(WhisperLiveIndicatorState.CONCLUSION)
                     renderLiveProgress()
                     status.text = "Em conclusão…"
                 }
@@ -2075,7 +2078,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 return
             }
             resetRedAudio()
-            whisperIndicator = WhisperLiveIndicator.fromOutcome(outcome)
+            setWhisperIndicator(WhisperLiveIndicator.fromOutcome(outcome))
             renderLiveProgress()
             status.text = "Transcrição ao vivo encerrada."
             updateProviderOptionVisibility()
@@ -2086,7 +2089,7 @@ class RemoteSttActivity : AppCompatActivity() {
             TranscriptionOutcome.Status.SUCCESS,
             TranscriptionOutcome.Status.NO_SPEECH -> {
                 val saved = WhisperRedLivePolicy.fromFinal(outcome, finalText) ?: return
-                whisperIndicator = WhisperLiveIndicatorState.DONE
+                setWhisperIndicator(WhisperLiveIndicatorState.DONE)
                 val text = saved.text
                 wasDiarizationRequested = false
                 storeReceivedTranscription(text)
@@ -2111,12 +2114,12 @@ class RemoteSttActivity : AppCompatActivity() {
                 finishLiveTranscriptOutput(null, saved.warning)
             }
             TranscriptionOutcome.Status.CANCELLED -> {
-                whisperIndicator = WhisperLiveIndicatorState.CANCELLED
+                setWhisperIndicator(WhisperLiveIndicatorState.CANCELLED)
                 renderLiveProgress()
                 status.text = "Transcrição ao vivo encerrada."
             }
             TranscriptionOutcome.Status.FAILURE -> {
-                whisperIndicator = WhisperLiveIndicatorState.FAILED
+                setWhisperIndicator(WhisperLiveIndicatorState.FAILED)
                 transcriptionTaskState = AssistantTaskState.ERROR
                 renderLiveProgress()
                 // INT-3A §3.8 — o texto já transcrito fica na tela, marcado como
@@ -2233,7 +2236,7 @@ class RemoteSttActivity : AppCompatActivity() {
         buttonLiveMicStop?.isEnabled = false
         updateTextEditorsLock()
         status.text = "Refazendo na CPU o áudio gravado…"
-        whisperIndicator = WhisperLiveIndicatorState.RETRYING
+        setWhisperIndicator(WhisperLiveIndicatorState.RETRYING)
         renderLiveProgress()
         liveThread = Thread {
             var openFailure: String? = null
@@ -2275,7 +2278,7 @@ class RemoteSttActivity : AppCompatActivity() {
                     wasDiarizationRequested = false
                     storeReceivedTranscription(decision.newText)
                 }
-                whisperIndicator = WhisperLiveIndicator.fromOutcome(effective)
+                setWhisperIndicator(WhisperLiveIndicator.fromOutcome(effective))
                 renderLiveProgress()
                 refiningAudio = false
                 redRetryCancel.set(false)
@@ -2510,6 +2513,7 @@ class RemoteSttActivity : AppCompatActivity() {
     @Volatile private var liveRemoteConfig: TranscriptionModelStore.Config? = null
 
     private fun startMicrophoneRecording() {
+        beginOtherTaskProgress()
         if (replayPcm != null) check(isOfflineLocalId(currentSttState().restId))
         if (replayPcm == null && ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingAudioPermissionAction = AudioPermissionAction.RECORD_FILE
@@ -2736,6 +2740,7 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun startLiveMicTranscription() {
+        beginOtherTaskProgress()
         // §7: o vermelho local ramifica antes de qualquer gate/requisito remoto.
         val streamId = currentSttState().streamId
         if (replayPcm != null) check(isOnlineLocalId(streamId))
@@ -2831,7 +2836,7 @@ class RemoteSttActivity : AppCompatActivity() {
         liveTranscribing = true
         updateTextEditorsLock()
         liveFinalizing = false
-        whisperIndicator = null
+        setWhisperIndicator(null)
         livePaused = false
         livePausedAt = 0L
         livePausedAccumulatedMs = 0L
@@ -6263,6 +6268,7 @@ class RemoteSttActivity : AppCompatActivity() {
      * (um unico modelo remoto, o mesmo do branco, com a opcao ZIP marcada).
      */
     private fun startBatchTranscription(items: List<MediaItem>): Boolean {
+        beginOtherTaskProgress()
         val requested = executableBatchIds()
         if (requested.isEmpty()) {
             status.text = "Selecione ao menos um modelo em Modelos antes de transcrever. " +
@@ -6838,6 +6844,7 @@ class RemoteSttActivity : AppCompatActivity() {
         config.name == TranscriptionModelStore.SERVER_NAME
 
     private fun startServerTranscription(zipConfig: TranscriptionModelStore.Config? = null) {
+        beginOtherTaskProgress()
         val whiteRecording = whiteMicSelection
         wasDiarizationRequested = checkboxLiveDiarize.isChecked && checkboxLiveDiarize.isEnabled
         if (whiteRecording) {
@@ -8656,6 +8663,7 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun requestHistory() {
+        beginOtherTaskProgress()
         val transcript = plainTranscriptForRequests()
         if (transcript.isBlank()) {
             Toast.makeText(this, "Ainda não há transcrição para processar.", Toast.LENGTH_SHORT).show()
@@ -8721,6 +8729,7 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun requestStatement() {
+        beginOtherTaskProgress()
         val material = historyTextView?.text?.toString()?.trim()
             ?.takeIf { it.isNotBlank() }
             ?: plainTranscriptForRequests()
@@ -8818,14 +8827,29 @@ class RemoteSttActivity : AppCompatActivity() {
         progressPhase = ProgressPhase.TRANSCRIPTION
         transcriptionTaskState = AssistantTaskState.IDLE
         refiningTaskState = AssistantTaskState.IDLE
-        whisperIndicator = null
+        setWhisperIndicator(null)
         renderLiveProgress()
+    }
+
+    /**
+     * INT-4A §2.1 — o indicador do Whisper vale só para a sessão do Whisper.
+     * Toda atribuição passa por aqui para manter a posse em sincronia.
+     */
+    private fun setWhisperIndicator(state: WhisperLiveIndicatorState?) {
+        whisperIndicator = state
+        whisperIndicatorOwnedByWhisper = state != null
+    }
+
+    /** INT-4A §2.1 — outra tarefa começou: limpa o indicador do Whisper. */
+    private fun beginOtherTaskProgress() {
+        setWhisperIndicator(WhisperIndicatorOwnership.afterOtherTaskStarts(whisperIndicator))
     }
 
     private fun renderLiveProgress() {
         // INT-4 §2.6 — no Whisper o indicador é o estado da fala/conclusão/
         // refazer (perto do texto), nunca o "Transcrevendo" genérico.
-        whisperIndicator?.let { state ->
+        // INT-4A §2.1 — só enquanto a tarefa dona ainda é a sessão do Whisper.
+        WhisperIndicatorOwnership.visible(whisperIndicator, whisperIndicatorOwnedByWhisper)?.let { state ->
             val label = WhisperLiveIndicator.text(state)
             val spannable = SpannableString(label)
             val color = when (state) {
@@ -8924,6 +8948,7 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun detectPartsFromCurrentHistory() {
+        beginOtherTaskProgress()
         val history = historyTextView?.text?.toString()?.trim().orEmpty()
         if (history.isBlank()) {
             Toast.makeText(this, "Escreva ou gere um histórico antes de detectar as partes.", Toast.LENGTH_SHORT).show()

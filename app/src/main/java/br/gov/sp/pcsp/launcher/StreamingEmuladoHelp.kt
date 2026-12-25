@@ -47,39 +47,44 @@ object StreamingEmuladoHelp {
     const val T1_MAX_MS: Int = 1_628
 
     /**
-     * INT-3A §2 — medições reais no PC da rota `whisper.cpp` (Base, 4 threads,
-     * contexto completo, Silero real), variante escolhida C (emulado sem
-     * prévia): 3×N1-A + 3×LONG-300S. Só os números medidos entram no texto.
+     * INT-4A §2.3 — medições reais no PC da rota `whisper.cpp` (Base, 4 threads,
+     * contexto completo, Silero real), variante D (prévia descartável só quando
+     * ociosa, interrompida no nativo no fecho/Parar): uma N1-A e uma LONG-300S
+     * depois da correção (`D-N1A-2` e `D-LONG-1`). Só os números medidos entram
+     * no texto; a primeira execução N1-A (`D-N1A-1`, T2 10,4 s) ficou no
+     * relatório como variação observada.
      */
-    const val INT3A_CPP_WER_N1A_PCT: Double = 19.66
-    const val INT3A_CPP_WER_LONG_PCT: Double = 15.89
-    const val INT3A_CPP_SCREEN_GAP_MIN_MS: Long = 22_585
-    const val INT3A_CPP_SCREEN_GAP_MAX_MS: Long = 23_919
-    const val INT3A_CPP_FIRST_TEXT_N1A_MS: Long = 15_369
-    const val INT3A_CPP_FIRST_TEXT_LONG_MS: Long = 28_761
-    const val INT3A_CPP_T2_MIN_MS: Long = 5_969
-    const val INT3A_CPP_T2_MAX_MS: Long = 7_633
+    const val INT4A_D_WER_N1A_PCT: Double = 19.66
+    const val INT4A_D_WER_LONG_PCT: Double = 16.79
+    const val INT4A_D_MEDIAN_GAP_LONG_MS: Long = 5_678
+    const val INT4A_D_MAX_GAP_LONG_MS: Long = 21_666
+    const val INT4A_D_FIRST_TEXT_N1A_MS: Long = 5_986
+    const val INT4A_D_FIRST_TEXT_LONG_MS: Long = 6_932
+    const val INT4A_D_T2_MIN_MS: Long = 7_173
+    const val INT4A_D_T2_MAX_MS: Long = 8_004
+    const val INT4A_D_LOST_MAX_WORDS: Long = 5
 
     /** Texto do "?" para a rota `whisper.cpp` medida na sessão inteira (Base). */
     const val CPP_BASE_TEXT: String =
         "Streaming emulado (whisper.cpp)\n\n" +
-            "Nesta rota o texto aparece em blocos: cada trecho fechado é transcrito uma vez, " +
-            "sem prévia do trecho aberto. Medido no PC com o modelo Base: o texto muda a cada " +
-            "23 a 24 s de fala (o primeiro trecho leva cerca de 15 s na fala curta e 29 s na " +
-            "sessão de 5 min).\n\n" +
-            "Depois de tocar em Parar, o texto final fica pronto em 6,0 a 7,6 s.\n\n" +
-            "Precisão medida no PC: 16 a 20 erros a cada 100 palavras. O streaming direto, " +
-            "na mesma medição do PC, erra mais e pode perder palavras. No aparelho, a " +
-            "confirmação ainda será feita.\n\n" +
+            "Nesta rota o texto aparece durante a fala como prévia, e cada trecho fechado é " +
+            "transcrito de novo para valer; quando um trecho está sendo transcrito, a prévia do " +
+            "trecho seguinte espera. Medido no PC com o modelo Base: na sessão de 5 min o texto " +
+            "mudou a cada 5,7 s em média (mediana), com o maior intervalo de 21,7 s; o primeiro " +
+            "texto apareceu por volta de 7 s.\n\n" +
+            "Depois de tocar em Parar, o texto final fica pronto em 7,2 a 8,0 s.\n\n" +
+            "Precisão medida no PC: 17 a 20 erros a cada 100 palavras, sem perder trechos de 6 " +
+            "ou mais palavras. O streaming direto, na mesma medição do PC, erra mais e pode " +
+            "perder palavras. No aparelho, a confirmação ainda será feita.\n\n" +
             "Sua escolha fica salva."
 
     /** Texto do "?" para `whisper.cpp` com custo só por bloco (Tiny). */
     const val CPP_BLOCK_ONLY_TEXT: String =
         "Streaming emulado (whisper.cpp)\n\n" +
-            "Nesta rota o texto aparece quando cada bloco fecha (sem prévia do trecho aberto). " +
-            "O custo de um bloco de 20 s foi medido no PC; o intervalo entre os textos e o " +
-            "tempo depois de tocar em Parar ainda não foram medidos neste modelo — a " +
-            "confirmação ainda será feita no aparelho.\n\n" +
+            "Nesta rota o texto aparece durante a fala como prévia, e cada bloco fechado é " +
+            "transcrito de novo para valer. O custo de um bloco de 20 s foi medido no PC; o " +
+            "intervalo entre os textos e o tempo depois de tocar em Parar ainda não foram " +
+            "medidos neste modelo — a confirmação ainda será feita no aparelho.\n\n" +
             "Sua escolha fica salva."
 
     /** Texto base (rota disponível ou decisão não informada). */

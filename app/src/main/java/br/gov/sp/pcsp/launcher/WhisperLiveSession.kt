@@ -456,10 +456,15 @@ internal data class WhisperLiveOpenPlan(
     val decision: StreamingEmuladoDecision,
     val routeCost: br.gov.sp.pcsp.launcher.livestream.LiveRouteCost,
     /**
-     * INT-3A §2.2 — escolha medida para o `whisper.cpp`: variante C (emulado
-     * sem prévia). Nas demais rotas o emulado continua com prévia (true).
+     * INT-3A §2.2 — escolha medida para o `whisper.cpp`: hoje a variante D
+     * (prévia descartável interrompida no nativo). Nas demais rotas o emulado
+     * continua com prévia (true) e sem escopo de bloco.
      */
     val blockPreviewEnabled: Boolean = true,
+    /** INT-4A §2.3 — variante D: no `whisper.cpp`, prévia só quando nenhum bloco espera. */
+    val blockPreviewOnlyWhenIdle: Boolean = false,
+    /** INT-4A §2.3 — variante D: no `whisper.cpp`, o fecho de bloco/Parar interrompe a prévia. */
+    val preemptPreviewOnBlockClose: Boolean = false,
 )
 
 /**
@@ -548,10 +553,16 @@ object WhisperLiveSessions {
             benchmarkMs = benchmarkMs,
             benchmarkSource = benchmarkSource,
         )
+        val whisperCpp = route == br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.WHISPER_CPP
         return WhisperLiveOpenPlan(
             decision,
             routeCost,
-            blockPreviewEnabled = route != br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.WHISPER_CPP,
+            // INT-4A §2.3 — o whisper.cpp passa a usar a prévia (variante D):
+            // só quando nenhum bloco espera e interrompida no nativo quando o
+            // bloco fecha ou o usuário toca em Parar. As outras rotas não mudam.
+            blockPreviewEnabled = true,
+            blockPreviewOnlyWhenIdle = whisperCpp,
+            preemptPreviewOnBlockClose = whisperCpp,
         )
     }
 
@@ -731,6 +742,8 @@ object WhisperLiveSessions {
                         decoder = decoder,
                         previewBlocksMode = previewBlocksMode,
                         blockPreviewEnabled = plan.blockPreviewEnabled,
+                        blockPreviewOnlyWhenIdle = plan.blockPreviewOnlyWhenIdle,
+                        preemptPreviewOnBlockClose = plan.preemptPreviewOnBlockClose,
                         event = { _, _, _ -> },
                         hooks = hooks,
                         blockReadFailure = { false },

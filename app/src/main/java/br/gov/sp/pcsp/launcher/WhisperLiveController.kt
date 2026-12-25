@@ -646,6 +646,7 @@ class WhisperLiveController(
                                 decode = br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode(),
                                 failure = null,
                                 preempted = true,
+                                skipped = true,
                             )
                         } else {
                             try {
@@ -1196,8 +1197,25 @@ class WhisperLiveController(
         toSample: Long,
     ): PreviewBlockDecode {
         return try {
-            val r = decoder.decodeBlock(pcm, blockIndex) {
-                cancelled || externallyCancelled() || isScreenExit()
+            var tentativa = 0
+            var r: PreviewBlockDecode
+            while (true) {
+                r = decoder.decodeBlock(pcm, blockIndex) {
+                    cancelled || externallyCancelled() || isScreenExit()
+                }
+                // INT-4A §2.3 — corrida a fechar: se o pedido de interromper a
+                // prévia chegar logo depois que ela terminou, o nativo pode
+                // aplicá-lo à transcrição seguinte, que é este bloco de texto
+                // final. Bloco cancelado SEM pedido do usuário é refeito uma vez.
+                val canceladoPeloUsuario = cancelled || externallyCancelled() || isScreenExit()
+                if (r.kind == PreviewBlockDecodeKind.CANCELLED && tentativa == 0 &&
+                    preemptPreviewOnBlockClose && !canceladoPeloUsuario
+                ) {
+                    tentativa += 1
+                    event("live_block_cancel_retry", blockIndex, "\"motivo\":\"preempt_atrasado_da_previa\"")
+                    continue
+                }
+                break
             }
             if (r.kind == PreviewBlockDecodeKind.FAILED && r.origemHtp) {
                 hooks.onRouteFailure(route, r.error ?: "falha da rota")

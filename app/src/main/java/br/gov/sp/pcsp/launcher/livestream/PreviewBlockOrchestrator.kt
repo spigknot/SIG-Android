@@ -45,6 +45,11 @@ data class PreviewPassDecode(
     val decode: LiveWindowDecode,
     val failure: LiveDecodeFailure? = null,
     val preempted: Boolean = false,
+    /**
+     * INT-4A §2.3 — a passada foi pulada pelo chamador (bloco fechado esperando
+     * ou Parar) sem decodificar nada; o laço precisa pausar como no ócio.
+     */
+    val skipped: Boolean = false,
 )
 
 /**
@@ -264,6 +269,16 @@ class PreviewBlockOrchestrator(
                     hooks.onPreviewOutcome(plan, outcome)
                     if (previaDaGuarda != null) lagGuard.notePreviewTurn()
                     hooks.onPublishBlocksText()
+                    // INT-4A §2.3 — prévia pulada (bloco fechado esperando/Parar):
+                    // o laço pausa como no ócio em vez de girar sem pausa.
+                    if (pass.skipped && idleSleepMs > 0L) {
+                        try {
+                            sleeper(idleSleepMs)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            break
+                        }
+                    }
                     continue
                 }
 

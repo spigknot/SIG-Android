@@ -197,6 +197,25 @@ object WhisperLiveIndicator {
 }
 
 /**
+ * INT-4A §2.1 — **dono do indicador do Whisper**.
+ *
+ * O indicador perto do texto (`Transcrevendo`/`Em conclusão…`/`Concluído`)
+ * pertence só à sessão do Whisper no microfone vermelho. Qualquer outra tarefa
+ * (microfone branco, arquivo/lote, Histórico, Oitiva, Partes, outra transcrição
+ * ao vivo) o limpa ao começar; o render só o mostra enquanto o dono for o
+ * Whisper. Sem Android e sem estado global: o chamador guarda a posse.
+ */
+object WhisperIndicatorOwnership {
+    /** Estado depois que outra tarefa começa: o indicador do Whisper é limpo. */
+    @Suppress("UNUSED_PARAMETER")
+    fun afterOtherTaskStarts(current: WhisperLiveIndicatorState?): WhisperLiveIndicatorState? = null
+
+    /** O indicador só aparece quando a tarefa dona é a sessão do Whisper. */
+    fun visible(state: WhisperLiveIndicatorState?, ownedByWhisper: Boolean): WhisperLiveIndicatorState? =
+        if (ownedByWhisper) state else null
+}
+
+/**
  * INT-3A §3.3 — decisão pura do texto no microfone vermelho.
  *
  * O retorno do Parar (T1) NUNCA carrega texto gravável: no streaming direto o

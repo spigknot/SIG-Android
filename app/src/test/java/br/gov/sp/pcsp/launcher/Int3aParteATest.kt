@@ -6,21 +6,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * INT-3A §2.2/§2.3 — ligação da escolha medida (variante C, emulado sem
- * prévia) no plano de abertura do produto, sem tocar a admissão das outras
- * rotas.
+ * INT-3A §2.2/§2.3 + INT-4A §2.3 — ligação do plano de abertura do produto.
+ *
+ * O `whisper.cpp` deixa a variante C (sem prévia) e passa a usar a **D**:
+ * prévia ligada (`blockPreviewEnabled`), só quando nenhum bloco espera
+ * (`blockPreviewOnlyWhenIdle`) e interrompida no nativo no fecho/Parar
+ * (`preemptPreviewOnBlockClose`). As outras rotas não mudam: prévia ligada,
+ * sem escopo de bloco.
  */
 class Int3aParteATest {
 
     @Test
-    fun baseWhisperCppLiberadoSemPreviaNoPlanoDoProduto() {
+    fun baseWhisperCppUsaPreviaDaVarianteDNoPlanoDoProduto() {
         val plan = WhisperLiveSessions.planFor(
             WhisperLocalModel.BASE,
             PreviewBlockRoute.WHISPER_CPP,
             storedPreference = null,
         )
         assertTrue("Base × whisper.cpp medido deve liberar: ${plan.decision.motivo}", plan.decision.liberado)
-        assertFalse("escolhida C: sem prévia no whisper.cpp", plan.blockPreviewEnabled)
+        assertTrue("variante D: prévia ligada no whisper.cpp", plan.blockPreviewEnabled)
+        assertTrue("variante D: prévia só quando nenhum bloco espera", plan.blockPreviewOnlyWhenIdle)
+        assertTrue("variante D: prévia interrompida no fecho/Parar", plan.preemptPreviewOnBlockClose)
         assertTrue(plan.decision.motivo.contains("6,38 s"))
 
         val ort = WhisperLiveSessions.planFor(
@@ -30,17 +36,21 @@ class Int3aParteATest {
         )
         assertTrue(ort.decision.liberado)
         assertTrue("outras rotas mantêm a prévia", ort.blockPreviewEnabled)
+        assertFalse("outras rotas não mudam", ort.blockPreviewOnlyWhenIdle)
+        assertFalse("outras rotas não mudam", ort.preemptPreviewOnBlockClose)
     }
 
     @Test
-    fun tinyWhisperCppLiberadoMedidoSoPorBloco() {
+    fun tinyWhisperCppUsaVarianteDLiberadoMedidoSoPorBloco() {
         val plan = WhisperLiveSessions.planFor(
             WhisperLocalModel.TINY,
             PreviewBlockRoute.WHISPER_CPP,
             storedPreference = null,
         )
         assertTrue(plan.decision.liberado)
-        assertFalse(plan.blockPreviewEnabled)
+        assertTrue("variante D no Tiny", plan.blockPreviewEnabled)
+        assertTrue(plan.blockPreviewOnlyWhenIdle)
+        assertTrue(plan.preemptPreviewOnBlockClose)
         assertTrue(plan.decision.motivo.contains("5,77 s"))
         assertTrue(plan.decision.motivo.contains("medido só por bloco"))
     }
