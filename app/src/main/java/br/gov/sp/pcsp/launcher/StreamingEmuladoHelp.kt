@@ -69,8 +69,8 @@ object StreamingEmuladoHelp {
             "sessão de 5 min).\n\n" +
             "Depois de tocar em Parar, o texto final fica pronto em 6,0 a 7,6 s.\n\n" +
             "Precisão medida no PC: 16 a 20 erros a cada 100 palavras. O streaming direto, " +
-            "na mesma medição do PC, erra mais e pode perder palavras. Os números do aparelho " +
-            "são confirmados na INT-6.\n\n" +
+            "na mesma medição do PC, erra mais e pode perder palavras. No aparelho, a " +
+            "confirmação ainda será feita.\n\n" +
             "Sua escolha fica salva."
 
     /** Texto do "?" para `whisper.cpp` com custo só por bloco (Tiny). */
@@ -79,7 +79,7 @@ object StreamingEmuladoHelp {
             "Nesta rota o texto aparece quando cada bloco fecha (sem prévia do trecho aberto). " +
             "O custo de um bloco de 20 s foi medido no PC; o intervalo entre os textos e o " +
             "tempo depois de tocar em Parar ainda não foram medidos neste modelo — a " +
-            "confirmação fica para o aparelho (INT-6).\n\n" +
+            "confirmação ainda será feita no aparelho.\n\n" +
             "Sua escolha fica salva."
 
     /** Texto base (rota disponível ou decisão não informada). */

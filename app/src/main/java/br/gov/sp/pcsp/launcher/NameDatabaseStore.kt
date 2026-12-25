@@ -21,11 +21,25 @@ object NameDatabaseStore {
 
     @Synchronized
     fun ensureDefault(context: Context) {
-        val file = namesFile()
-        if (file.exists()) return
-        file.parentFile?.mkdirs()
-        context.assets.open(ASSET_NAME).use { input ->
-            file.outputStream().use { output -> input.copyTo(output) }
+        ensureDefaultAt(namesFile()) { context.assets.open(ASSET_NAME) }
+    }
+
+    /**
+     * INT-4 §2.8 — instalação nova pode abrir sem permissão de gravar em
+     * `SIG/Nomes` (o diretório nem existe). A falta de escrita nunca derruba o
+     * app: devolve `false` e o arquivo é criado na próxima chamada em que a
+     * gravação for possível. Nenhum texto do banco é perdido por isso.
+     */
+    internal fun ensureDefaultAt(file: File, openDefault: () -> java.io.InputStream): Boolean {
+        if (file.exists()) return true
+        return try {
+            val parent = file.parentFile
+            if (parent != null && !parent.isDirectory && !parent.mkdirs()) return false
+            val bytes = openDefault().use { it.readBytes() }
+            file.writeBytes(bytes)
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -33,9 +47,15 @@ object NameDatabaseStore {
     fun load(context: Context): Set<String> {
         ensureDefault(context)
         val file = namesFile()
+        if (!file.isFile) return emptySet()
         val lastModified = file.lastModified()
         cachedNames?.takeIf { cachedLastModified == lastModified }?.let { return it }
-        return file.readLines(Charsets.UTF_8)
+        val lines = try {
+            file.readLines(Charsets.UTF_8)
+        } catch (_: Throwable) {
+            return cachedNames ?: emptySet()
+        }
+        return lines
             .asSequence()
             .flatMap { matchingKeys(it).asSequence() }
             .filter(String::isNotBlank)
@@ -59,12 +79,21 @@ object NameDatabaseStore {
         if (name.isBlank() || name.any { it == '\n' || it == '\r' || it == '\t' }) return false
         ensureDefault(context)
         val file = namesFile()
-        val current = file.readLines(Charsets.UTF_8)
+        if (!file.isFile) return false
+        val current = try {
+            file.readLines(Charsets.UTF_8)
+        } catch (_: Throwable) {
+            return false
+        }
         if (current.any { normalize(it) == normalize(name) }) return false
-        file.appendText(if (file.length() > 0L) "\n$name" else name, Charsets.UTF_8)
-        cachedNames = null
-        cachedLastModified = -1L
-        return true
+        return try {
+            file.appendText(if (file.length() > 0L) "\n$name" else name, Charsets.UTF_8)
+            cachedNames = null
+            cachedLastModified = -1L
+            true
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     /** Mantido de propósito (decisão do dono, 11/09/2026): par do addName; a UI atual não expõe remoção. Não remover em limpezas. */
@@ -74,16 +103,25 @@ object NameDatabaseStore {
         if (target.isBlank()) return false
         ensureDefault(context)
         val file = namesFile()
+        if (!file.isFile) return false
         var removed = false
-        val remaining = file.readLines(Charsets.UTF_8).filter { line ->
-            val matches = normalize(line) == target
-            if (matches) removed = true
-            !matches
+        val remaining = try {
+            file.readLines(Charsets.UTF_8).filter { line ->
+                val matches = normalize(line) == target
+                if (matches) removed = true
+                !matches
+            }
+        } catch (_: Throwable) {
+            return false
         }
         if (removed) {
-            file.writeText(remaining.joinToString("\n").trimEnd() + "\n", Charsets.UTF_8)
-            cachedNames = null
-            cachedLastModified = -1L
+            try {
+                file.writeText(remaining.joinToString("\n").trimEnd() + "\n", Charsets.UTF_8)
+                cachedNames = null
+                cachedLastModified = -1L
+            } catch (_: Throwable) {
+                return false
+            }
         }
         return removed
     }

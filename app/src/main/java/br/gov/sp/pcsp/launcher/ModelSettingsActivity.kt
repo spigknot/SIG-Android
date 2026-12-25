@@ -409,7 +409,12 @@ class ModelSettingsActivity : AppCompatActivity() {
                 textSize = 14f
             })
         }
-        AlertDialog.Builder(this)
+        // INT-4 §2.4 — o diálogo usa o overlay escuro do app (o mesmo dos
+        // downloads): título branco e motivo azul-claro ficam legíveis sobre o
+        // fundo escuro, em vez de sumirem no branco do tema diurno.
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(
+            this, R.style.ThemeOverlay_SIG_DownloadDialog,
+        )
             .setCustomTitle(titleView)
             .setItems(labels) { _, which ->
                 val option = options[which]

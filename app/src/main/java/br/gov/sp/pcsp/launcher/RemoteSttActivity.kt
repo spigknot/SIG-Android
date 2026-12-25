@@ -371,11 +371,16 @@ class RemoteSttActivity : AppCompatActivity() {
     private var localLiveModelId: String? = null
     private var localLiveT2Handled = false
     private var localLiveDefinitive = true
+    /** INT-4 §2.6 — indicador do Whisper perto do texto (null = fluxo comum). */
+    @Volatile private var whisperIndicator: WhisperLiveIndicatorState? = null
     private var pendingWhisperCpuFileRoute: PreviewBlockRoute? = null
     @Volatile private var batchGeneration = 0
     private var batchModelsButton: Button? = null
     @Volatile private var localLiveGeneration = 0
     private val whiteLocalCancel = java.util.concurrent.atomic.AtomicBoolean(false)
+    // INT-4 §2.3 — cancelamento do refazer na CPU do microfone vermelho: o
+    // cancelar e a saída da tela interrompem o motor; o texto anterior fica.
+    private val redRetryCancel = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var activeMicChannel: SttControlPolicy.MicChannel? = null
     private var liveUploadExecutor: ExecutorService? = null
     @Volatile private var liveAudioRecord: AudioRecord? = null
@@ -406,6 +411,7 @@ class RemoteSttActivity : AppCompatActivity() {
 
     private fun refineRecording() {
         if (refiningAudio) {
+            redRetryCancel.set(true)
             cancelRequested = true
             synchronized(currentCalls) { currentCalls.forEach { it.cancel() } }
             status.text = "Cancelando refinamento…"
@@ -1077,6 +1083,7 @@ class RemoteSttActivity : AppCompatActivity() {
         assistantRequestGeneration += 1
         cancelRequested = true
         whiteLocalCancel.set(true)
+        redRetryCancel.set(true)
         saveInMemoryDraft()
         synchronized(currentCalls) {
             currentCalls.forEach { it.cancel() }
@@ -1110,6 +1117,7 @@ class RemoteSttActivity : AppCompatActivity() {
 
     private fun cancelRunningTaskForExit() {
         assistantRequestGeneration += 1
+        redRetryCancel.set(true)
         if (isProcessing) cancelTranscription()
         stopLiveMicTranscription(generateDefinitive = false)
         releaseRecorder()
@@ -1545,6 +1553,7 @@ class RemoteSttActivity : AppCompatActivity() {
         wasDiarizationRequested = false
         val generation = ++localLiveGeneration
         localLiveIsWhisper = false
+        whisperIndicator = null
         localLiveModelId = modelId
         localLiveT2Handled = false
         localLiveDefinitive = true
@@ -1741,6 +1750,8 @@ class RemoteSttActivity : AppCompatActivity() {
                     localLiveModelId = modelId
                     localLiveT2Handled = false
                     localLiveDefinitive = true
+                    whisperIndicator = WhisperLiveIndicatorState.RUNNING
+                    renderLiveProgress()
                     session.setPreviewSink(whisperLiveSink(session))
                     liveTimerStarted = true
                     recordingStartedAt = SystemClock.elapsedRealtime()
@@ -1839,7 +1850,15 @@ class RemoteSttActivity : AppCompatActivity() {
     private fun stopLocalLiveMicTranscription(generateDefinitive: Boolean) {
         val session = localLiveSession ?: return
         if (liveFinalizing) {
-            if (!generateDefinitive) session.requestCancel()
+            if (!generateDefinitive) {
+                // INT-4 §2.2 — refazer pedido durante a conclusão: o T2 é
+                // cancelado e o pedido de refazer com o áudio gravado vira o
+                // caminho não definitivo do finalize (nunca é descartado).
+                if (localLiveIsWhisper && pendingWhisperCpuFileRoute != null) {
+                    localLiveDefinitive = false
+                }
+                session.requestCancel()
+            }
             return
         }
         liveFinalizing = true
@@ -1859,7 +1878,11 @@ class RemoteSttActivity : AppCompatActivity() {
         }
         handler.removeCallbacks(recordingTicker)
         resetLiveMicButtons()
-        if (whisper && generateDefinitive) showConclusionCancelButton()
+        if (whisper && generateDefinitive) {
+            showConclusionCancelButton()
+            whisperIndicator = WhisperLiveIndicatorState.CONCLUSION
+            renderLiveProgress()
+        }
         if (!generateDefinitive) session.requestCancel()
         Thread {
             producer?.join()
@@ -1964,6 +1987,13 @@ class RemoteSttActivity : AppCompatActivity() {
                     liveTranscriptTextView.setText(display.fullText)
                     liveTranscriptTextView.setMinLines(5)
                     liveTranscriptTextView.visibility = View.VISIBLE
+                    // INT-4 §2.6 — texto final em conclusão: o indicador perto do
+                    // texto diz "Em conclusão…" e o status acompanha.
+                    if (inConclusion && liveFinalizing) {
+                        whisperIndicator = WhisperLiveIndicatorState.CONCLUSION
+                        renderLiveProgress()
+                        status.text = "Em conclusão…"
+                    }
                 }
             }
         }
@@ -1973,6 +2003,8 @@ class RemoteSttActivity : AppCompatActivity() {
         override fun onConclusionPending(t1: TranscriptionOutcome) {
             runOnUiThread {
                 if (localLiveSession === session && !isFinishing && !isDestroyed && liveFinalizing) {
+                    whisperIndicator = WhisperLiveIndicatorState.CONCLUSION
+                    renderLiveProgress()
                     status.text = "Em conclusão…"
                 }
             }
@@ -2043,6 +2075,8 @@ class RemoteSttActivity : AppCompatActivity() {
                 return
             }
             resetRedAudio()
+            whisperIndicator = WhisperLiveIndicator.fromOutcome(outcome)
+            renderLiveProgress()
             status.text = "Transcrição ao vivo encerrada."
             updateProviderOptionVisibility()
             return
@@ -2052,6 +2086,7 @@ class RemoteSttActivity : AppCompatActivity() {
             TranscriptionOutcome.Status.SUCCESS,
             TranscriptionOutcome.Status.NO_SPEECH -> {
                 val saved = WhisperRedLivePolicy.fromFinal(outcome, finalText) ?: return
+                whisperIndicator = WhisperLiveIndicatorState.DONE
                 val text = saved.text
                 wasDiarizationRequested = false
                 storeReceivedTranscription(text)
@@ -2076,9 +2111,12 @@ class RemoteSttActivity : AppCompatActivity() {
                 finishLiveTranscriptOutput(null, saved.warning)
             }
             TranscriptionOutcome.Status.CANCELLED -> {
+                whisperIndicator = WhisperLiveIndicatorState.CANCELLED
+                renderLiveProgress()
                 status.text = "Transcrição ao vivo encerrada."
             }
             TranscriptionOutcome.Status.FAILURE -> {
+                whisperIndicator = WhisperLiveIndicatorState.FAILED
                 transcriptionTaskState = AssistantTaskState.ERROR
                 renderLiveProgress()
                 // INT-3A §3.8 — o texto já transcrito fica na tela, marcado como
@@ -2128,7 +2166,7 @@ class RemoteSttActivity : AppCompatActivity() {
             is WhisperSelectorPolicy.CpuRetry.Confirm -> {
                 AlertDialog.Builder(this)
                     .setTitle("Falha na rota NPU")
-                    .setMessage("$reason\n\nO trecho ficou parcial. Refazer na CPU (${retry.option.label})?\n" +
+                    .setMessage("$reason\n\nO trecho ficou parcial. Refazer na ${retry.option.label}?\n" +
                         "A rota salva não será alterada.")
                     .setPositiveButton("Refazer na CPU") { _, _ -> requestWhisperCpuRetry(retry.option.route) }
                     .setNegativeButton("Continuar", null)
@@ -2188,17 +2226,21 @@ class RemoteSttActivity : AppCompatActivity() {
             whisperRoutes = baseOptions.whisperRoutes + (model.key to route),
             whisperErrors = baseOptions.whisperErrors - model.key,
         )
+        redRetryCancel.set(false)
+        val cancelled = { redRetryCancel.get() || isFinishing || isDestroyed }
         refiningAudio = true
         setProcessing(true)
         buttonLiveMicStop?.isEnabled = false
         updateTextEditorsLock()
         status.text = "Refazendo na CPU o áudio gravado…"
+        whisperIndicator = WhisperLiveIndicatorState.RETRYING
+        renderLiveProgress()
         liveThread = Thread {
             var openFailure: String? = null
             val outcome = try {
-                LocalAsrOperations.reserve { false }.use {
+                LocalAsrOperations.reserve(cancelled).use {
                     val engine = try {
-                        openOffline(app, modelId, retryOptions) { false }
+                        openOffline(app, modelId, retryOptions, cancelled)
                     } catch (error: Exception) {
                         openFailure = error.message ?: error.javaClass.simpleName
                         null
@@ -2209,7 +2251,7 @@ class RemoteSttActivity : AppCompatActivity() {
                         )
                     } else {
                         try {
-                            engine.transcribe(file, { false }) { }
+                            engine.transcribe(file, cancelled) { }
                         } finally {
                             engine.close()
                         }
@@ -2225,13 +2267,18 @@ class RemoteSttActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (redAudio !== audio) return@runOnUiThread
-                val decision = WhisperRedCpuRetry.decide(previousText, outcome)
+                val wasCancelled = redRetryCancel.get()
+                val effective = if (wasCancelled) TranscriptionOutcome.cancelled() else outcome
+                val decision = WhisperRedCpuRetry.decide(previousText, effective)
                 status.text = decision.status
                 if (decision.replaceText && decision.newText != null) {
                     wasDiarizationRequested = false
                     storeReceivedTranscription(decision.newText)
                 }
+                whisperIndicator = WhisperLiveIndicator.fromOutcome(effective)
+                renderLiveProgress()
                 refiningAudio = false
+                redRetryCancel.set(false)
                 setProcessing(false)
                 buttonLiveMicStop?.isEnabled = true
                 updateTextEditorsLock()
@@ -2277,7 +2324,7 @@ class RemoteSttActivity : AppCompatActivity() {
             is WhisperSelectorPolicy.CpuRetry.Confirm -> {
                 AlertDialog.Builder(this)
                     .setTitle("Falha na rota NPU")
-                    .setMessage("$reason\n\nRefazer na CPU (${retry.option.label})?\n" +
+                    .setMessage("$reason\n\nRefazer na ${retry.option.label}?\n" +
                         "A rota salva não será alterada.")
                     .setPositiveButton("Refazer na CPU") { _, _ -> retryWith(retry.option.route) }
                     .setNegativeButton("Continuar", null)
@@ -2784,6 +2831,7 @@ class RemoteSttActivity : AppCompatActivity() {
         liveTranscribing = true
         updateTextEditorsLock()
         liveFinalizing = false
+        whisperIndicator = null
         livePaused = false
         livePausedAt = 0L
         livePausedAccumulatedMs = 0L
@@ -4009,7 +4057,6 @@ class RemoteSttActivity : AppCompatActivity() {
                 transcriptionTaskState = AssistantTaskState.RUNNING
                 refiningTaskState = AssistantTaskState.IDLE
                 liveFinalizing = true
-                showConclusionCancelButton()
                 grokFinishRequested = true
                 liveAiProgress.visibility = View.VISIBLE
                 renderLiveProgress()
@@ -6318,7 +6365,7 @@ class RemoteSttActivity : AppCompatActivity() {
             is WhisperSelectorPolicy.CpuRetry.Confirm -> {
                 AlertDialog.Builder(this)
                     .setTitle("Falha na rota NPU")
-                    .setMessage("$failure\n\nRefazer o lote na CPU (${retry.option.label})?\n" +
+                    .setMessage("$failure\n\nRefazer as falhas na ${retry.option.label}?\n" +
                         "A rota salva não será alterada.")
                     .setPositiveButton("Refazer na CPU") { _, _ -> retryWith(retry.option.route) }
                     .setNegativeButton("Continuar", null)
@@ -6327,7 +6374,7 @@ class RemoteSttActivity : AppCompatActivity() {
             is WhisperSelectorPolicy.CpuRetry.Choose -> {
                 AlertDialog.Builder(this)
                     .setTitle("Falha na rota NPU")
-                    .setMessage("$failure\n\nRefazer o lote na CPU? Escolha a rota:")
+                    .setMessage("$failure\n\nRefazer as falhas na CPU? Escolha a rota:")
                     .setPositiveButton("Escolher rota") { _, _ ->
                         val labels = retry.options.map { it.label }.toTypedArray()
                         AlertDialog.Builder(this)
@@ -7938,6 +7985,7 @@ class RemoteSttActivity : AppCompatActivity() {
         }
         cancelRequested = true
         whiteLocalCancel.set(true)
+        redRetryCancel.set(true)
         status.text = "Cancelando..."
         synchronized(currentCalls) {
             currentCalls.forEach { it.cancel() }
@@ -8770,10 +8818,30 @@ class RemoteSttActivity : AppCompatActivity() {
         progressPhase = ProgressPhase.TRANSCRIPTION
         transcriptionTaskState = AssistantTaskState.IDLE
         refiningTaskState = AssistantTaskState.IDLE
+        whisperIndicator = null
         renderLiveProgress()
     }
 
     private fun renderLiveProgress() {
+        // INT-4 §2.6 — no Whisper o indicador é o estado da fala/conclusão/
+        // refazer (perto do texto), nunca o "Transcrevendo" genérico.
+        whisperIndicator?.let { state ->
+            val label = WhisperLiveIndicator.text(state)
+            val spannable = SpannableString(label)
+            val color = when (state) {
+                WhisperLiveIndicatorState.RUNNING -> Color.WHITE
+                WhisperLiveIndicatorState.CONCLUSION -> Color.rgb(255, 213, 79)
+                WhisperLiveIndicatorState.RETRYING -> Color.rgb(255, 213, 79)
+                WhisperLiveIndicatorState.DONE -> Color.rgb(94, 240, 142)
+                WhisperLiveIndicatorState.CANCELLED -> Color.rgb(176, 190, 197)
+                WhisperLiveIndicatorState.FAILED -> Color.rgb(255, 92, 92)
+            }
+            spannable.setSpan(
+                ForegroundColorSpan(color), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+            liveAiProgress.text = spannable
+            return
+        }
         val entries = when (progressPhase) {
             ProgressPhase.WHITE_RECORDING -> listOf(
                 Triple("Gravando", transcriptionTaskState, null)

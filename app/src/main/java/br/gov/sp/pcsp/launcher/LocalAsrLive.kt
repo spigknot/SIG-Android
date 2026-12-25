@@ -162,6 +162,41 @@ object WhisperFailurePolicy {
 }
 
 /**
+ * INT-4 §2.6 — indicador único da tela do microfone vermelho no Whisper; fica
+ * perto do texto (o mesmo campo `live_ai_progress` onde o streaming dizia
+ * "Transcrevendo"). A conclusão (T2) mostra "Em conclusão…" e o estado terminal
+ * muda depois de concluir, cancelar ou refazer na CPU. Seam puro, sem Android.
+ */
+enum class WhisperLiveIndicatorState {
+    RUNNING,
+    CONCLUSION,
+    RETRYING,
+    DONE,
+    CANCELLED,
+    FAILED,
+}
+
+object WhisperLiveIndicator {
+    fun text(state: WhisperLiveIndicatorState): String = when (state) {
+        WhisperLiveIndicatorState.RUNNING -> "Transcrevendo"
+        WhisperLiveIndicatorState.CONCLUSION -> "Em conclusão…"
+        WhisperLiveIndicatorState.RETRYING -> "Refazendo na CPU…"
+        WhisperLiveIndicatorState.DONE -> "Concluído"
+        WhisperLiveIndicatorState.CANCELLED -> "Cancelado"
+        WhisperLiveIndicatorState.FAILED -> "Falhou"
+    }
+
+    /** Estado terminal do desfecho (T2 ou refazer na CPU). */
+    fun fromOutcome(outcome: TranscriptionOutcome): WhisperLiveIndicatorState =
+        when (outcome.status) {
+            TranscriptionOutcome.Status.SUCCESS,
+            TranscriptionOutcome.Status.NO_SPEECH -> WhisperLiveIndicatorState.DONE
+            TranscriptionOutcome.Status.CANCELLED -> WhisperLiveIndicatorState.CANCELLED
+            TranscriptionOutcome.Status.FAILURE -> WhisperLiveIndicatorState.FAILED
+        }
+}
+
+/**
  * INT-3A §3.3 — decisão pura do texto no microfone vermelho.
  *
  * O retorno do Parar (T1) NUNCA carrega texto gravável: no streaming direto o
