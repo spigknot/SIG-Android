@@ -519,5 +519,7 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     // R102/T01 — células de diálogo/download/fluidez do harness instrumentado.
     androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
+    // INT-4B §3 — servidor HTTP/WebSocket simulado do fluxo remoto no emulador.
+    androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.10.0")
 
 }

@@ -263,12 +263,13 @@ class RemoteSttActivity : AppCompatActivity() {
     private val outputItems = mutableListOf<OutputItem>()
     private val handler = Handler(Looper.getMainLooper())
     private val speedSteps = floatArrayOf(0.25f, 0.5f, 1f, 2f, 4f)
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(0, TimeUnit.MILLISECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(0, TimeUnit.MILLISECONDS)
-        .callTimeout(0, TimeUnit.MILLISECONDS)
-        .build()
+    private val client = AcceptanceSeams.httpClient(
+        OkHttpClient.Builder()
+            .connectTimeout(0, TimeUnit.MILLISECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .writeTimeout(0, TimeUnit.MILLISECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS),
+    ).build()
     // Client da transcrição DEFINITIVA (áudio integral no fim do live): com
     // timeout finito — sem isso, um servidor que não responde trava a
     // finalização para sempre e deixa o microfone inutilizável.

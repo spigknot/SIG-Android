@@ -2,6 +2,7 @@ package br.gov.sp.pcsp.launcher
 
 import android.content.Context
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
+import okhttp3.OkHttpClient
 
 /**
  * INT-3A §4 — seam de aceite (arquivo de PRODUÇÃO).
@@ -15,6 +16,14 @@ import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
  */
 object AcceptanceSeams {
     fun install(app: Context) {}
+
+    /**
+     * INT-4B §3 — ponto de aceite do cliente HTTP/WebSocket. No APK de
+     * produção é INERTE: devolve o builder intacto, sem interceptador, sem
+     * estado e sem servidor. Só a variante de aceite redireciona os provedores
+     * remotos para o servidor local (`MockWebServer`).
+     */
+    fun httpClient(builder: OkHttpClient.Builder): OkHttpClient.Builder = builder
 
     fun routeFacts(app: Context, model: WhisperLocalModel?): WhisperRouteFacts? = null
 

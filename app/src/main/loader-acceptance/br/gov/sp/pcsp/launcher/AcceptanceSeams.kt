@@ -3,6 +3,8 @@ package br.gov.sp.pcsp.launcher
 import android.content.Context
 import android.os.Build
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -59,8 +61,50 @@ object AcceptanceSeams {
         p.edit().putString("log", cur + line + "\n").commit()
     }
 
+    @Volatile private var appContext: Context? = null
+
     fun install(app: Context) {
+        appContext = app.applicationContext ?: app
         touch(app)
+    }
+
+    /**
+     * INT-4B §3 — ponto de aceite do cliente HTTP/WebSocket. Com
+     * `acceptance_int3a.remote_base = http://127.0.0.1:<porta>`, as chamadas
+     * aos provedores remotos (Grok, Deepgram, Gemini), ao servidor próprio
+     * (`servidor`/`avare`/`:8100`) e ao loopback local são redirecionadas para
+     * o servidor simulado do `androidTest`. Sem a chave, devolve o builder
+     * intacto — e o APK de produção nem compila este arquivo.
+     */
+    fun httpClient(builder: OkHttpClient.Builder): OkHttpClient.Builder {
+        // O client da Activity é montado no construtor, antes do attach; por
+        // isso o contexto vem do install() do SigApplication, não do parâmetro.
+        val app = appContext ?: return builder
+        touch(app)
+        val base = scenario(app, "remote_base")
+        if (base.isEmpty()) return builder
+        val destino = base.toHttpUrlOrNull() ?: return builder
+        val hosts = setOf(
+            "api.x.ai", "api.deepgram.com", "generativelanguage.googleapis.com",
+            "servidor", "avare", "127.0.0.1", "localhost",
+        )
+        return builder.addInterceptor { chain ->
+            val req = chain.request()
+            val u = req.url
+            val redirecionar = u.host.lowercase() in hosts || u.port == 8100
+            if (!redirecionar) {
+                chain.proceed(req)
+            } else {
+                // wss:// e https:// viram http:// no servidor simulado local;
+                // o OkHttp faz o Upgrade WebSocket normalmente sobre http.
+                val novo = u.newBuilder()
+                    .scheme("http")
+                    .host(destino.host)
+                    .port(destino.port)
+                    .build()
+                chain.proceed(req.newBuilder().url(novo).build())
+            }
+        }
     }
 
     // ------------------------------------------------------------- fatos
