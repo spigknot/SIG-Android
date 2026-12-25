@@ -484,7 +484,10 @@ object WhisperRemovalPlanner {
                 id = req.id, kind = req.kind, label = req.label, shared = req.shared,
                 state = fact.state, bytes = fact.bytes.coerceAtLeast(0L),
             )
-        }.filter { it.present }
+        }.filter { it.state != WhisperPackageState.AUSENTE }
+        // Corrompido também ocupa espaço e pode ser apagado por esta tela:
+        // `present` é só para o plano de instalação (não baixar de novo o que
+        // está íntegro); a remoção trata PRESENTE e CORROMPIDO.
         val keptReasons = LinkedHashMap<String, String>()
         for (pkg in requested) {
             heldReason(pkg, model, route, facts, packageFacts, externalReferences)?.let { why ->
@@ -493,8 +496,15 @@ object WhisperRemovalPlanner {
         }
         val removed = requested.filter { it.id !in keptReasons }
         val kept = requested.filter { it.id in keptReasons }
+        // Nativos e Silero podem estar presentes mesmo sem nada do modelo/rota
+        // instalado; isso não é "compartilhado em uso impedindo a remoção".
+        val temDoModeloOuRota = requested.any {
+            it.kind == WhisperPackageKind.GGML ||
+                it.kind == WhisperPackageKind.ORT_MODEL ||
+                it.kind == WhisperPackageKind.NPU_MODEL
+        }
         if (removed.isEmpty()) {
-            val why = if (requested.isEmpty()) {
+            val why = if (!temDoModeloOuRota) {
                 "nada instalado para remover em ${model.title}" +
                     (if (route != null) " (${WhisperLocalRoutes.screenName(route)})" else "")
             } else {

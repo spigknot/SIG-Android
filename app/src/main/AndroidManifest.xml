@@ -246,6 +246,12 @@
             android:screenOrientation="portrait"
             android:exported="false" />
 
+        <!-- INT-4A §3.2 — detalhe do Whisper local (rotas, instalar, usar, remover). -->
+        <activity
+            android:name=".WhisperLocalModelActivity"
+            android:screenOrientation="portrait"
+            android:exported="false" />
+
         <activity
             android:name=".ApiKeysSettingsActivity"
             android:screenOrientation="portrait"

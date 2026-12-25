@@ -40,6 +40,13 @@ class LocalAsrOperations(
             }
             throw java.util.concurrent.CancellationException()
         }
+
+        /**
+         * INT-4A §3.4 — reserva **sem espera** para quem precisa recusar a
+         * remoção quando já existe transcrição em andamento em vez de enfileirar.
+         */
+        fun tryReserve(): Lease? =
+            if (heavy.tryAcquire()) Lease(heavy) else null
     }
 
     /** Handle de um job em voo. */
@@ -57,6 +64,37 @@ class LocalAsrOperations(
     private val benchmarkProgressMap = ConcurrentHashMap<String, LocalAsrBenchmark.Progress>()
     fun progress(key: String): Progress? = transfers[key]
     fun benchmarkProgress(key: String): LocalAsrBenchmark.Progress? = benchmarkProgressMap[key]
+
+    /** INT-4A §3.3 — progresso e mensagem de trabalhos com vários pacotes (Whisper). */
+    private val works = ConcurrentHashMap<String, Progress>()
+    private val messages = ConcurrentHashMap<String, String>()
+
+    fun workProgress(key: String): Progress? = works[key]
+    fun workMessage(key: String): String? = messages[key]
+
+    fun publishWork(key: String, label: String, percent: Int) {
+        synchronized(listeners) {
+            works[key] = Progress(label, percent.coerceIn(0, 100))
+            setState("work:$key", label)
+        }
+    }
+
+    fun publishWorkMessage(key: String, message: String) {
+        synchronized(listeners) {
+            if (message.isBlank()) messages.remove(key) else messages[key] = message
+            setState("work-message:$key", message)
+        }
+    }
+
+    /** Remove o progresso/mensagem de um job que terminou (estado terminal fica). */
+    fun clearWork(key: String) {
+        synchronized(listeners) {
+            works.remove(key)
+            messages.remove(key)
+            states.remove("work:$key")
+            states.remove("work-message:$key")
+        }
+    }
     fun publishProgress(key: String, file: String, bytes: Long, size: Long, total: Long, expected: Long) {
         synchronized(listeners) {
             if (states[key] != "DOWNLOADING" || expected <= 0) return

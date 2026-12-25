@@ -2,6 +2,7 @@ package br.gov.sp.pcsp.launcher
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -200,6 +201,10 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                             ops.benchmarkProgress(benchKey)?.let(::updateBenchmarkProgress)
                         }
                     }
+                    // INT-4A §3.1/§3.3 — progresso do job do Whisper na chave do
+                    // modelo: atualiza só o cartão, sem recolher fatos a cada %.
+                    key.startsWith("work:") -> updateWhisperCardProgress(key.removePrefix("work:"))
+                    key.startsWith("work-message:") -> Unit
                     !key.startsWith("benchmark:") && !key.startsWith("benchmark-progress:") -> refreshCards()
                 }
             }
@@ -230,8 +235,13 @@ class LocalAsrModelsActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ cards
 
+    /**
+     * INT-4A §3.1 — a lista vem da trava de runtime do pacote (aceite liga
+     * `.asracceptance`; produto segue `WHISPER_PRODUCT_ENABLED`), nunca da
+     * constante fixa.
+     */
     private fun cards(): List<LocalAsrModelCard> =
-        LocalAsrModelCards.forCategory(category)
+        LocalAsrModelCards.forCategory(category, LocalAsrCatalog.runtimeEnabled(packageName))
 
     private fun refreshCards() {
         val generation = refreshGeneration.incrementAndGet()
@@ -242,18 +252,29 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             snapshotCards.forEach { cardsContainer.addView(inflateCard(it)) }
         }
         statusText.text = "Verificando pacotes…"
+        val whisperCards = snapshotCards.filter { it.backend == "whisper" }
+        val normalCards = snapshotCards.filter { it.backend != "whisper" }
         LocalAsrHost.operations().submitOnce(LocalAsrOperations.sessionKey("refresh-cards:$category")) {
             val existing = LocalAsrHost.existingFilesQuick(this, manifest)
-            val states = snapshotCards.associate { card ->
+            val states = normalCards.associate { card ->
                 card.packageId to packageUiState(card, existing)
             }
+            val whisperFacts = if (whisperCards.isEmpty()) null else
+                runCatching { WhisperLocalRouteFacts.collect(this) }.getOrNull()
             runOnUiThread {
                 if (generation == refreshGeneration.get() && !isFinishing && !isDestroyed) {
-                    installedIds = snapshotCards.filter { states[it.packageId]?.installed == true }
+                    installedIds = normalCards.filter { states[it.packageId]?.installed == true }
                         .map { it.modelId }.toSet()
                     findViewById<Button>(R.id.models_recommend).isEnabled = true
                     statusText.text = "Depois de baixar, toque em Instalar. Ajuste as threads em cada modelo."
-                    applyStates(snapshotCards, states)
+                    applyStates(normalCards, states)
+                    if (whisperCards.isNotEmpty()) {
+                        if (whisperFacts != null) {
+                            applyWhisperCards(whisperCards, whisperFacts)
+                        } else {
+                            statusText.text = "Não consegui ler o estado dos modelos Whisper locais."
+                        }
+                    }
                 }
             }
         }
@@ -318,13 +339,27 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         view.tag = card.packageId
         view.findViewById<TextView>(R.id.item_title).text = card.title
         view.findViewById<TextView>(R.id.item_description).text = card.description
-        listOf(R.id.item_download, R.id.item_delete, R.id.item_configure).forEach { id ->
-            view.findViewById<Button>(id).styleModelButton()
+        view.findViewById<Button>(R.id.item_download).styleModelButton()
+        view.findViewById<Button>(R.id.item_delete).styleModelButton()
+        view.findViewById<Button>(R.id.item_configure).styleModelButton()
+        val threadsButton = view.findViewById<Button>(R.id.item_configure)
+        if (card.backend == "whisper") {
+            // INT-4A §3.1 — o cartão do Whisper não tem Threads, Recomendar,
+            // Baixar nem Excluir: o estado e as ações vivem na tela de rotas.
+            view.findViewById<Button>(R.id.item_download).visibility = View.GONE
+            view.findViewById<Button>(R.id.item_delete).visibility = View.GONE
+            threadsButton.text = "Rotas"
+            threadsButton.setOnClickListener {
+                startActivity(
+                    Intent(this, WhisperLocalModelActivity::class.java)
+                        .putExtra(WhisperLocalModelActivity.EXTRA_MODEL_ID, card.modelId)
+                )
+            }
+            return view
         }
         view.findViewById<Button>(R.id.item_delete).setOnClickListener {
             confirmDelete(card)
         }
-        val threadsButton = view.findViewById<Button>(R.id.item_configure)
         threadsButton.setOnClickListener {
             showThreadsPopup(threadsButton, card)
         }
@@ -418,6 +453,85 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                 text = "Threads: ${currentThreadsFor(card)}"
             }
         }
+    }
+
+    /**
+     * INT-4A §3.1 — estado dos cartões Whisper vem só de
+     * [WhisperLocalRouteFacts] (nunca do manifesto/`LocalAsrInstaller`). A
+     * chave é a do modelo ([WhisperModelKey]) nas duas categorias, então
+     * estado e progresso são os mesmos nos dois microfones.
+     */
+    private fun applyWhisperCards(cards: List<LocalAsrModelCard>, facts: WhisperRouteFacts) {
+        val ops = LocalAsrHost.operations()
+        for (card in cards) {
+            val model = WhisperLocalCatalog.modelFor(card.modelId) ?: continue
+            val root = cardsContainer.findViewWithTag<View>(card.packageId) ?: continue
+            val status = root.findViewById<TextView>(R.id.item_status)
+            val size = root.findViewById<TextView>(R.id.item_size)
+            val progressBar = root.findViewById<ProgressBar>(R.id.item_progress)
+            val installing = ops.stateOf(card.packageId) == "INSTALLING"
+            val progress = ops.workProgress(card.packageId)
+            if (installing) {
+                val cancelando = ops.cancelled("install:${card.packageId}")
+                status.text = if (cancelando) "Cancelando…" else "Instalando… ${progress?.percent ?: 0}%"
+                size.visibility = View.VISIBLE
+                size.text = progress?.label ?: "Preparando…"
+                progressBar.visibility = View.VISIBLE
+                progressBar.max = 100
+                progressBar.progress = progress?.percent ?: 0
+                // No apply abaixo, `progress` resolveria para a propriedade do
+                // próprio ProgressBar; o percentual já ficou aplicado acima.
+            } else {
+                val decisions = WhisperLocalRoutes.decideAll(model, facts)
+                val ready = decisions.filter { it.status == WhisperRouteStatus.PRONTA }
+                val choice = WhisperLocalRoutes.choose(model, decisions, LocalAsrSettings.whisperRouteId(model))
+                status.text = when {
+                    ready.isNotEmpty() -> when (choice.status) {
+                        WhisperRouteChoiceStatus.USAR -> "Pronta — em uso: ${choice.displayName ?: "rota pronta"}"
+                        WhisperRouteChoiceStatus.PEDIR_ESCOLHA -> "Pronta — escolha uma rota no detalhe"
+                        WhisperRouteChoiceStatus.INDISPONIVEL ->
+                            "Pronta — rota escolhida indisponível: ${choice.reason}"
+                    }
+                    decisions.any { it.corruptPackages.isNotEmpty() } ->
+                        "Parcial — pacote corrompido; use Rotas para reinstalar"
+                    decisions.any { it.status != WhisperRouteStatus.INCOMPATIVEL } ->
+                        "Não instalada"
+                    else -> "Incompatível — ${decisions.first().reason.removePrefix("incompatível: ")}"
+                }
+                size.visibility = View.VISIBLE
+                size.text = "Rotas prontas: ${ready.size} de " +
+                    "${decisions.count { it.status != WhisperRouteStatus.INCOMPATIVEL }} compatíveis."
+                progressBar.visibility = View.GONE
+            }
+            root.findViewById<Button>(R.id.item_download).visibility = View.GONE
+            root.findViewById<Button>(R.id.item_delete).visibility = View.GONE
+            root.findViewById<Button>(R.id.item_configure).apply {
+                visibility = View.VISIBLE
+                text = "Rotas"
+                isEnabled = true
+            }
+        }
+    }
+
+    /** Atualização barata do cartão durante o job do Whisper (sem recolher fatos). */
+    private fun updateWhisperCardProgress(packageId: String) {
+        if (!packageId.startsWith("whisper-")) return
+        val root = cardsContainer.findViewWithTag<View>(packageId) ?: return
+        val ops = LocalAsrHost.operations()
+        if (ops.stateOf(packageId) != "INSTALLING") return
+        val progress = ops.workProgress(packageId)
+        val cancelando = ops.cancelled("install:$packageId")
+        root.findViewById<TextView>(R.id.item_status).text =
+            if (cancelando) "Cancelando…" else "Instalando… ${progress?.percent ?: 0}%"
+        root.findViewById<TextView>(R.id.item_size).apply {
+            visibility = View.VISIBLE
+            text = progress?.label ?: "Preparando…"
+        }
+        val percentual = progress?.percent ?: 0
+        val barra = root.findViewById<ProgressBar>(R.id.item_progress)
+        barra.visibility = View.VISIBLE
+        barra.max = 100
+        barra.progress = percentual
     }
 
     // ------------------------------------------------------------------ acoes

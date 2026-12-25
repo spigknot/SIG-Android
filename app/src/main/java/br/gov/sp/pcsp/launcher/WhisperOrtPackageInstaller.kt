@@ -180,6 +180,35 @@ object WhisperOrtPackageInstaller {
         descriptor: List<WhisperOrtModelCatalog.Entry> = WhisperOrtModelCatalog.active,
         withPublication: ((() -> Outcome) -> Outcome) = { it() },
         isCancelled: () -> Boolean = { false },
+    ): Outcome = installCore(staging, root, identity, descriptor, withPublication, isCancelled, publicarAtivo = true)
+
+    /**
+     * INT-4A §3.3 — instala a versão do modelo **sem trocar** o ponteiro
+     * `active` que a página antiga usa. A sessão nova abre por [openVersion]
+     * (identidade), então não depende do ponteiro; a página antiga continua
+     * abrindo o modelo que já estava usando.
+     */
+    fun installPreservandoAtivo(
+        staging: File,
+        root: File,
+        identity: WhisperOrtModelPackage.Identity,
+        descriptor: List<WhisperOrtModelCatalog.Entry> = WhisperOrtModelCatalog.active,
+        isCancelled: () -> Boolean = { false },
+    ): Outcome = installCore(
+        staging, root, identity, descriptor,
+        withPublication = { it() },
+        isCancelled = isCancelled,
+        publicarAtivo = false,
+    )
+
+    private fun installCore(
+        staging: File,
+        root: File,
+        identity: WhisperOrtModelPackage.Identity,
+        descriptor: List<WhisperOrtModelCatalog.Entry>,
+        withPublication: ((() -> Outcome) -> Outcome),
+        isCancelled: () -> Boolean,
+        publicarAtivo: Boolean,
     ): Outcome {
         validateDescriptor(descriptor)?.let { return Outcome.Refused("DESCRITOR", it) }
         if (!staging.isDirectory) return Outcome.Refused("SEM_STAGING", "staging ausente: ${staging.path}")
@@ -233,7 +262,7 @@ object WhisperOrtPackageInstaller {
                 Outcome.Refused("CANCELADO", "cancelado antes de ativar")
             } else {
                 val commit = writeMarkerAtomic(destino, identity, chave, fatos)
-                    ?: publishActive(root, chave)
+                    ?: if (publicarAtivo) publishActive(root, chave) else null
                 if (commit != null) Outcome.Refused("COMMIT", commit)
                 else Outcome.Ready(Validated(identity, chave, destino, fatos))
             }
@@ -461,6 +490,30 @@ object WhisperOrtPackageInstaller {
         val marcador = File(dir, MARKER)
         if (!marcador.isFile) return false
         return true
+    }
+
+    /**
+     * INT-4A §3.4 — chaves das versões instaladas do [identity] em [root],
+     * achadas pelo marcador (o modelo pode ter mais de uma versão). Serve à
+     * remoção: cada chave sai por [removerVersao] (nunca apagando o
+     * compartilhado de outro modelo).
+     */
+    fun versoesDoModelo(root: File, identity: WhisperOrtModelPackage.Identity): List<String> {
+        val dir = File(root, VERSIONS)
+        val filhos = dir.listFiles() ?: return emptyList()
+        return filhos.asSequence()
+            .filter { it.isDirectory && isSafeVersionKey(root, it.name) }
+            .filter { pasta ->
+                val marcador = File(pasta, MARKER)
+                if (!marcador.isFile) return@filter false
+                runCatching {
+                    org.json.JSONObject(marcador.readText(Charsets.UTF_8))
+                        .optJSONObject("identity")?.optString("key") == identity.key
+                }.getOrDefault(false)
+            }
+            .map { it.name }
+            .sorted()
+            .toList()
     }
 
     /** Estado rápido de um pacote já instalado (UI/rotas), sem tocar em [ACTIVE]. */

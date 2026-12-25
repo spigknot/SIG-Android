@@ -61,6 +61,42 @@ object WhisperLocalRouteFacts {
     fun decide(context: Context, model: WhisperLocalModel): List<WhisperRouteDecision> =
         WhisperLocalRoutes.decideAll(model, collect(context, model))
 
+    /**
+     * INT-4A §3 — fatos de pacotes com os **tamanhos reais** que a tela de
+     * rotas mostra (baixar, quanto falta, quanto libera) e que o
+     * orquestrador/plano de remoção recebem. Tudo vem dos catálogos já
+     * existentes; Silero viaja no ZIP dos nativos, por isso seu tamanho é 0.
+     */
+    fun packageFactsWithSizes(
+        context: Context,
+        facts: WhisperRouteFacts,
+    ): Map<String, WhisperPackageFact> {
+        val result = LinkedHashMap<String, WhisperPackageFact>()
+        fun put(id: String, bytes: Long) {
+            result[id] = WhisperPackageFact(
+                state = facts.packageStates[id] ?: WhisperPackageState.AUSENTE,
+                bytes = bytes.coerceAtLeast(0L),
+            )
+        }
+        put(WhisperPackageKind.NATIVE.id, runCatching { NativeDependencyManager.packageSpec()?.downloadBytes ?: 0L }.getOrDefault(0L))
+        put(WhisperPackageKind.SILERO.id, 0L)
+        put(WhisperPackageKind.QAIRT.id, runCatching { QairtDependencyManager.downloadSize() }.getOrDefault(0L))
+        for (item in WhisperLocalModel.entries) {
+            put(ggmlKey(item), item.ggmlBytes)
+            put(ortKey(item), runCatching { WhisperOrtModelCatalog.tamanhoPacoteBytes(item.ortModel) }.getOrDefault(0L))
+            put(npuKey(item), npuBytes(item))
+        }
+        return result
+    }
+
+    private fun npuBytes(model: WhisperLocalModel): Long = runCatching {
+        if (model == WhisperLocalModel.V3TURBO) {
+            WhisperOrtNpuPacote.bytesParaBaixar(qairtInstalado = true, npuInstalado = false)
+        } else {
+            WhisperNpuModelos.planoDeDownload(model.ortModel, qairtInstalado = true, bytesQairt = 0L).totalBytes
+        }
+    }.getOrDefault(0L)
+
     private fun ggmlKey(model: WhisperLocalModel): String =
         "${WhisperPackageKind.GGML.id}:${model.key}"
 
