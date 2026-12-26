@@ -1311,8 +1311,10 @@ object WhisperNativeGateway : WhisperSessionController.NativeGateway {
     override fun faJobBegin(route: String): Boolean = WhisperNative.faJobBegin(route)
 }
 
-/** Singleton de produção usado pela WhisperActivity. Os testes constroem
- * instâncias próprias de [WhisperSessionController] com gateway fake. */
+/** Singleton de produção usado pelo caminho de arquivo/ao vivo do produto
+ * (`WhisperOfflineEngines`/`WhisperProductNative`/`WhisperLiveSessions`) e pela
+ * página do laboratório (`WhisperActivity` em `src/whisperlab`). Os testes
+ * constroem instâncias próprias de [WhisperSessionController] com gateway fake. */
 object WhisperSessions {
     val shared: WhisperSessionController = WhisperSessionController(
         gateway = WhisperNativeGateway,

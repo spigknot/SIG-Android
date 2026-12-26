@@ -198,7 +198,8 @@ class StreamingEmuladoTest {
 
     @Test
     fun layoutTemOBotaoDeAjudaAcessivel() {
-        val root = listOf(File("src/main"), File("app/src/main")).first { it.isDirectory }
+        // INT-5 §5 — página antiga do Whisper mudou para o source set do lab.
+        val root = listOf(File("src/whisperlab"), File("app/src/whisperlab")).first { it.isDirectory }
         val file = File(root, "res/layout/activity_whisper.xml")
         val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file)
         val nodes = doc.getElementsByTagName("TextView")
@@ -222,7 +223,7 @@ class StreamingEmuladoTest {
 
     @Test
     fun botaoAbreODialogoNoPadraoExistente() {
-        val root = listOf(File("src/main"), File("app/src/main")).first { it.isDirectory }
+        val root = listOf(File("src/whisperlab"), File("app/src/whisperlab")).first { it.isDirectory }
         val src = File(root, "java/br/gov/sp/pcsp/launcher/WhisperActivity.kt").readText()
         assertTrue(src.contains("R.id.button_streaming_emulado_help"))
         assertTrue(src.contains("streamingEmuladoHelpButton.setOnClickListener"))

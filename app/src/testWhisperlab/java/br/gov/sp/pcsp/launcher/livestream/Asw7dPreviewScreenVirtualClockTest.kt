@@ -118,7 +118,9 @@ class Asw7dPreviewScreenVirtualClockTest {
     @Test
     fun activityPublicaPorPassadaESoEstiloSemTocarNoModoAntigo() {
         val root = listOf(File("src/main"), File("app/src/main")).first { it.isDirectory }
-        val src = File(root, "java/br/gov/sp/pcsp/launcher/WhisperActivity.kt").readText()
+        // INT-5 §5 — a página antiga do Whisper mudou para o source set do lab.
+        val labRoot = listOf(File("src/whisperlab"), File("app/src/whisperlab")).first { it.isDirectory }
+        val src = File(labRoot, "java/br/gov/sp/pcsp/launcher/WhisperActivity.kt").readText()
         val orch = File(root, "java/br/gov/sp/pcsp/launcher/livestream/PreviewBlockOrchestrator.kt").readText()
         // A publicação da prévia saiu do bloco `outcome.applied` e é chamada pelo
         // seam de orquestração em toda passada (inclusive k_commit=0); a Activity

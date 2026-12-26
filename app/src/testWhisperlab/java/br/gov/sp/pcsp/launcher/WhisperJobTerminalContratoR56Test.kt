@@ -26,7 +26,11 @@ import java.io.File
  */
 class WhisperJobTerminalContratoR56Test {
 
-    private val fonte = File("src/main/java/br/gov/sp/pcsp/launcher/WhisperActivity.kt")
+    // INT-5 §5 — a página antiga do Whisper mudou para o source set do lab.
+    private val fonte = File(
+        listOf(File("src/whisperlab"), File("app/src/whisperlab")).first { it.isDirectory },
+        "java/br/gov/sp/pcsp/launcher/WhisperActivity.kt",
+    )
 
     @Test
     fun `a fonte existe para o teste nao passar em vazio`() {

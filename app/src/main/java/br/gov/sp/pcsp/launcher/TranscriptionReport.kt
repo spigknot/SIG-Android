@@ -7,7 +7,7 @@ import java.util.Locale
 
 /**
  * Utilitarios compartilhados pelos tres fluxos de transcricao
- * (RemoteSttActivity, GraniteActivity e WhisperActivity).
+ * (RemoteSttActivity, GraniteActivity e, no laboratório, WhisperActivity).
  *
  * Tudo aqui e logica pura de formatacao/arquivo: nao toca em UI, rede nem
  * Android. Se um destes helpers precisar de contexto de tela, ele NAO deve

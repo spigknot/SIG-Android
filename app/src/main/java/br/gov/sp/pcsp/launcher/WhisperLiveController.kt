@@ -80,8 +80,8 @@ data class WhisperLivePublishInfo(
 
 /**
  * INT-2 §2.3 — controlador ao vivo do Whisper, extraído de
- * `WhisperActivity.runLiveStreamLabPath` sem `Activity`, `View`, `Toast` nem
- * texto de tela.
+ * `WhisperActivity.runLiveStreamLabPath` (página do laboratório, hoje em
+ * `src/whisperlab`) sem `Activity`, `View`, `Toast` nem texto de tela.
  *
  * A bancada e o produto usam ESTA classe: a bancada injeta a fonte de captura,
  * o relógio monotônico, a leitura térmica, os decodificadores e a porta de fala

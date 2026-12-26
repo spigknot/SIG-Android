@@ -866,9 +866,12 @@ class WhisperJobService : Service() {
     }
 
     private fun buildNotification(status: String): Notification {
-        val openIntent = Intent(this, WhisperActivity::class.java).apply {
-            // Reanexa à MESMA instância quando ela ainda está no topo (nada de
-            // segunda Activity/segunda sessão ao voltar pela notificação).
+        // INT-5 §5 — a página antiga do Whisper foi aposentada no produto: a
+        // notificação do job abre a ferramenta Ocorrência (RemoteSttActivity),
+        // onde o Whisper vive agora. Reanexa à MESMA instância quando ela ainda
+        // está no topo (nada de segunda Activity/segunda sessão ao voltar).
+        val openIntent = Intent(this, RemoteSttActivity::class.java).apply {
+            putExtra(RemoteSttActivity.EXTRA_MODE, RemoteSttActivity.MODE_OCCURRENCE)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         val openFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE

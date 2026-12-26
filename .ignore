@@ -56,6 +56,10 @@ app/src/main/cpp/spirv-headers
 app/src/main/cpp/opencl-headers
 app/src/main/cpp/webrtcvad
 
+# 5b. INT-5 §5 — página antiga do Whisper (laboratório, src/whisperlab): fonte
+#     grande e só de bancada; o produto não a compila nem a indexa.
+app/src/whisperlab/java/br/gov/sp/pcsp/launcher/WhisperActivity.kt
+
 # 6. Artefatos gerados, dependências binárias e caches de ferramentas.
 build/
 .gradle/

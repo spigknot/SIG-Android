@@ -15,7 +15,9 @@ import java.io.File
 class Asw7dLivePathProofTest {
 
     private fun root() = listOf(File("src/main"), File("app/src/main")).first { it.isDirectory }
-    private fun activity() = File(root(), "java/br/gov/sp/pcsp/launcher/WhisperActivity.kt").readText()
+    /** INT-5 §5 — a página antiga do Whisper (e o layout dela) vive no lab. */
+    private fun labRoot() = listOf(File("src/whisperlab"), File("app/src/whisperlab")).first { it.isDirectory }
+    private fun activity() = File(labRoot(), "java/br/gov/sp/pcsp/launcher/WhisperActivity.kt").readText()
     /** INT-2: a orquestração da sessão ao vivo saiu da Activity para o controlador. */
     private fun controller() =
         File(root(), "java/br/gov/sp/pcsp/launcher/WhisperLiveController.kt").readText()

@@ -22,6 +22,13 @@
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
+        <!-- INT-5 §5 — a página antiga do Whisper agora é SÓ DO LABORATÓRIO:
+             o produto não tem a classe (src/whisperlab) nem esta entrada no
+             manifesto. A bancada (WhisperLabActivity) abre a página real. -->
+        <activity
+            android:name=".WhisperActivity"
+            android:screenOrientation="portrait"
+            android:exported="false" />
         <!-- ASW5: a ponte de laboratório (s13/live-ort) precisa ser alcançável
              por `am start`; a produção nunca recebe esta classe/manifesto. -->
         <activity

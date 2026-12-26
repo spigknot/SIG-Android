@@ -72,8 +72,8 @@ class Asw7e2LabGuardTest {
         val root = listOf(File("src/whisperlab"), File("app/src/whisperlab")).first { it.isDirectory }
         val activity = File(root, "java/br/gov/sp/pcsp/launcher/WhisperLabActivity.kt").readText()
         val seams = File(root, "java/br/gov/sp/pcsp/launcher/WhisperLabSeams.kt").readText()
-        val main = listOf(File("src/main/java"), File("app/src/main/java")).first { it.isDirectory }
-        val whisper = File(main, "br/gov/sp/pcsp/launcher/WhisperActivity.kt").readText()
+        // INT-5 §5 — a página antiga do Whisper vive no próprio source set do lab.
+        val whisper = File(root, "java/br/gov/sp/pcsp/launcher/WhisperActivity.kt").readText()
         assertTrue(activity.contains("WhisperLabRunClaim.claim(rootDir, runId)"))
         assertTrue(activity.contains("lab_cenario_repetido"))
         assertTrue(activity.contains("WhisperLabMicAuth.consume(rootDir, runId)"))

@@ -181,10 +181,8 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".WhisperActivity"
-            android:screenOrientation="portrait"
-            android:exported="false" />
+        <!-- INT-5 §5 — a página antiga do Whisper (WhisperActivity) saiu do
+             produto: só existe no flavor de laboratório (src/whisperlab). -->
 
         <!-- R11/D4 — DONO do ciclo de vida do job de transcrição. Mantém o
              processo perceptível (e o CPU ativo) com a tela apagada e publica

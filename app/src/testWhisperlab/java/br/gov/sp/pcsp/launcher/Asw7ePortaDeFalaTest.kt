@@ -355,7 +355,9 @@ class Asw7ePortaDeFalaTest {
     @Test
     fun producaoSoCriaAPortaComOModoLigadoESemVadStream() {
         val root = listOf(File("src/main"), File("app/src/main")).first { it.isDirectory }
-        val activity = File(root, "java/br/gov/sp/pcsp/launcher/WhisperActivity.kt").readText()
+        // INT-5 §5 — a página antiga do Whisper mudou para o source set do lab.
+        val labRoot = listOf(File("src/whisperlab"), File("app/src/whisperlab")).first { it.isDirectory }
+        val activity = File(labRoot, "java/br/gov/sp/pcsp/launcher/WhisperActivity.kt").readText()
         val session = File(root, "java/br/gov/sp/pcsp/launcher/PreviewBlockSession.kt").readText()
         val iIf = activity.indexOf("if (previewBlocksMode && PreviewSpeechRuleSettings.usesBlockGate(previewSpeechRule))")
         val iGate = activity.indexOf("PreviewBlockFilterVadGate(")

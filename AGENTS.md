@@ -35,12 +35,13 @@ Antes de aceitar QUALQUER mudança no hotspot: `.\gradlew.bat :app:testDebugUnit
 `.\gradlew.bat :app:lintDebug` e `.\gradlew.bat :app:assembleDebug`. Uma mudança
 no fluxo assíncrono sem teste novo no `AssemblyAiAsyncFlowTest` não está pronta.
 
-## Hotspot local: Whisper / ORT / NPU (`WhisperActivity.kt`)
+## Hotspot local: Whisper / ORT / NPU (`RemoteSttActivity.kt`)
 
-`WhisperActivity.kt` concentra a transcrição local (CPU/GPU/ORT/NPU). As regras
-testáveis e os recibos correlacionáveis moram em seams puros; a tabela por rota
-(sessão/recibo, contrato/instalação/snapshot/falhas NPU) está em
-[MODULE-MAP.md](MODULE-MAP.md#hotspots-e-detalhe-técnico).
+`RemoteSttActivity` roda o Whisper local (CPU/GPU/ORT/NPU) no produto; rota e
+seletores ficam em `WhisperLocalModelActivity`/`ModelSettingsActivity`. Regras
+testáveis moram em seams puros; tabela por rota em
+[MODULE-MAP.md](MODULE-MAP.md#hotspots-e-detalhe-técnico). A página antiga
+(`WhisperActivity`) é só do laboratório (`src/whisperlab`).
 
 ## Seams puros (regra de negócio fora da Activity)
 

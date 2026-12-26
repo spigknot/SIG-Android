@@ -9,7 +9,8 @@ import java.io.File
 class WhisperGlobalLogRetirementTest {
     @Test
     fun screenHasNoGlobalLogPanelButRetainsTheTerminal() {
-        val root = listOf(File("src/main"), File("app/src/main")).first { it.isDirectory }
+        // INT-5 §5 — a página antiga do Whisper (e o layout dela) vive no lab.
+        val root = listOf(File("src/whisperlab"), File("app/src/whisperlab")).first { it.isDirectory }
         val layout = File(root, "res/layout/activity_whisper.xml").readText()
         assertFalse("the retired global log panel is still inflated", layout.contains("@+id/log_text"))
         assertFalse("the retired global log toggle is still inflated", layout.contains("@+id/log_toggle"))
@@ -18,7 +19,7 @@ class WhisperGlobalLogRetirementTest {
 
     @Test
     fun screenDoesNotReadOrAppendGlobalLog() {
-        val root = listOf(File("src/main"), File("app/src/main")).first { it.isDirectory }
+        val root = listOf(File("src/whisperlab"), File("app/src/whisperlab")).first { it.isDirectory }
         val source = File(root, "java/br/gov/sp/pcsp/launcher/WhisperActivity.kt").readText()
         assertFalse("the activity still reads the retired file", source.contains("readGlobalLog("))
         assertFalse("the activity still writes the retired file", source.contains("appendGlobalLog("))

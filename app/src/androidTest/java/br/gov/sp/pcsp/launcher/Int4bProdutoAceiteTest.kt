@@ -22,6 +22,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -469,16 +470,21 @@ class Int4bProdutoAceiteTest {
         registrar("SELETORES_APOS_REMOVER", labels2.joinToString(" | "))
         finishActivity(settings2)
 
-        // 8) Página antiga do Whisper continua abrindo.
-        val antiga = inst.startActivitySync(
-            Intent(app, WhisperActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-        ) as WhisperActivity
-        act = antiga
-        SystemClock.sleep(1200)
-        assertFalse("página antiga fechou sozinha", antiga.isFinishing || antiga.isDestroyed)
-        registrar("PAGINA_ANTIGA", "abriu")
-        snap("13-pagina-antiga-whisper")
-        finishActivity(antiga)
+        // 8) INT-5 §5 — a página antiga do Whisper foi aposentada: a classe não
+        // existe no APK de produto e abrir a activity falha por não existir.
+        val classeAntiga = runCatching {
+            Class.forName("br.gov.sp.pcsp.launcher.WhisperActivity")
+        }.getOrNull()
+        assertNull("WhisperActivity não pode existir no APK de produto", classeAntiga)
+        val abrirAntiga = runCatching {
+            inst.startActivitySync(
+                Intent()
+                    .setClassName(app.packageName, "br.gov.sp.pcsp.launcher.WhisperActivity")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }
+        assertTrue("abrir a página aposentada tem de falhar: $abrirAntiga", abrirAntiga.isFailure)
+        registrar("PAGINA_ANTIGA", "ausente")
 
         registrar("ROTEIRO", "OK")
         registrar("FIM_MS", System.currentTimeMillis().toString())

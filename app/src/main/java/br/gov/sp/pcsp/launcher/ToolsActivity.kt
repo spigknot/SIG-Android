@@ -30,9 +30,9 @@ class ToolsActivity : AppCompatActivity() {
         findViewById<View>(R.id.button_ffmpeg).setOnClickListener {
             startActivity(Intent(this, FfmpegActivity::class.java))
         }
-        findViewById<View>(R.id.button_whisper).setOnClickListener {
-            startActivity(Intent(this, WhisperActivity::class.java))
-        }
+        // INT-5 §5 — a página antiga do Whisper (WhisperActivity) saiu de
+        // Ferramentas; o Whisper do produto vive nos seletores das Configurações,
+        // nas telas de modelos/rotas e nas ferramentas Transcrição/Ocorrência.
         findViewById<View>(R.id.button_remote_stt).setOnClickListener {
             startActivity(Intent(this, RemoteSttActivity::class.java).putExtra(RemoteSttActivity.EXTRA_MODE, "occurrence"))
         }

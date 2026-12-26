@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- INT-5 §5 — string da pagina antiga do Whisper, agora so no laboratorio. -->
+    <string name="whisper_threads_value">Threads: %1$d</string>
+</resources>

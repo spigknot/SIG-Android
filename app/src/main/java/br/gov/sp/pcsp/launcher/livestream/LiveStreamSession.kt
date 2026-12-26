@@ -37,9 +37,12 @@ fun evidenceDigest(spans: List<Evidence>): String =
  * sequência de janelas (`ws`/`we`/motivo/instante) com o harness de referência.
  *
  * ## Quem usa
- * - Produção (`WhisperActivity`), chave `live_stream_committer_enabled` **ligada**:
- *   esta sessão é o único dono do decode (não há sombra paralela). Desligada, o
- *   pipeline antigo ([LiveTextCommitter] + coordenador) segue intocado.
+ * - Produção (`RemoteSttActivity` via `WhisperLiveSessions`), chave
+ *   `live_stream_committer_enabled` **ligada**: esta sessão é o único dono do
+ *   decode (não há sombra paralela). Desligada, o pipeline antigo
+ *   ([LiveTextCommitter] + coordenador) segue intocado. A página antiga do
+ *   Whisper (`WhisperActivity`), hoje só no laboratório (`src/whisperlab`),
+ *   também usa esta sessão.
  * - Testes JVM e diferencial de ponta a ponta: o mesmo código com decodificador
  *   falso e relógio virtual.
  */

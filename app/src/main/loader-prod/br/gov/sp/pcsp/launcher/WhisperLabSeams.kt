@@ -10,8 +10,11 @@ package br.gov.sp.pcsp.launcher
  * caminho externo para acioná-lo. O APK normal também NÃO contém
  * WhisperLabActivity/PcmInject/WhisperLabDrive (só existem em src/whisperlab).
  *
- * WhisperActivity consulta este objeto em pontos fixos; no build de produto
- * todos os retornos são os defaults "sem instrumentação".
+ * O produto (`SigApplication`, `WhisperJobService`, `WhisperSessionController`,
+ * `LivePcmPipeline`) consulta este objeto em pontos fixos; no build de produto
+ * todos os retornos são os defaults "sem instrumentação". A página antiga do
+ * Whisper (hoje só no laboratório, `src/whisperlab`) usa a implementação de
+ * `src/whisperlab/.../WhisperLabSeams.kt`.
  */
 object WhisperLabSeams {
 

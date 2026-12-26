@@ -5,15 +5,14 @@ package br.gov.sp.pcsp.launcher
  * **"Streaming emulado"** (nome anterior, "Ao vivo como prévia", saiu da
  * interface).
  *
- * A tela que escolhe o modelo de streaming local é a **WhisperActivity**
- * (`button_model` → `showModelMenu`): ela lista os modelos Whisper locais
- * (Tiny, Base, Small, Large V3 Turbo) e a rota (whisper.cpp ou ORT). O seletor
- * de `activity_model_settings.xml` (`stt_stream_selector`, microfone vermelho
- * do RemoteStt) só tem os Nemotron locais e modelos remotos — não lista Whisper
- * local — e a seção de cadência de `LocalAsrModelsActivity` é o perfil de
- * passada da prévia, não o seletor de modelo. A checkbox fica na WhisperActivity,
- * ao lado do seletor do modelo local do microfone vermelho, e aparece quando há
- * um modelo Whisper local selecionado (qualquer um dos quatro, em qualquer rota).
+ * A tela que escolhe o modelo de streaming local é o seletor vermelho de
+ * Configurações (`ModelSettingsActivity`, `stt_stream_selector`): ele lista os
+ * modelos Whisper locais (Tiny, Base, Small, Large V3 Turbo) com rota pronta e
+ * os demais modelos locais/remotos elegíveis. A checkbox "Streaming emulado"
+ * fica ao lado desse seletor (`stt_whisper_emulated`) e aparece quando há um
+ * modelo Whisper local selecionado (qualquer um dos quatro, em qualquer rota).
+ * INT-5 §5: a página antiga (`WhisperActivity`) é só do laboratório
+ * (`src/whisperlab`).
  *
  * Chave em `SharedPreferences("whisper")`, **default true** (ADENDO 01 §2.1):
  * marcado por padrão só **liga o modo** quando a admissão por rota disser
@@ -42,8 +41,8 @@ object WhisperPreviewModeSettings {
 
     /**
      * A checkbox só aparece quando o modelo de streaming selecionado é um
-     * Whisper local (o seletor da WhisperActivity só contém Whisper local; um
-     * rótulo vazio/nulo = nenhum modelo selecionado).
+     * Whisper local (id de catálogo do Whisper; vazio/nulo = nenhum modelo
+     * selecionado).
      */
     fun shouldShow(selectedModelLabel: String?): Boolean = !selectedModelLabel.isNullOrBlank()
 
