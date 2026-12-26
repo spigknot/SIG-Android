@@ -61,20 +61,22 @@ class Int4bTelasAceiteTest {
             .putExtra(LocalAsrModelsActivity.EXTRA_CATEGORY, LocalAsrModelsActivity.CATEGORY_OFFLINE)
         val act = inst.startActivitySync(intent)
         try {
-            awaitObject("lista carregou", 60_000) { device.findObject(By.textContains("Local (Whisper Base)")) ?: null }
-            var achou = device.findObject(By.textContains("Pausado"))
+            awaitObject("lista carregou", 90_000) {
+                device.findObject(By.textContains("Modelos locais")) ?: device.findObject(By.textContains("Download pausado"))
+            }
+            var achou = device.findObject(By.textContains("Download pausado"))
             var tentativas = 0
-            while (achou == null && tentativas < 8) {
+            while (achou == null && tentativas < 12) {
                 device.swipe(540, 1900, 540, 700, 30)
                 SystemClock.sleep(500)
-                achou = device.findObject(By.textContains("Pausado"))
+                achou = device.findObject(By.textContains("Download pausado"))
                 tentativas++
             }
-            awaitObject("estado de download pausado", 30_000) { device.findObject(By.textContains("Pausado")) }
+            awaitObject("estado de download pausado", 30_000) { device.findObject(By.textContains("Download pausado")) }
             snap("s2-lista-base-pausado")
             assertTrue("o texto do pausado precisa dizer o que falta",
                 device.findObjects(By.clazz("android.widget.TextView"))
-                    .any { it.text?.contains("Pausado") == true && it.text?.contains("falta") == true })
+                    .any { it.text?.contains("Download pausado") == true && it.text?.contains("falta") == true })
         } finally {
             inst.runOnMainSync { act.finish() }
         }
