@@ -153,6 +153,7 @@ também é bloqueado.
 | `LocalAsrHardwarePolicy.kt` | Elegibilidade NPU do Qualcomm: arm64-v8a + API 31 + SM8850 + contexto HTP v81 válido; troca sempre exige confirmação. |
 | `LocalAsrRecommendation.kt` | Estimativa sem instalados (espaço/RAM/C/ABI) e comparação medida: empates de 5%, prioridades streaming e aplicação só no canal de origem. |
 | `WhisperThreadSuggestion.kt` | INT-6A §2.2: sugestão global de threads do Whisper em seam puro — só pontos válidos, exclui valor que falhou em qualquer rota medida, a mesma nas tabelas ao vivo/salva e no "Aplicar". |
+| `WhisperJobWiring.kt` | INT-6A §3: encanamento puro do job FGS dos fluxos novos do Whisper — terminal por desfecho (ao vivo/lote) e aceite do cancelamento da notificação com chamada real do trabalho. |
 | `LocalAsrBenchmark.kt` | Benchmark no aparelho: varredura de threads até C+4, velocidade e latência do primeiro texto offline e streaming. |
 | `LocalAsrBenchmarkStore.kt` | Grava e restaura a última rodada concluída de cada modo sem alterar a configuração aplicada. |
 | `AsrPerformanceTable.kt` | Tabela rolável de desempenho por modelo, com destaque das threads recomendadas. INT-5 §2.3: `sectionTitle(title, thirdColumn)` permite "Bloco de 20 s" na seção do Whisper em streaming. |

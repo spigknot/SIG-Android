@@ -93,15 +93,15 @@ class Int5InventarioTest {
     }
 
     @Test
-    fun fluxosNovosNaoUsamOWhisperJobServicePendenciaInt6() {
+    fun fluxosNovosUsamOWhisperJobServiceEmParInt6A() {
         val chamadores = mainKt.walkTopDown().filter { it.isFile && it.extension == "kt" }
             .filter { it.name != "WhisperJobService.kt" }
             .filter { it.readText().contains("WhisperJobService.") }
             .map { it.name }
             .toSet()
         assertEquals(
-            "só a rota antiga (WhisperOrtRoute) usa o serviço; os fluxos novos não (pendência INT-6)",
-            setOf("WhisperOrtRoute.kt"),
+            "a rota antiga (WhisperOrtRoute) e os fluxos novos (RemoteSttActivity, INT-6A §3) usam o serviço",
+            setOf("RemoteSttActivity.kt", "WhisperOrtRoute.kt"),
             chamadores,
         )
         val service = File(mainKt, "WhisperJobService.kt").readText()

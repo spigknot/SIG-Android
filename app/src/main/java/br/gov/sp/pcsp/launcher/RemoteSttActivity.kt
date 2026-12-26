@@ -379,6 +379,11 @@ class RemoteSttActivity : AppCompatActivity() {
     private var pendingWhisperCpuFileRoute: PreviewBlockRoute? = null
     @Volatile private var batchGeneration = 0
     private var batchModelsButton: Button? = null
+    // INT-6A §3 — job de primeiro plano (FGS + wake lock) dos fluxos novos do
+    // Whisper (ao vivo do Whisper na Ocorrência). O token é do alocador comum.
+    @Volatile private var liveJobToken = 0L
+    @Volatile private var liveJobActive = false
+    private var liveJobCancelForwarder: ((Long) -> Boolean)? = null
     @Volatile private var localLiveGeneration = 0
     private val whiteLocalCancel = java.util.concurrent.atomic.AtomicBoolean(false)
     // INT-4 §2.3 — cancelamento do refazer na CPU do microfone vermelho: o
@@ -1496,6 +1501,53 @@ class RemoteSttActivity : AppCompatActivity() {
         else -> 1120
     }
 
+    /**
+     * INT-6A §3 — job observável do ao vivo do Whisper. A admissão é em par:
+     * todo [WhisperJobService.startJobOutcome] aceito tem um
+     * [terminarJobVivoWhisper] no terminal do worker (cancel/erro/fim),
+     * inclusive quando a abertura falha. Recusa não sobe serviço nem registra
+     * encaminhador (nada órfão).
+     */
+    private fun iniciarJobVivoWhisper(status: String): Boolean {
+        val token = WorkerReservation.Tokens.alocar(SystemClock.elapsedRealtime())
+        val admissao = WhisperJobService.startJobOutcome(
+            applicationContext,
+            token,
+            WhisperJobLifecycle.KIND_LIVE,
+            status,
+        )
+        if (admissao == WhisperJobService.StartOutcome.ADMISSAO_RECUSADA) return false
+        val forwarder: (Long) -> Boolean = { gen ->
+            WhisperJobWiring.liveCancel(gen, liveJobToken, liveJobActive) {
+                runOnUiThread {
+                    if (gen == liveJobToken && liveJobActive) {
+                        stopLiveMicTranscription(generateDefinitive = false)
+                    }
+                }
+            }
+        }
+        liveJobToken = token
+        liveJobActive = true
+        liveJobCancelForwarder = forwarder
+        WhisperJobService.registerCancelForwarder(forwarder)
+        // Carregar o modelo e abrir a sessão já é trabalho ativo: o worker
+        // precisa estar declarado para o dono não ser substituído no meio.
+        WhisperJobService.markWorkerStarted(applicationContext, token)
+        Log.i("RemoteSttJob", "live_job_admitido gen=$token")
+        return true
+    }
+
+    private fun terminarJobVivoWhisper(terminal: String) {
+        if (!liveJobActive) return
+        val token = liveJobToken
+        Log.i("RemoteSttJob", "live_job_terminal gen=$token terminal=$terminal")
+        liveJobActive = false
+        liveJobCancelForwarder?.let { WhisperJobService.unregisterCancelForwarder(it) }
+        liveJobCancelForwarder = null
+        liveJobToken = 0L
+        if (token > 0L) WhisperJobService.finishJob(token, terminal)
+    }
+
     private fun startLocalLiveMicTranscription(modelId: String, skipEmulatedWarning: Boolean = false) {
         // INT-3A §2.3 — antes de gravar, quando o Streaming emulado foi pedido
         // mas a rota não o admite, avisa que o streaming direto roda e o texto
@@ -1566,6 +1618,14 @@ class RemoteSttActivity : AppCompatActivity() {
         if (liveFinalizing) {
             status.text = "Aguarde a transcrição definitiva terminar."
             return
+        }
+        // INT-6A §3 — Whisper local no ao vivo: FGS + wake lock antes de
+        // carregar o modelo e gravar. A tela apagada não congela o trabalho.
+        if (LocalAsrCatalog.isWhisper(modelId) && LocalAsrCatalog.runtimeEnabled(packageName)) {
+            if (!iniciarJobVivoWhisper("Carregando modelo local…")) {
+                status.text = "Já há outro trabalho de transcrição em andamento. Espere terminar ou cancele."
+                return
+            }
         }
         releaseRecorder()
         stopMicrophonePreview()
@@ -1724,7 +1784,10 @@ class RemoteSttActivity : AppCompatActivity() {
         if (route == null) {
             val reason = routeError?.ifBlank { null } ?: "Rota do Whisper indisponível: escolha uma rota nos seletores."
             runOnUiThread {
-                if (generation != localLiveGeneration || isFinishing || isDestroyed) return@runOnUiThread
+                if (generation != localLiveGeneration || isFinishing || isDestroyed) {
+                    terminarJobVivoWhisper("CANCELLED")
+                    return@runOnUiThread
+                }
                 localLiveLoading = false
                 liveTranscribing = false
                 activeMicChannel = null
@@ -1733,6 +1796,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 status.text = "Falha ao carregar modelo local: $reason"
                 showWhisperOpenError(reason, modelId)
                 updateProviderOptionVisibility()
+                terminarJobVivoWhisper("ERROR")
             }
             return
         }
@@ -1751,6 +1815,7 @@ class RemoteSttActivity : AppCompatActivity() {
         runOnUiThread {
             if (generation != localLiveGeneration || isFinishing || isDestroyed) {
                 (opened as? WhisperLiveSessions.Open.Ready)?.session?.requestCancel()
+                terminarJobVivoWhisper("CANCELLED")
                 return@runOnUiThread
             }
             localLiveLoading = false
@@ -1763,6 +1828,7 @@ class RemoteSttActivity : AppCompatActivity() {
                     status.text = "Falha ao carregar modelo local: ${opened.reason}"
                     showWhisperOpenError(opened.reason, modelId)
                     updateProviderOptionVisibility()
+                    terminarJobVivoWhisper("ERROR")
                 }
                 is WhisperLiveSessions.Open.Ready -> {
                     val session = opened.session
@@ -1778,6 +1844,11 @@ class RemoteSttActivity : AppCompatActivity() {
                     recordingStartedAt = SystemClock.elapsedRealtime()
                     handler.post(recordingTicker)
                     status.text = "Ouvindo e transcrevendo localmente…"
+                    if (liveJobActive) {
+                        WhisperJobService.updateStatus(
+                            app, liveJobToken, "Ouvindo e transcrevendo localmente…",
+                        )
+                    }
                     liveThread = Thread { runLocalLiveMicLoop(session, generation) }
                         .also { it.start() }
                 }
@@ -1924,7 +1995,15 @@ class RemoteSttActivity : AppCompatActivity() {
                     } else {
                         val outcome = session.cancel()
                         runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            if (isFinishing || isDestroyed) {
+                                // INT-6A §3 — a tela saiu antes do terminal: o job
+                                // não pode ficar órfão. Só termina aqui porque a
+                                // Activity está indo embora (não há sessão nova).
+                                terminarJobVivoWhisper(
+                                    WhisperJobWiring.liveTerminal(localLiveDefinitive, outcome),
+                                )
+                                return@runOnUiThread
+                            }
                             if (localLiveSession === session) {
                                 finalizeLocalLiveWhisper(session, outcome, outcome.text)
                             }
@@ -1935,6 +2014,9 @@ class RemoteSttActivity : AppCompatActivity() {
                         "sessao", t.message ?: t.javaClass.simpleName,
                     )
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) {
+                            terminarJobVivoWhisper("ERROR")
+                        }
                         if (localLiveSession === session) {
                             finalizeLocalLiveWhisper(session, failure, "")
                         }
@@ -2066,6 +2148,7 @@ class RemoteSttActivity : AppCompatActivity() {
         if (localLiveT2Handled) return
         if (localLiveSession !== session) return
         localLiveT2Handled = true
+        terminarJobVivoWhisper(WhisperJobWiring.liveTerminal(localLiveDefinitive, outcome))
         localLiveSession = null
         liveThread = null
         localLiveLoading = false
@@ -6463,11 +6546,34 @@ class RemoteSttActivity : AppCompatActivity() {
         val totalCells = retry?.cells?.values?.sumOf { it.size } ?: (items.size * models.size)
         val reportModels = retry?.results?.models ?: models
 
+        // INT-6A §3 — FGS + wake lock do lote (arquivos na Transcrição).
+        // Admissão aqui, ainda na ação do usuário; terminal no finally do worker.
+        val jobToken = WorkerReservation.Tokens.alocar(SystemClock.elapsedRealtime())
+        val jobAdmissao = WhisperJobService.startJobOutcome(
+            applicationContext,
+            jobToken,
+            WhisperJobLifecycle.KIND_FILE,
+            "Preparando transcrição…",
+        )
+        if (jobAdmissao == WhisperJobService.StartOutcome.ADMISSAO_RECUSADA) {
+            setProcessing(false)
+            status.text = "Já há outro trabalho de transcrição em andamento. Espere terminar ou cancele."
+            return
+        }
+        val cancelForwarder: (Long) -> Boolean = { gen ->
+            WhisperJobWiring.batchCancel(gen, jobToken) { cancelRequested = true }
+        }
+        WhisperJobService.registerCancelForwarder(cancelForwarder)
+        Log.i("RemoteSttJob", "file_job_admitido gen=$jobToken")
+
         Thread {
             var sessionDir: File? = null
+            var jobTerminal = "ERROR"
             val preparedCache = SttBatchRunner.Preparation<Int, PreparedUpload>()
             val localWavCache = SttBatchRunner.Preparation<Int, File>()
             try {
+                WhisperJobService.markWorkerStarted(applicationContext, jobToken)
+                WhisperJobService.updateStatus(applicationContext, jobToken, "Transcrevendo lote…")
                 sessionDir = createSessionDir()
                 val transcriptionDir = File(sessionDir, "Transcricoes").apply { mkdirs() }
                 val tempDir = File(cacheDir, "asr_batch_temp_${System.currentTimeMillis()}")
@@ -6764,7 +6870,9 @@ class RemoteSttActivity : AppCompatActivity() {
                         )
                     }
                 }
+                jobTerminal = WhisperJobWiring.batchTerminal(cancelRequested)
             } catch (error: CancellationException) {
+                jobTerminal = WhisperJobWiring.batchTerminal(cancelRequested = true)
                 val elapsedMs = SystemClock.elapsedRealtime() - startedAt
                 appendTerminal(terminalLines, "CANCELADO: transcrição cancelada pelo usuário")
                 sessionDir?.let {
@@ -6791,6 +6899,10 @@ class RemoteSttActivity : AppCompatActivity() {
                         updateTerminalText(terminalLines)
                     }
                 }
+            } finally {
+                WhisperJobService.unregisterCancelForwarder(cancelForwarder)
+                Log.i("RemoteSttJob", "file_job_terminal gen=$jobToken terminal=$jobTerminal")
+                WhisperJobService.finishJob(jobToken, jobTerminal)
             }
         }.start()
     }
