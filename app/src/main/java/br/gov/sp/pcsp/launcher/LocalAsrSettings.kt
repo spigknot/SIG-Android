@@ -31,6 +31,9 @@ object LocalAsrSettings {
     /** INT-1 §2/§3.5 — "Streaming emulado" (default `true`, decisão do §2). */
     const val KEY_WHISPER_EMULATED = "stt.whisper.emulated"
     const val WHISPER_EMULATED_DEFAULT = true
+    /** INT-5 §4 — versão própria da migração única das preferências antigas do Whisper. */
+    const val KEY_WHISPER_MIGRATION_VERSION = "stt.whisper.migration.version"
+    const val WHISPER_MIGRATION_VERSION = 1
 
     // v2: separação Parakeet CPU/NPU — quem já estava em v1 com o ID legado
     // `local.qualcomm` precisa remigrar para `local.qualcomm-cpu`/`-npu`.
@@ -425,5 +428,52 @@ object LocalAsrSettings {
 
     fun selectWhisperEmulated(value: Boolean) {
         setWhisperEmulated(value)
+    }
+
+    // ---- INT-5 §4 — migração única das preferências antigas do Whisper ----
+
+    /** Versão da migração já gravada (`0` = nunca rodou). */
+    fun whisperMigrationVersion(): Int =
+        preferences().getInt(KEY_WHISPER_MIGRATION_VERSION, 0)
+
+    /** Valor gravado do seletor branco; `null` = nunca escolhido na tela nova. */
+    fun restIdStored(): String? =
+        if (preferences().contains(KEY_REST_ID)) preferences().getString(KEY_REST_ID, null) else null
+
+    /** Valor gravado do seletor vermelho; `null` = nunca escolhido na tela nova. */
+    fun streamIdStored(): String? =
+        if (preferences().contains(KEY_STREAM_ID)) preferences().getString(KEY_STREAM_ID, null) else null
+
+    /**
+     * INT-5 §4 — aplica o plano da migração **uma vez**: grava só o que ainda
+     * falta (rotas, modo emulado e os dois seletores) e marca a versão no mesmo
+     * `apply`. Nunca sobrescreve escolha nova; devolve quantas chaves gravou.
+     * O arquivo antigo `whisper` não é tocado.
+     */
+    fun applyWhisperMigration(plan: WhisperMigrationPlan): Int {
+        val prefs = preferences()
+        val editor = prefs.edit()
+        var writes = 0
+        for ((key, routeId) in plan.routes) {
+            val model = WhisperLocalModel.fromKey(key) ?: continue
+            if (parseWhisperRoute(routeId) == null) continue
+            editor.putString(whisperRouteKey(model), routeId)
+            writes++
+        }
+        plan.emulated?.let {
+            editor.putBoolean(KEY_WHISPER_EMULATED, it)
+            writes++
+        }
+        plan.restId?.let {
+            editor.putString(KEY_REST_ID, it)
+            writes++
+        }
+        plan.streamId?.let {
+            editor.putString(KEY_STREAM_ID, it)
+            writes++
+        }
+        editor.putInt(KEY_WHISPER_MIGRATION_VERSION, WHISPER_MIGRATION_VERSION)
+        editor.apply()
+        return writes
     }
 }

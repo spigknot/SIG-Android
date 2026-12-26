@@ -8,8 +8,10 @@ import java.io.File
 
 /**
  * INT-1 §4.1 — a trava nasceu desligada em produção; a INT-4B §4 a ligou.
- * Guarda que a execução do produto continua sem chamar migração/gravação do
- * Whisper e que a lista base não muda.
+ * INT-5 §4: a migração das preferências antigas do Whisper passou a rodar na
+ * abertura do app, **só** pelo `WhisperPrefsMigrationRunner` (uma vez, com
+ * versão própria); nenhum outro arquivo chama a migração nem grava as chaves
+ * novas do Whisper fora de `LocalAsrSettings`. A lista base não muda.
  */
 class WhisperInt1TravaTest {
 
@@ -21,7 +23,7 @@ class WhisperInt1TravaTest {
         mainDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
 
     @Test
-    fun producaoNaoLigaATravaNemChamaMigracaoOuGravacaoDoWhisper() {
+    fun producaoNaoLigaATravaEMigracaoFicaSoNoRunnerDaAbertura() {
         val catalog = File(mainDir, "LocalAsrCatalog.kt").readText()
         assertTrue(
             "constante única ligada na INT-4B §4",
@@ -38,10 +40,13 @@ class WhisperInt1TravaTest {
                 "${file.name} liga a trava por parâmetro em produção",
                 codigo.any { it.contains("includeWhisper = true") || it.contains("whisperEnabled = true") },
             )
-            if (file.name != "WhisperPrefsMigration.kt") {
+            if (file.name != "WhisperPrefsMigration.kt" && file.name != "WhisperPrefsMigrationRunner.kt") {
                 assertFalse(
-                    "${file.name} chama a migração pura (só INT-5)",
-                    codigo.any { it.contains("WhisperPrefsMigrator.migrate(") },
+                    "${file.name} chama a migração pura fora do runner da abertura (INT-5 §4)",
+                    codigo.any {
+                        it.contains("WhisperPrefsMigrator.migrate(") ||
+                            it.contains("WhisperPrefsMigrator.plan(")
+                    },
                 )
             }
             if (file.name != "LocalAsrSettings.kt") {

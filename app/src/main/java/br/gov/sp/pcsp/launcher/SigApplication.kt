@@ -39,6 +39,9 @@ class SigApplication : Application() {
             )
         }
         Thread {
+            // INT-5 §4 — migração única das preferências antigas do Whisper,
+            // fora da tela e na abertura do app; nunca derruba o app.
+            WhisperPrefsMigrationRunner.runOnAppOpen(applicationContext)
             AppCacheManager.cleanOlderThanOneDay(this)
             PromptTemplateStore.ensureDefaults()
             NameDatabaseStore.ensureDefault(this)

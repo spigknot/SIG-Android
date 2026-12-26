@@ -190,19 +190,26 @@ class WhisperPrefsMigrationTest {
     }
 
     @Test
-    fun migracaoNaoEGravadaNestaRodada() {
-        // A função é pura; a gravação real em SharedPreferences só existe na
-        // INT-5. Aqui nenhum método de LocalAsrSettings chama ensureMigrated do
-        // Whisper nem lê SharedPreferences("whisper").
+    fun migracaoEGravadaNaAberturaPeloRunnerUmaVezComVersaoPropria() {
+        // INT-5 §4: a migração passou a ser gravada pelo runner da abertura do
+        // app, uma vez, com versão própria, sem apagar o arquivo antigo;
+        // LocalAsrSettings continua sem ler o arquivo antigo e o seam puro
+        // continua sem Android.
         val src = listOf(java.io.File("src/main"), java.io.File("app/src/main"))
             .first { it.isDirectory }
-        val settings = java.io.File(src, "java/br/gov/sp/pcsp/launcher/LocalAsrSettings.kt")
-            .readText()
+        val dir = java.io.File(src, "java/br/gov/sp/pcsp/launcher")
+        val settings = java.io.File(dir, "LocalAsrSettings.kt").readText()
         assertFalse(settings.contains("getSharedPreferences(WhisperLegacy.PREFS_NAME"))
-        assertFalse(settings.contains("\"whisper\""))
-        val migration = java.io.File(src, "java/br/gov/sp/pcsp/launcher/WhisperPrefsMigration.kt")
-            .readText()
+        assertFalse("LocalAsrSettings não lê o arquivo antigo whisper", settings.contains("\"whisper\""))
+        val migration = java.io.File(dir, "WhisperPrefsMigration.kt").readText()
         assertFalse("o seam puro não importa Android", migration.contains("import android."))
+        val runner = java.io.File(dir, "WhisperPrefsMigrationRunner.kt").readText()
+        assertTrue("o runner lê o arquivo antigo", runner.contains("getSharedPreferences(WhisperLegacy.PREFS_NAME"))
+        assertFalse("o runner não apaga o arquivo antigo", runner.contains("deleteSharedPreferences"))
+        assertFalse("o runner não escreve no arquivo antigo", runner.contains(".edit()"))
+        assertTrue("versão própria da migração", settings.contains("KEY_WHISPER_MIGRATION_VERSION"))
+        val app = java.io.File(dir, "SigApplication.kt").readText()
+        assertTrue("roda na abertura do app", app.contains("WhisperPrefsMigrationRunner.runOnAppOpen("))
         assertTrue(LocalAsrCatalog.WHISPER_PRODUCT_ENABLED)
     }
 }
