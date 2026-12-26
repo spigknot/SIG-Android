@@ -19,6 +19,9 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** INT-6A §4.3 — serializa o log de eventos do controller na variante de aceite. */
+private val liveEventLogLock = Any()
+
 /**
  * INT-2 §2.2 — fonte de áudio da sessão que a tela alimenta por `offer`.
  *
@@ -668,6 +671,7 @@ object WhisperLiveSessions {
                         beamSize = PRODUTO_BEAM_SIZE,
                         bestOf = PRODUTO_BEST_OF,
                         workDir = app.cacheDir,
+                        threads = threads,
                     )
                 }
                 else -> {
@@ -760,7 +764,22 @@ object WhisperLiveSessions {
                         blockPreviewEnabled = plan.blockPreviewEnabled,
                         blockPreviewOnlyWhenIdle = plan.blockPreviewOnlyWhenIdle,
                         preemptPreviewOnBlockClose = plan.preemptPreviewOnBlockClose,
-                        event = { _, _, _ -> },
+                        // INT-6A §4.3 — na variante de aceite os recibos do
+                        // controlador (T1/T2, conclusão por bloco, terminal)
+                        // viram JSONL no filesDir para a prova de aparelho; no
+                        // produto é no-op (mesmo custo de antes).
+                        event = { name, index, fields ->
+                            if (app.packageName.endsWith(".asracceptance")) {
+                                runCatching {
+                                    synchronized(liveEventLogLock) {
+                                        File(app.filesDir, "int6a-eventos-live.jsonl").appendText(
+                                            "{\"name\":\"$name\",\"index\":$index,\"fields\":$fields}\n",
+                                            Charsets.UTF_8,
+                                        )
+                                    }
+                                }
+                            }
+                        },
                         hooks = hooks,
                         blockReadFailure = { false },
                         shouldCapture = { true },

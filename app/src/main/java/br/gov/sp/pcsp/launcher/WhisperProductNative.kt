@@ -106,6 +106,8 @@ internal class WhisperCppLiveDecoder(
     private val bestOf: Int,
     private val workDir: File,
     private val controller: WhisperSessionController = WhisperProductNative.controller,
+    /** INT-6A §4.3 — threads do seletor (0 = não sobrepor a política nativa). */
+    private val threads: Int = 0,
 ) : WhisperLiveDecoder {
 
     override val windowRoute: String = "cpp"
@@ -152,6 +154,11 @@ internal class WhisperCppLiveDecoder(
         if (cancel()) return LiveChunkResult.Cancelled("cpp cancelado antes do decode")
         val wav = File(workDir, "produto-cpp-${generation}-${System.nanoTime()}.wav")
         val segments = ArrayList<LiveSegmentTime>()
+        // INT-6A §4.3 — o controller só aplica o pedido de threads quando
+        // `threadsForJob` está armado. Sem isto o whisper.cpp ao vivo usava a
+        // política nativa e ignorava o valor aplicado no seletor.
+        val threadsAnteriores = controller.threadsForJob
+        if (threads > 0) controller.threadsForJob = { threads }
         return try {
             WhisperPcm16Wav.write(wav, pcm)
             val cb = object : WhisperNative.Callback {
@@ -193,6 +200,7 @@ internal class WhisperCppLiveDecoder(
         } catch (t: Throwable) {
             LiveChunkResult.Failed("${t.javaClass.simpleName}: ${t.message}")
         } finally {
+            controller.threadsForJob = threadsAnteriores
             runCatching { wav.delete() }
         }
     }

@@ -45,10 +45,10 @@ class Int5CorrecoesTest {
         assertTrue(linhas.single().contains("todas as rotas do Whisper"))
         assertFalse("a linha genérica não pode aparecer junto", linhas.any { it.startsWith("Sugestão:") })
 
-        // Sem número novo no vencedor, a sugestão do Whisper ainda usa o vencedor.
+        // INT-6A §2.2 — sem valor seguro não há sugestão do Whisper; a tabela
+        // não pode cair nas threads do vencedor.
         val semNumero = BenchmarkTableText.suggestionLines(whisperWinner(), null) { it }
-        assertEquals(1, semNumero.size)
-        assertTrue(semNumero.single().contains("Sugestão Whisper: 4 threads"))
+        assertTrue("sem valor seguro não há sugestão: $semNumero", semNumero.isEmpty())
     }
 
     @Test

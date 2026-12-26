@@ -198,6 +198,22 @@ class Int6ACorrecoesTest {
     }
 
     @Test
+    fun r2_tabelaSemSugestaoSeguraNaoMostraThreadsDoVencedor() {
+        val winner = LocalAsrRecommendation.Winner(
+            routeId = WhisperBenchmarkIds.routeKey(WhisperLocalModel.TINY, PreviewBlockRoute.WHISPER_CPP),
+            modelId = WhisperLocalModel.TINY.offlineId,
+            backend = PreviewBlockRoute.WHISPER_CPP.id,
+            threads = 4,
+            label = WhisperLocalModel.TINY.offlineId,
+        )
+        val linhas = BenchmarkTableText.suggestionLines(winner, whisperThreads = null) { it }
+        assertTrue(
+            "sem valor seguro a tabela não pode cair nas threads do vencedor: $linhas",
+            linhas.isEmpty(),
+        )
+    }
+
+    @Test
     fun r2_pontosInvalidosNaoInfluenciamOSugerido() {
         val pontos = listOf(
             offlinePoint(rota(WhisperLocalModel.TINY, PreviewBlockRoute.WHISPER_CPP), "tiny", 8, 9.0, valid = false),

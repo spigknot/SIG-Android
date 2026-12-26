@@ -554,7 +554,7 @@ object WhisperOfflineEngines {
             return Open.Refused("rota ${WhisperLocalRoutes.screenName(route)} de ${model.title}: ${decision.reason}")
         }
         return when (route) {
-            PreviewBlockRoute.WHISPER_CPP -> openCpp(app, model, language, cancelled)
+            PreviewBlockRoute.WHISPER_CPP -> openCpp(app, model, language, cancelled, threads)
             PreviewBlockRoute.ORT_CPU, PreviewBlockRoute.ORT_NPU, PreviewBlockRoute.ORT_HYBRID ->
                 openOrt(app, model, route, language, threads, cancelled)
         }
@@ -565,6 +565,7 @@ object WhisperOfflineEngines {
         model: WhisperLocalModel,
         language: String,
         cancelled: () -> Boolean,
+        threads: Int = 0,
     ): Open {
         val ggml = WhisperLocalRouteFacts.ggmlFile(app, model)
             ?: return Open.Refused("ggml ausente/corrompido para ${model.title}")
@@ -604,6 +605,7 @@ object WhisperOfflineEngines {
                         generation, language, app.cacheDir,
                         controller = WhisperProductNative.controller,
                         speechGate = speechGate,
+                        threads = threads,
                     ),
                 )
             )
@@ -863,6 +865,8 @@ internal class CppOfflineBackend(
     private val language: String,
     private val workDir: File,
     private val controller: WhisperSessionController,
+    /** INT-6A §4.3 — threads do seletor (0 = não sobrepor a política nativa). */
+    private val threads: Int = 0,
     /** Porta de fala (Silero) para os trechos suspeitos; null = falha tratada como fala. */
     private val speechGate: br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechGate? = null,
     /** Injetável nos testes JVM; produção cancela no nativo. */
@@ -880,6 +884,7 @@ internal class CppOfflineBackend(
         "word_timestamps" to false,
         "vad_filter" to false,
         "language" to language,
+        "threads" to threads,
     )
 
     @Volatile
@@ -921,6 +926,12 @@ internal class CppOfflineBackend(
             start()
         }
         return try {
+            // INT-6A §4.3 — o controller só aplica o pedido de threads quando
+            // `threadsForJob` está armado; sem isto o whisper.cpp de arquivo
+            // ignorava o valor aplicado no seletor.
+            val threadsAnteriores = controller.threadsForJob
+            if (threads > 0) controller.threadsForJob = { threads }
+            try {
             controller.transcribeAndStatus(
                 gen,
                 wav.absolutePath,
@@ -932,6 +943,9 @@ internal class CppOfflineBackend(
                 vadModelPath = "",
                 callback = callback,
             )
+            } finally {
+                controller.threadsForJob = threadsAnteriores
+            }
         } finally {
             running.set(false)
             watcher.interrupt()

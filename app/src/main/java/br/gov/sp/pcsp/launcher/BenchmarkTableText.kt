@@ -46,7 +46,9 @@ object BenchmarkTableText {
             lines += winner?.let { "Sugestão: ${titleFor(it.modelId)} · ${it.threads} threads" }
                 ?: NO_VALID_MEASUREMENT
         }
-        val threads = whisperThreads ?: if (winnerIsWhisper) winner?.threads else null
+        // INT-6A §2.2 — sem valor seguro (WhisperThreadSuggestion devolveu
+        // null) não há sugestão: nunca cair nas threads do vencedor.
+        val threads = whisperThreads
         if (threads != null) {
             lines += "Sugestão Whisper: $threads threads — valem para todas as rotas do Whisper."
         }

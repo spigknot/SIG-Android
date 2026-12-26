@@ -21,6 +21,9 @@ class Int6AProtecaoTest {
 
     private fun activitySource(): String =
         File(mainSrc, "java/br/gov/sp/pcsp/launcher/RemoteSttActivity.kt").readText()
+            .lines()
+            .filterNot { it.trimStart().startsWith("//") }
+            .joinToString("\n")
 
     private fun section(source: String, from: String, to: String): String {
         val start = source.indexOf(from)
