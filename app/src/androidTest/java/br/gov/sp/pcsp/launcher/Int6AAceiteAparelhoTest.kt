@@ -375,6 +375,7 @@ class Int6AAceiteAparelhoTest {
         LocalAsrSettings.setBatchIds(listOf(model.offlineId))
         LocalAsrSettings.setBatchSerial(true)
         LocalAsrSettings.selectWhisperRoute(model, route.id)
+        commitSettingsSync()
         registrar("PREPARO_ARQUIVO_LONGO", "${model.key}/${route.id}")
     }
 
@@ -385,7 +386,17 @@ class Int6AAceiteAparelhoTest {
         val route = routeArgOrCpp()
         LocalAsrSettings.setStreamId(model.streamId)
         LocalAsrSettings.selectWhisperRoute(model, route.id)
+        commitSettingsSync()
         registrar("PREPARO_AO_VIVO", "${model.key}/${route.id}")
+    }
+
+    /**
+     * INT-6B — `LocalAsrSettings` grava com `apply()`; a Activity aberta por
+     * shell (outro processo) só lê o que chegou ao disco. O commit síncrono
+     * garante que a preparação esteja persistida antes do teste terminar.
+     */
+    private fun commitSettingsSync() {
+        app.getSharedPreferences("model_api_settings", Context.MODE_PRIVATE).edit().commit()
     }
 
     private fun routeArgOrCpp(): PreviewBlockRoute =
@@ -621,27 +632,41 @@ class Int6AAceiteAparelhoTest {
      */
     @Test(timeout = 7_200_000)
     fun benchmarkRota() {
-        val categoria = texto("categoria", "offline")
+        // INT-6B — o extra de categoria é "OFFLINE"/"STREAMING" (LocalAsrModelCards);
+        // antes o teste mandava "offline"/"streaming" em minúsculas e a tela abria
+        // sempre OFFLINE (o benchmark de streaming nunca rodava de verdade).
+        val categoria = texto("categoria", "offline").lowercase()
+        val categoriaTela = if (categoria == "streaming") {
+            LocalAsrModelCards.CATEGORY_STREAMING
+        } else {
+            LocalAsrModelCards.CATEGORY_OFFLINE
+        }
         val model = modelArg()
         val route = routeArg()
         val routeLabel = WhisperLocalRoutes.screenName(route)
         val key = "${model.key}-${route.id}-$categoria"
-        val act = openModels(categoria)
+        val act = openModels(categoriaTela)
         try {
             abrirSelecaoBenchmark(act)
             val boxes = checkboxes()
             registrar("BENCH_LISTA_${key}", boxes.joinToString(" | ") { it.text.orEmpty() })
             for (cb in boxes) {
                 val label = cb.text.orEmpty()
-                val alvo = label.contains("Whisper ${model.title}", ignoreCase = true) &&
+                // INT-6B — o rótulo da caixa já começa por `model.title`
+                // ("Local (Whisper Tiny) — …"); o antigo "Whisper ${model.title}"
+                // não casava com nada e a seleção nunca ficava só na rota pedida.
+                val alvo = label.contains(model.title, ignoreCase = true) &&
                     label.contains(routeLabel, ignoreCase = true)
-                if (alvo != cb.isChecked) cb.click()
+                if (alvo != cb.isChecked) {
+                    cb.click()
+                    SystemClock.sleep(150)
+                }
             }
             await("só ${model.key}/${route.id} marcado", 30_000) {
                 val bs = checkboxes()
-                bs.any { it.text.orEmpty().contains("Whisper ${model.title}", true) && it.isChecked } &&
+                bs.any { it.text.orEmpty().contains(model.title, true) && it.isChecked } &&
                     bs.filter { it.isChecked }.all {
-                        it.text.orEmpty().contains("Whisper ${model.title}", true) &&
+                        it.text.orEmpty().contains(model.title, true) &&
                             it.text.orEmpty().contains(routeLabel, true)
                     }
             }
