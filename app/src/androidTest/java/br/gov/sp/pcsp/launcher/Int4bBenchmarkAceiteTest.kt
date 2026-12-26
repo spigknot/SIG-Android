@@ -203,6 +203,8 @@ class Int4bBenchmarkAceiteTest {
             act = relido
             openSelection(relido)
             assertTrue("última escolha lembrada", checkbox("CPU (whisper.cpp)").isChecked)
+            // INT-5 §2.2 — "Ver último teste" agora fica na tela, fora do diálogo.
+            clickText("Fechar")
             clickText("Ver último teste")
             waitTable(60_000)
             snap("offline-religado-tabela")

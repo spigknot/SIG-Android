@@ -155,7 +155,8 @@ também é bloqueado.
 | `LocalAsrRecommendation.kt` | Estimativa sem instalados (espaço/RAM/C/ABI) e comparação medida: empates de 5%, prioridades streaming e aplicação só no canal de origem. |
 | `LocalAsrBenchmark.kt` | Benchmark no aparelho: varredura de threads até C+4, velocidade e latência do primeiro texto offline e streaming. |
 | `LocalAsrBenchmarkStore.kt` | Grava e restaura a última rodada concluída de cada modo sem alterar a configuração aplicada. |
-| `AsrPerformanceTable.kt` | Tabela rolável de desempenho por modelo, com destaque das threads recomendadas. |
+| `AsrPerformanceTable.kt` | Tabela rolável de desempenho por modelo, com destaque das threads recomendadas. INT-5 §2.3: `sectionTitle(title, thirdColumn)` permite "Bloco de 20 s" na seção do Whisper em streaming. |
+| `BenchmarkTableText.kt` | INT-5 §2: textos puros da tabela do benchmark — uma sugestão só para o Whisper (vale para todas as rotas) e rótulo da 3ª coluna streaming ("Bloco de 20 s" no Whisper). |
 | `SttControlPolicy.kt` | Canal por microfone (branco/vermelho), painel padrão branco/seguindo o ativo e opções ocultas nos locais sem apagar preferências. |
 | `SttBatchPlan.kt` | Matriz A×M do lote: chave `(runId, entrada, modelo)`, resultados por célula e motivos exatos de problema do relatório. INT-3: `Success(partial, note)` preserva resultado parcial com a marca `[PARCIAL: motivo]` no TXT/HTML, nunca vira completo. |
 | `SttBatchHtml.kt` | HTML do lote idêntico ao Windows (`html_document`/`write_html_report`), com estatísticas no formato `_batch_report_stats`; sem PDF. INT-3: célula parcial mostra texto, marca `[PARCIAL: motivo]` e motivo. |

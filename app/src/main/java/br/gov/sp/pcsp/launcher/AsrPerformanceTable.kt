@@ -23,7 +23,13 @@ internal class AsrPerformanceTable(context: Context, summary: String) : ScrollVi
         setPadding(dp(12), dp(10), dp(12), dp(10))
         addView(rows)
         rows.addView(label(summary, false))
-        rows.addView(label("1º token: tempo até o primeiro texto disponível. A linha verde indica as threads sugeridas para cada modelo.", false))
+        rows.addView(
+            label(
+                "1º token: tempo até o primeiro texto disponível. No Whisper em streaming, a coluna " +
+                    "diz Bloco de 20 s (custo do bloco). A linha verde indica as threads sugeridas para cada modelo.",
+                false,
+            )
+        )
     }
 
     private fun label(value: String, strong: Boolean) = TextView(context).apply {
@@ -38,10 +44,16 @@ internal class AsrPerformanceTable(context: Context, summary: String) : ScrollVi
         sectionTitle(LocalAsrCatalog.titleFor(modelId))
     }
 
-    /** INT-4B §5.3 — seção com título próprio (modelo + rota + data do teste). */
-    fun sectionTitle(title: String) {
+    /**
+     * INT-4B §5.3 — seção com título próprio (modelo + rota + data do teste).
+     *
+     * INT-5 §2.3 — [thirdColumn] troca o rótulo da 3ª coluna: no streaming do
+     * Whisper o valor é o custo do bloco de 20 s ("Bloco de 20 s"); nos demais
+     * modelos continua "1º token".
+     */
+    fun sectionTitle(title: String, thirdColumn: String = BenchmarkTableText.FIRST_TOKEN_COLUMN) {
         rows.addView(label(title, true))
-        line("Threads", "Velocidade", "1º token", header = true)
+        line("Threads", "Velocidade", thirdColumn, header = true)
     }
 
     /** Aviso da seção (ex.: resultado incompleto por limite de tempo/térmica). */

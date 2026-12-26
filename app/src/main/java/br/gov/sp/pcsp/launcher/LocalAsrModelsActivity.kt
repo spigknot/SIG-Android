@@ -44,6 +44,8 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     /** ASW4 — seção de perfil de cadência (texto de ajuda e botão seletor). */
     private lateinit var cadenceHelp: TextView
     private lateinit var cadenceButton: Button
+    /** INT-5 §2.2 — "Ver último teste" fica na tela (não só no diálogo), quando há resultado salvo. */
+    private lateinit var lastTestButton: Button
     private lateinit var manifest: LocalAsrManifest.Manifest
     private var category: String = CATEGORY_OFFLINE
     private val refreshGeneration = AtomicLong(0)
@@ -75,6 +77,27 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             styleModelButton()
             isEnabled = false
             setOnClickListener { showRecommendation() }
+        }
+        // INT-5 §2.2 — o botão sempre que há resultado salvo da categoria; antes
+        // só existia dentro do diálogo de seleção do benchmark.
+        lastTestButton = findViewById<Button>(R.id.models_last_test).apply {
+            styleModelButton()
+            setOnClickListener { if (!showSavedBenchmark()) updateLastTestButton() }
+        }
+        updateLastTestButton()
+    }
+
+    /** INT-5 §2.2 — visibilidade do "Ver último teste" pelo resultado salvo da categoria. */
+    private fun updateLastTestButton() {
+        lastTestButton.visibility = if (hasSavedBenchmark()) View.VISIBLE else View.GONE
+    }
+
+    private fun hasSavedBenchmark(): Boolean {
+        val store = runCatching { LocalAsrHost.benchmarkStore(applicationContext) }.getOrNull() ?: return false
+        return if (category == CATEGORY_STREAMING) {
+            store.loadStreaming() != null
+        } else {
+            store.loadOffline() != null
         }
     }
 
@@ -193,6 +216,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                                 is LocalAsrBenchmark.StreamingRun -> showStreamingBenchmarkResult(result)
                                 is String -> statusText.text = result
                             }
+                            updateLastTestButton()
                         }
                     }
                     key == "benchmark-progress:benchmark:$category" -> {
@@ -233,6 +257,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshCards()
+        updateLastTestButton()
     }
 
     // ------------------------------------------------------------------ cards
@@ -1028,18 +1053,9 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             setTextColor(0xFFA6F3FF.toInt())
             setPadding(0, dp(8), 0, 0)
         }
-        val store = runCatching { LocalAsrHost.benchmarkStore(applicationContext) }.getOrNull()
-        val hasSaved = if (category == CATEGORY_STREAMING) store?.loadStreaming() != null else store?.loadOffline() != null
-        if (hasSaved) {
-            box.addView(Button(this).apply {
-                text = "Ver último teste"
-                styleModelButton()
-                setOnClickListener {
-                    selectionDialog?.dismiss()
-                    showSavedBenchmark()
-                }
-            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        }
+        // INT-5 §2.2 — "Ver último teste" deixou de ficar só dentro do diálogo:
+        // o botão da tela (models_last_test) aparece sempre que há resultado
+        // salvo da categoria, sem precisar abrir o diálogo de seleção.
         box.addView(TextView(this).apply {
             text = "Escolha o que testar nesta categoria:"
             textSize = 13f
@@ -1103,11 +1119,9 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             dialog.dismiss()
             ensureBenchmarkThenRun(items, selected.toSet())
         }
-        selectionDialog = dialog
         refresh()
         dialog.show()
     }
-    private var selectionDialog: AlertDialog? = null
 
     private fun showSavedBenchmark(): Boolean {
         val app = applicationContext
@@ -1654,13 +1668,13 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     ) {
         val summary = buildString {
             if (savedAtMs != null) appendLine("Medido em ${fmtSavedAt(savedAtMs)}")
-            if (winner != null) {
-                append("Sugestão: ${LocalAsrCatalog.titleFor(winner.modelId)} · ${winner.threads} threads")
-            } else append("Nenhuma medição válida para recomendar.")
+            // INT-5 §2.1 — uma sugestão só para o Whisper (vale para todas as rotas);
+            // a regra mora no seam puro BenchmarkTableText.
+            append(
+                BenchmarkTableText.suggestionLines(winner, whisperThreads) { LocalAsrCatalog.titleFor(it) }
+                    .joinToString("\n")
+            )
             if (delayed) append("\nTodos os modelos apresentaram atraso.")
-            if (whisperThreads != null) {
-                append("\nSugestão Whisper: $whisperThreads threads — valem para todas as rotas do Whisper.")
-            }
             if (incomplete.isNotEmpty()) {
                 append("\nIncompleto: ")
                 append(incomplete.values.filter { it.isNotBlank() }.distinct().joinToString("; "))
@@ -1825,7 +1839,11 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             incomplete = incomplete,
         ) {
             for ((routeId, measurements) in points.groupBy { it.routeId }) {
-                sectionTitle(sectionTitleFor(routeId, dateOrNull(routeId)))
+                // INT-5 §2.3 — no Whisper a 3ª coluna é o custo do bloco de 20 s.
+                sectionTitle(
+                    sectionTitleFor(routeId, dateOrNull(routeId)),
+                    thirdColumn = BenchmarkTableText.streamingThirdColumn(routeId),
+                )
                 incomplete[routeId]?.takeIf { it.isNotBlank() }?.let { note(it) }
                 for (p in measurements) {
                     point(p.threads, p.speed, p.firstTextMs, best[routeId] == p,

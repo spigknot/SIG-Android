@@ -8,7 +8,11 @@
                 <ImageButton android:id="@+id/btnBack" android:layout_width="48dp" android:layout_height="48dp" android:background="?attr/selectableItemBackgroundBorderless" android:contentDescription="Voltar" android:src="@drawable/ic_arrow_back" app:tint="#FFFFFFFF" />
                 <TextView android:id="@+id/models_title" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:gravity="center" android:text="Modelos locais" android:textColor="#FFFFFFFF" android:textSize="18sp" android:textStyle="bold" />
             </LinearLayout>
-            <Button android:id="@+id/models_recommend" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Benchmark" android:textAllCaps="false" />
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
+                <Button android:id="@+id/models_recommend" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Benchmark" android:textAllCaps="false" />
+                <!-- INT-5 §2.2 — sempre que há resultado salvo da categoria; escondido sem resultado. -->
+                <Button android:id="@+id/models_last_test" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginStart="8dp" android:text="Ver último teste" android:textAllCaps="false" android:visibility="gone" />
+            </LinearLayout>
             <TextView android:id="@+id/models_status" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:textColor="#FFB0BEC5" android:text="Carregando…" />
             <TextView android:id="@+id/models_cadence_title" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp" android:text="Perfil de cadência — ao vivo" android:textColor="#FFFFFFFF" android:textSize="16sp" android:textStyle="bold" />
             <TextView android:id="@+id/models_cadence_help" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:textColor="#FFB0BEC5" android:textSize="13sp" />
