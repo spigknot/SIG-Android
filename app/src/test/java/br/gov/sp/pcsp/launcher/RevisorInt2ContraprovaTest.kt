@@ -115,7 +115,12 @@ class RevisorInt2ContraprovaTest {
         val blocos = b.ctl().blocks!!.track.blocks
         println("A geometria=" + blocos.map { "${it.index}[${it.wsSample / 16000.0}-${it.weSample / 16000.0}]${it.state}:${it.error}" })
         println("A conclusao=$rotas"); println("A T2=${b.sink.t2()} terminal=${b.ctl().t2?.terminal}")
-        val perdido = blocos.filter { it.state.name != "SUCCESS" }
+        // INT-6B §2 — bloco que o segmentador marcou sem fala (a cauda de 20 ms
+        // depois da última fala) resolve como NO_SPEECH sem decodificar e não é
+        // trecho perdido; o que não pode sumir é o bloco com fala.
+        val perdido = blocos.filter {
+            it.state.name != "SUCCESS" && it.state.name != "NO_SPEECH"
+        }
         for (p in perdido) assertNotNull("o WAV da sessao tem o audio do bloco ${p.index}", b.ctl().blocks!!.readSessionAudioPcm(p.wsSample, p.weSample))
         b.s.close()
         assertTrue("blocos perdidos no texto final: ${perdido.map { it.index to it.error }}", perdido.isEmpty())

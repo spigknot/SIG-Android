@@ -299,8 +299,8 @@ class WhisperLiveSessionTest {
             val blocks = b.controller().blocks!!.track.blocks
             val decodificados = decoder.blockCalls.get()
             assertEquals(
-                "cada bloco fechado decodifica uma única vez (sem fatia de 2 s)",
-                blocks.count { it.wsSample < it.weSample }, decodificados,
+                "cada bloco fechado com fala decodifica uma única vez (sem fatia de 2 s)",
+                blocks.count { it.state.name == "SUCCESS" }, decodificados,
             )
             val finalText = b.controller().finalText
             assertTrue("texto final tem bloco: $finalText", finalText.contains("b0"))

@@ -43,6 +43,9 @@ import java.util.concurrent.PriorityBlockingQueue
  * como fala e vai para o recibo. No Parar, a porta do último bloco roda em
  * paralelo com o decode da cauda ([awaitGateOutcome]) e o texto só entra se a
  * porta aprovar ou falhar.
+ * INT-6B §2: o bloco que o segmentador já marcou sem fala (`hasSpeech=false`,
+ * inclusive a cauda e as partes do plano do Parar) vira `NO_SPEECH` direto,
+ * sem motor e sem entrar na porta do Silero.
  *
  * A regra pedida é a regra efetiva: **não existe fallback** para limiar
  * relativo. Detector ausente ao iniciar ⇒ a admissão do modo fica indisponível
@@ -289,7 +292,9 @@ class PreviewBlockSession(
             val closed = segmenter.feed(bytes, 0, length)
             for (b in closed) {
                 val rec = track.addClosed(b)
-                registerGateForBlock(rec.index, b.wsSample, b.weSample)
+                // INT-6B §2 — bloco que o segmentador já marcou sem fala vira
+                // NO_SPEECH sem chamar o motor nem a porta do Silero.
+                if (b.hasSpeech) registerGateForBlock(rec.index, b.wsSample, b.weSample)
             }
             // Só um bloco com fala vai ao motor; bloco sem fala fecha NO_SPEECH
             // direto e não justifica interromper a prévia.
@@ -523,7 +528,6 @@ class PreviewBlockSession(
             )
             track.markStopTailStart(track.blocks.size)
             val rec = track.addClosed(open)
-            registerGateForBlock(rec.index, open.wsSample, open.weSample, openKey)
             lastStopPlan = plan
             return@synchronized plan
         }
@@ -545,13 +549,18 @@ class PreviewBlockSession(
         for (p in plan.parts) {
             val ends = p.weSample == plan.openWeSample
             val close = if (ends) PreviewBlockClose.STOP else PreviewBlockClose.SPLIT
-            val w = PreviewBlockWindow(track.blocks.size, p.wsSample, p.weSample, close, hasSpeech = true)
-            val rec = if (p.decode) {
+            // INT-6B §2 — cada parte do plano do Parar herda a marca de fala do
+            // segmentador: a cauda sem fala não é decodificada nem espera a porta.
+            val speech = segmenter.hasSpeechIn(p.wsSample, p.weSample)
+            val w = PreviewBlockWindow(track.blocks.size, p.wsSample, p.weSample, close, hasSpeech = speech)
+            val rec = if (!speech) {
+                track.addClosed(w)
+            } else if (p.decode) {
                 track.addClosed(w)
             } else {
                 track.addDeferred(w, "PARCIAL: orçamento do Parar (2,5 s) esgotado")
             }
-            registerGateForBlock(rec.index, openWs, openWe, openKey)
+            if (speech) registerGateForBlock(rec.index, openWs, openWe, openKey)
         }
     }
 
@@ -563,7 +572,7 @@ class PreviewBlockSession(
         val closed = segmenter.finish(endSample, PreviewBlockClose.EOF)
         for (b in closed) {
             val rec = track.addClosed(b)
-            registerGateForBlock(rec.index, b.wsSample, b.weSample)
+            if (b.hasSpeech) registerGateForBlock(rec.index, b.wsSample, b.weSample)
         }
         closed
     }

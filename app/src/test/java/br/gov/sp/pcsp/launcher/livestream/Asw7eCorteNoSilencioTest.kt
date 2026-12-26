@@ -150,13 +150,14 @@ class Asw7eCorteNoSilencioTest {
     }
 
     @Test
-    fun silencioDigitalViraBlocoCandidatoParaAPorta() {
-        // A regra efetiva não pré-descarta: hasSpeech=true e a porta diz NoSpeech.
+    fun silencioDigitalJaNasceSemFalaNoSegmentador() {
+        // INT-6B §2 — bloco só de quadros quietos já nasce sem fala: no app ele
+        // vira NO_SPEECH sem decodificar e sem esperar a porta do Silero.
         val bytes = frames(200 to 0)
         val s = newRule()
         val blocks = s.feed(bytes) + s.finish()
         assertEquals(1, blocks.size)
-        assertTrue("candidato à porta", blocks[0].hasSpeech)
+        assertFalse("sem nenhum quadro-de-fala não há candidato à porta", blocks[0].hasSpeech)
         assertEquals(PreviewBlockClose.EOF, blocks[0].close)
     }
 

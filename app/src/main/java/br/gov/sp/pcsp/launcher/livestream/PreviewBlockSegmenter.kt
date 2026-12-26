@@ -25,8 +25,11 @@ import kotlin.math.min
  *   (300 ms) pelo mesmo estado de energia e corta no início dela; sem essa
  *   corrida, usa o quadro de menor energia dos últimos 2 s (empate: o mais
  *   antigo). Partição contígua e contexto 0;
- * - `hasSpeech` é sempre `true`: a porta Silero por bloco
- *   (`PreviewBlockSpeechGate`) é quem decide `NO_SPEECH` sem decodificar.
+ * - INT-6B §2 — `hasSpeech` da regra efetiva é `hasSpeechIn(ws, we)`: o bloco
+ *   com pelo menos um quadro-de-fala continua candidato à porta Silero por
+ *   bloco (`PreviewBlockSpeechGate`), que decide `NO_SPEECH` sem decodificar;
+ *   o bloco sem nenhum quadro-de-fala já nasce `NO_SPEECH` sem chamar o motor
+ *   e sem esperar a porta (inclusive a cauda do Parar).
  *
  * A regra [PreviewBlockSpeechRule.ASW7A2_LEGACY] é o controle das 36
  * geometrias da ASW6A/C20-X0 (limiar `min(p10+3, −48)`, pausa 400 ms, teto no
@@ -355,7 +358,7 @@ class PreviewBlockSegmenter(
     /**
      * ASW7A2 §2.1 — o bloco `[ws, we)` tem fala? Só quadros completos dentro
      * do bloco contam; exige ≥ [SPEECH_RUN_FRAMES] quadros-de-fala contíguos.
-     * (Usado pelo controle ASW7A2_LEGACY; a regra efetiva decide na porta.)
+     * (Usado pelo controle ASW7A2_LEGACY; a regra efetiva usa [hasSpeechIn].)
      */
     internal fun blockHasSpeech(ws: Long, we: Long): Boolean {
         val limitWe = minOf(we, frameCount * frameSamples.toLong())
@@ -376,6 +379,17 @@ class PreviewBlockSegmenter(
         }
         return false
     }
+
+    /**
+     * INT-6B §2 — o bloco `[ws, we)` já tem fala pelo próprio segmentador?
+     * Regra efetiva: pelo menos um quadro-de-fala (por
+     * [speechFramesIn]) — bloco só de quadros quietos nasce sem fala. Controle
+     * ASW7A2_LEGACY mantém [blockHasSpeech] (corrida de 12 quadros) das 36
+     * geometrias.
+     */
+    fun hasSpeechIn(ws: Long, we: Long): Boolean =
+        if (rule == PreviewBlockSpeechRule.ASW7A2_LEGACY) blockHasSpeech(ws, we)
+        else speechFramesIn(ws, we) > 0
 
     /** Quadro-de-fala já decidido para o quadro `k` (para prova/telemetria). */
     fun isSpeechFrame(k: Long): Boolean =
@@ -402,12 +416,11 @@ class PreviewBlockSegmenter(
 
     private fun emit(ws: Long, we: Long, kind: PreviewBlockClose, hasSpeech: Boolean? = null) {
         if (we <= ws) return
-        // ASW7E §2.1 — na regra efetiva cada bloco fechado vai à porta Silero;
-        // o segmentador não pré-descarta fala/ruído por energia.
+        // INT-6B §2 — o segmentador já marca `hasSpeech` (regra efetiva: presença
+        // de quadro-de-fala); bloco sem fala não vai ao motor nem à porta Silero.
         val speech = when {
             hasSpeech != null -> hasSpeech
-            rule == PreviewBlockSpeechRule.ASW7A2_LEGACY -> blockHasSpeech(ws, we)
-            else -> true
+            else -> hasSpeechIn(ws, we)
         }
         closed.add(PreviewBlockWindow(nextIndex++, ws, we, kind, hasSpeech = speech))
     }
