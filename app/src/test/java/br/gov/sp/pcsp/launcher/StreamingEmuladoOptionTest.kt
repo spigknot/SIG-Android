@@ -21,6 +21,7 @@ class StreamingEmuladoOptionTest {
             selectedModelId = LocalAsrCatalog.WHISPER_TINY_STREAM_ID,
             route = PreviewBlockRoute.ORT_NPU,
             storedPreference = null,
+            whisperEnabled = false,
         )
         assertFalse(state.visivel)
         assertFalse(state.habilitada)

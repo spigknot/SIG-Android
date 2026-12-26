@@ -31,12 +31,13 @@ class Int3ProductPolicyTest {
     }
 
     @Test
-    fun travaDeProducaoContinuaDesligadaEApenasAceiteLiga() {
-        assertFalse(LocalAsrCatalog.WHISPER_PRODUCT_ENABLED)
-        assertFalse(LocalAsrCatalog.runtimeEnabled("br.gov.sp.pcsp.launcher"))
+    fun travaDeProducaoLigadaEEAceiteTambemLiga() {
+        assertTrue(LocalAsrCatalog.WHISPER_PRODUCT_ENABLED)
+        assertTrue(LocalAsrCatalog.runtimeEnabled("br.gov.sp.pcsp.launcher"))
         assertTrue(LocalAsrCatalog.runtimeEnabled("br.gov.sp.pcsp.launcher.asracceptance"))
         assertTrue(LocalAsrCatalog.runtimeEnabled("br.gov.sp.pcsp.launcher", override = true))
-        // Com a trava desligada nada do Whisper aparece nos seletores/listas.
+        // O parâmetro false continua escondendo o Whisper nos seletores/listas
+        // (é o que telas usam quando não querem oferecer uma rota ainda pronta).
         val f = facts(WhisperLocalModel.TINY to PreviewBlockRoute.ORT_CPU)
         assertTrue(WhisperSelectorPolicy.selectorIds(WhisperSelectorPolicy.SelectorKind.OFFLINE, f, false).isEmpty())
         assertTrue(WhisperSelectorPolicy.selectorIds(WhisperSelectorPolicy.SelectorKind.STREAM, f, false).isEmpty())
@@ -169,7 +170,10 @@ class Int3ProductPolicyTest {
 
     @Test
     fun refusalForRespeitaATrava() {
-        assertNotNull(LocalAsrEngines.refusalFor(LocalAsrCatalog.WHISPER_TINY_ID))
+        // Trava ligada na INT-4B §4: o produto aceita o Whisper; o parâmetro
+        // false continua recusando (é a política que a tela usa para esconder).
+        assertNull(LocalAsrEngines.refusalFor(LocalAsrCatalog.WHISPER_TINY_ID))
+        assertNotNull(LocalAsrEngines.refusalFor(LocalAsrCatalog.WHISPER_TINY_ID, whisperEnabled = false))
         assertNull(LocalAsrEngines.refusalFor(LocalAsrCatalog.WHISPER_TINY_ID, whisperEnabled = true))
         assertNull(LocalAsrEngines.refusalFor(LocalAsrCatalog.TAGARELA_ID, whisperEnabled = true))
     }

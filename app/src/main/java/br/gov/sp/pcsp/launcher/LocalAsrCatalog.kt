@@ -7,10 +7,10 @@ package br.gov.sp.pcsp.launcher
  *
  * INT-1 (§3.1/§3.2): os 8 IDs do Whisper local entram pela lista parametrizada
  * (`offlineIds`/`onlineIds` e os `*Descriptors`), sempre atrás da **única**
- * trava de liberação do produto, [WHISPER_PRODUCT_ENABLED], hoje `false`.
- * Com ela desligada, `OFFLINE_IDS`/`ONLINE_IDS` e as listas das telas são as
- * mesmas do commit base; só os testes ligam a trava, por parâmetro. A INT-3
- * decide quando ligar.
+ * trava de liberação do produto, [WHISPER_PRODUCT_ENABLED], ligada pela
+ * INT-4B §4. `OFFLINE_IDS`/`ONLINE_IDS` continuam sendo a matriz base; os 8
+ * IDs do Whisper entram por lista parametrizada (a tela ainda só mostra os que
+ * têm rota instalada).
  *
  * Falha fechada: um `local.*` desconhecido nunca vira `API`, `SERVER` nem
  * backend `nemotron` — vira [Kind.UNKNOWN_LOCAL] e backend `unknown-local`.
@@ -35,12 +35,11 @@ object LocalAsrCatalog {
     /**
      * INT-1 §3.1 — **única** trava de liberação do Whisper no produto.
      *
-     * Desligada nesta rodada: nada do Whisper aparece nas telas de Ocorrência,
-     * Transcrição, Configurações e Modelos locais. Só os testes ligam a trava,
-     * passando `incluirWhisper = true` (ou o parâmetro equivalente). A INT-3
-     * decide quando ligar.
+     * Ligada na INT-4B §4: a matriz de seletores passa a incluir os 8 IDs do
+     * Whisper (as telas só exibem os que têm rota pronta); a tela de modelos
+     * oferece os quatro. Os testes ainda podem forçar a trava por parâmetro.
      */
-    const val WHISPER_PRODUCT_ENABLED: Boolean = false
+    const val WHISPER_PRODUCT_ENABLED: Boolean = true
 
     /** ID legado pré-separação (backend em [LocalAsrSettings.qualcommBackend]); só migração. */
     const val QUALCOMM_ID = "local.qualcomm"
@@ -104,10 +103,8 @@ object LocalAsrCatalog {
     /**
      * INT-3 §3.1 — trava de produto em TEMPO DE EXECUÇÃO.
      *
-     * No app normal continua desligada: só a variante de aceite
-     * (`applicationId` com sufixo `.asracceptance`) liga o Whisper, e os testes
-     * podem forçar `override`. A constante [WHISPER_PRODUCT_ENABLED] segue
-     * `false` (o apk de produção não muda de comportamento).
+     * Com a constante ligada na INT-4B §4, o app de produção e a variante de
+     * aceite ficam ligados; os testes podem forçar `override` nos dois sentidos.
      */
     fun runtimeEnabled(packageName: String? = null, override: Boolean? = null): Boolean =
         override ?: runtimeEnabledFrom(packageName, WHISPER_PRODUCT_ENABLED)
@@ -115,7 +112,7 @@ object LocalAsrCatalog {
     /**
      * INT-3A §3.6 — núcleo testável da trava: a constante
      * [WHISPER_PRODUCT_ENABLED] **ou** a variante de aceite ligam o Whisper.
-     * A constante continua `false`; ligar a trava na INT-4 passa a ter efeito.
+     * A constante está `true` desde a INT-4B §4.
      */
     internal fun runtimeEnabledFrom(packageName: String?, productEnabled: Boolean): Boolean =
         productEnabled || packageName?.endsWith(".asracceptance") == true

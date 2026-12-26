@@ -17,17 +17,25 @@ class WhisperLocalCatalogTest {
         LocalAsrCatalog.WHISPER_ALL_IDS).toSet()
 
     @Test
-    fun travaDesligadaEhFixaEListasSaoAsDaBase() {
-        assertFalse("a trava do produto está desligada nesta rodada", LocalAsrCatalog.WHISPER_PRODUCT_ENABLED)
+    fun travaLigadaNoProdutoEBaseContinuaSemWhisper() {
+        assertTrue("a trava do produto está ligada desde a INT-4B §4", LocalAsrCatalog.WHISPER_PRODUCT_ENABLED)
 
-        // Lista de IDs: idêntica à matriz base (sem Whisper).
-        assertEquals(LocalAsrCatalog.OFFLINE_IDS, LocalAsrCatalog.offlineIds())
-        assertEquals(LocalAsrCatalog.ONLINE_IDS, LocalAsrCatalog.onlineIds())
+        // Lista padrão (trava ligada): base + os 4 IDs do Whisper; a lista base
+        // OFFLINE_IDS/ONLINE_IDS continua sem Whisper.
+        assertEquals(
+            LocalAsrCatalog.OFFLINE_IDS + LocalAsrCatalog.WHISPER_OFFLINE_IDS,
+            LocalAsrCatalog.offlineIds(),
+        )
+        assertEquals(
+            LocalAsrCatalog.ONLINE_IDS + LocalAsrCatalog.WHISPER_ONLINE_IDS,
+            LocalAsrCatalog.onlineIds(),
+        )
         assertTrue(LocalAsrCatalog.offlineIds(false).none { it in LocalAsrCatalog.WHISPER_ALL_IDS })
         assertTrue(LocalAsrCatalog.onlineIds(false).none { it in LocalAsrCatalog.WHISPER_ALL_IDS })
 
-        // Descrições completas (IDs, títulos, ordem) da matriz base.
-        val offline = LocalAsrCatalog.offlineDescriptors(allIds)
+        // Descrições completas (IDs, títulos, ordem) da matriz base, pedindo
+        // explicitamente a lista sem Whisper.
+        val offline = LocalAsrCatalog.offlineDescriptors(allIds, includeWhisper = false)
         assertEquals(
             listOf(
                 "local.qualcomm-cpu", "local.qualcomm-npu", "local.tagarela",
@@ -46,7 +54,7 @@ class WhisperLocalCatalogTest {
         assertTrue(offline.all { it.purpose == LocalAsrCatalog.Purpose.FILES })
         assertTrue(offline.all { it.kind == LocalAsrCatalog.Kind.DEVICE_OFFLINE })
 
-        val online = LocalAsrCatalog.onlineDescriptors(allIds)
+        val online = LocalAsrCatalog.onlineDescriptors(allIds, includeWhisper = false)
         assertEquals(
             listOf("local.n320", "local.n560", "local.n1120"),
             online.map { it.id },
@@ -162,8 +170,12 @@ class WhisperLocalCatalogTest {
 
     @Test
     fun modelosLocaisDaTravaTemQuatroCartoesPorCategoriaSemRotaNoItem() {
-        val baseOffline = LocalAsrModelCards.forCategory(LocalAsrModelCards.CATEGORY_OFFLINE)
-        val baseStreaming = LocalAsrModelCards.forCategory(LocalAsrModelCards.CATEGORY_STREAMING)
+        val baseOffline = LocalAsrModelCards.forCategory(
+            LocalAsrModelCards.CATEGORY_OFFLINE, includeWhisper = false,
+        )
+        val baseStreaming = LocalAsrModelCards.forCategory(
+            LocalAsrModelCards.CATEGORY_STREAMING, includeWhisper = false,
+        )
         assertEquals(4, baseOffline.size)
         assertEquals(3, baseStreaming.size)
         assertTrue((baseOffline + baseStreaming).none { it.backend == "whisper" })

@@ -56,16 +56,21 @@ class WhisperInt1MutantesTest {
     }
 
     @Test
-    fun whisperVisivelComATravaDesligadaEhDetectado() {
+    fun whisperVisivelComATravaLigadaEhDetectado() {
         val producao = LocalAsrCatalog.offlineIds()
-        assertFalse(producao.contains(LocalAsrCatalog.WHISPER_TINY_ID))
-        val mutante = LocalAsrCatalog.OFFLINE_IDS + LocalAsrCatalog.WHISPER_OFFLINE_IDS
-        assertTrue(mutante.contains(LocalAsrCatalog.WHISPER_TINY_ID))
-        assertNotEquals("a asserção 'não aparece' pegaria o mutante", producao, mutante)
+        assertTrue(producao.contains(LocalAsrCatalog.WHISPER_TINY_ID))
+        val mutante = LocalAsrCatalog.OFFLINE_IDS
+        assertFalse(mutante.contains(LocalAsrCatalog.WHISPER_TINY_ID))
+        assertNotEquals("a asserção 'aparece' pegaria o mutante", producao, mutante)
         val opcao = StreamingEmuladoOption.state(
             LocalAsrCatalog.WHISPER_TINY_STREAM_ID, PreviewBlockRoute.ORT_NPU, null,
         )
-        assertFalse(opcao.visivel)
+        assertTrue(opcao.visivel)
+        val mutanteOpcao = StreamingEmuladoOption.state(
+            LocalAsrCatalog.WHISPER_TINY_STREAM_ID, PreviewBlockRoute.ORT_NPU, null,
+            whisperEnabled = false,
+        )
+        assertFalse("o parâmetro false esconde a opção", mutanteOpcao.visivel)
     }
 
     @Test

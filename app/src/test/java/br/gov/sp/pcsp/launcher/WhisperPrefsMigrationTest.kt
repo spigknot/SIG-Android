@@ -203,7 +203,7 @@ class WhisperPrefsMigrationTest {
         val migration = java.io.File(src, "java/br/gov/sp/pcsp/launcher/WhisperPrefsMigration.kt")
             .readText()
         assertFalse("o seam puro não importa Android", migration.contains("import android."))
-        assertFalse(LocalAsrCatalog.WHISPER_PRODUCT_ENABLED)
+        assertTrue(LocalAsrCatalog.WHISPER_PRODUCT_ENABLED)
     }
 }
 

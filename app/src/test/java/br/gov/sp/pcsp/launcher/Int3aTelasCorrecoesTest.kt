@@ -163,8 +163,8 @@ class Int3aTelasCorrecoesTest {
         val src = launcherFile("LocalAsrCatalog.kt")
         val fn = bodyOf(src, "fun runtimeEnabled(", "fun whisperModelFor(")
         assertTrue("runtimeEnabled precisa consultar WHISPER_PRODUCT_ENABLED: $fn", fn.contains("WHISPER_PRODUCT_ENABLED"))
-        assertFalse(LocalAsrCatalog.WHISPER_PRODUCT_ENABLED)
-        assertFalse(LocalAsrCatalog.runtimeEnabled("br.gov.sp.pcsp.launcher"))
+        assertTrue(LocalAsrCatalog.WHISPER_PRODUCT_ENABLED)
+        assertTrue(LocalAsrCatalog.runtimeEnabled("br.gov.sp.pcsp.launcher"))
         assertTrue(LocalAsrCatalog.runtimeEnabled("br.gov.sp.pcsp.launcher.asracceptance"))
     }
 

@@ -72,7 +72,7 @@ class Int3aTelasPolicyTest {
 
     @Test
     fun runtimeEnabledLigaPelaConstanteOuPelaVarianteDeAceite() {
-        assertFalse(LocalAsrCatalog.WHISPER_PRODUCT_ENABLED)
+        assertTrue(LocalAsrCatalog.WHISPER_PRODUCT_ENABLED)
         assertTrue(LocalAsrCatalog.runtimeEnabledFrom("br.gov.sp.pcsp.launcher", productEnabled = true))
         assertFalse(LocalAsrCatalog.runtimeEnabledFrom("br.gov.sp.pcsp.launcher", productEnabled = false))
         assertTrue(
@@ -80,7 +80,7 @@ class Int3aTelasPolicyTest {
                 "br.gov.sp.pcsp.launcher.asracceptance", productEnabled = false,
             ),
         )
-        assertFalse(LocalAsrCatalog.runtimeEnabled("br.gov.sp.pcsp.launcher"))
+        assertTrue(LocalAsrCatalog.runtimeEnabled("br.gov.sp.pcsp.launcher"))
         assertTrue(LocalAsrCatalog.runtimeEnabled("br.gov.sp.pcsp.launcher.asracceptance"))
         assertFalse(LocalAsrCatalog.runtimeEnabled("br.gov.sp.pcsp.launcher", override = false))
     }

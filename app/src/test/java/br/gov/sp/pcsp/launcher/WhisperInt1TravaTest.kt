@@ -7,8 +7,9 @@ import org.junit.Test
 import java.io.File
 
 /**
- * INT-1 §4.1 — a trava está desligada em produção e nada da rodada chama a
- * gravação/migração do Whisper: só testes ligam a trava por parâmetro.
+ * INT-1 §4.1 — a trava nasceu desligada em produção; a INT-4B §4 a ligou.
+ * Guarda que a execução do produto continua sem chamar migração/gravação do
+ * Whisper e que a lista base não muda.
  */
 class WhisperInt1TravaTest {
 
@@ -23,8 +24,8 @@ class WhisperInt1TravaTest {
     fun producaoNaoLigaATravaNemChamaMigracaoOuGravacaoDoWhisper() {
         val catalog = File(mainDir, "LocalAsrCatalog.kt").readText()
         assertTrue(
-            "constante única desligada",
-            catalog.contains("const val WHISPER_PRODUCT_ENABLED: Boolean = false"),
+            "constante única ligada na INT-4B §4",
+            catalog.contains("const val WHISPER_PRODUCT_ENABLED: Boolean = true"),
         )
         val fontes = fontes()
         for (file in fontes) {
@@ -57,23 +58,27 @@ class WhisperInt1TravaTest {
     }
 
     @Test
-    fun defaultDasListasEexatamenteOCommitBase() {
-        // Valores gravados no commit 3fec7676e (matriz base).
+    fun defaultDasListasEhBaseMaisWhisperComATravaLigada() {
+        // OFFLINE_IDS/ONLINE_IDS continuam a matriz base (valores do commit
+        // 3fec7676e); a lista padrão (trava ligada) soma os 8 IDs do Whisper.
         assertEquals(
             listOf(
                 "local.qualcomm-cpu", "local.qualcomm-npu", "local.tagarela",
                 "local.parakeet-ptbr-30s",
             ),
-            LocalAsrCatalog.offlineIds(),
+            LocalAsrCatalog.OFFLINE_IDS,
         )
         assertEquals(
             listOf("local.n320", "local.n560", "local.n1120"),
-            LocalAsrCatalog.onlineIds(),
+            LocalAsrCatalog.ONLINE_IDS,
         )
         assertEquals(
-            listOf("local.qualcomm-cpu", "local.qualcomm-npu", "local.tagarela", "local.parakeet-ptbr-30s"),
-            LocalAsrCatalog.OFFLINE_IDS,
+            LocalAsrCatalog.OFFLINE_IDS + LocalAsrCatalog.WHISPER_OFFLINE_IDS,
+            LocalAsrCatalog.offlineIds(),
         )
-        assertEquals(listOf("local.n320", "local.n560", "local.n1120"), LocalAsrCatalog.ONLINE_IDS)
+        assertEquals(
+            LocalAsrCatalog.ONLINE_IDS + LocalAsrCatalog.WHISPER_ONLINE_IDS,
+            LocalAsrCatalog.onlineIds(),
+        )
     }
 }
