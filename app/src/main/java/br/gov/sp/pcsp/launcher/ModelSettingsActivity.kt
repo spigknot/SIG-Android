@@ -540,11 +540,19 @@ class ModelSettingsActivity : AppCompatActivity() {
                 else -> null
             }
         }
+        val currentsThreads = runCatching { WhisperOrtRoute.threadsEfetivos(this) }.getOrDefault(4)
+        val deviceCost = if (route == null) null else runCatching {
+            WhisperBlockMeasurement.deviceCost(
+                LocalAsrHost.benchmarkStore(applicationContext).loadStreamingEntries(),
+                model, route, currentsThreads,
+            )
+        }.getOrNull()
         val state = StreamingEmuladoOption.state(
             selectedModelId = selectedId,
             route = route,
             storedPreference = LocalAsrSettings.whisperEmulatedStored(),
             whisperEnabled = whisperOn,
+            deviceCost = deviceCost,
         )
         emulatedRow.visibility = if (state.visivel) View.VISIBLE else View.GONE
         lastEmulatedHelp = state.ajuda

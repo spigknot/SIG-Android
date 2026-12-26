@@ -35,8 +35,18 @@ internal class AsrPerformanceTable(context: Context, summary: String) : ScrollVi
     }
 
     fun section(modelId: String) {
-        rows.addView(label(LocalAsrCatalog.titleFor(modelId), true))
+        sectionTitle(LocalAsrCatalog.titleFor(modelId))
+    }
+
+    /** INT-4B §5.3 — seção com título próprio (modelo + rota + data do teste). */
+    fun sectionTitle(title: String) {
+        rows.addView(label(title, true))
         line("Threads", "Velocidade", "1º token", header = true)
+    }
+
+    /** Aviso da seção (ex.: resultado incompleto por limite de tempo/térmica). */
+    fun note(text: String) {
+        rows.addView(label(text, false))
     }
 
     fun point(threads: Int, speed: Double, firstMs: Double?, recommended: Boolean, error: String?) {

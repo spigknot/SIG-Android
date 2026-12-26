@@ -540,10 +540,20 @@ object WhisperLiveSessions {
         storedPreference: Boolean?,
         benchmarkMs: Long? = null,
         benchmarkSource: String? = null,
+        /** INT-4B §5.4 — custo do bloco de 20 s medido no aparelho. */
+        deviceCost: br.gov.sp.pcsp.launcher.livestream.PreviewBlockCostMeasurement? = null,
     ): WhisperLiveOpenPlan {
-        val admission = br.gov.sp.pcsp.launcher.livestream.PreviewBlockRouteAdmission.decide(
-            model.previewModel, route,
-        )
+        val admission = if (deviceCost != null) {
+            br.gov.sp.pcsp.launcher.livestream.PreviewBlockRouteAdmission.decideWithCost(
+                model.previewModel, route,
+                deviceCost.cost20sMaxS, deviceCost.source,
+                deviceCost.sessionMeasured, deviceCost.note,
+            )
+        } else {
+            br.gov.sp.pcsp.launcher.livestream.PreviewBlockRouteAdmission.decide(
+                model.previewModel, route,
+            )
+        }
         val decision = StreamingEmuladoDecision.decidir(
             storedPreference, model.previewModel.label, admission,
         )
@@ -621,7 +631,13 @@ object WhisperLiveSessions {
         // INT-2B §2 — a guarda nasce imediatamente após a reserva, antes de
         // qualquer outro passo; todo caminho posterior devolve o lease.
         val guard = ReservationGuard(lease)
-        val plan = planFor(model, ready.route, emulatedPreference)
+        val deviceCost = runCatching {
+            WhisperBlockMeasurement.deviceCost(
+                LocalAsrHost.benchmarkStore(app).loadStreamingEntries(),
+                model, ready.route, threads,
+            )
+        }.getOrNull()
+        val plan = planFor(model, ready.route, emulatedPreference, deviceCost = deviceCost)
         val previewBlocksMode = plan.decision.liberado
         var packageHandle: WhisperOrtPackageInstaller.Validated? = null
         var cppGeneration: Long? = null

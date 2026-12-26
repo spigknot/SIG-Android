@@ -1926,7 +1926,25 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 floatPronto = WhisperNpuFloatPacotes.prontoRapido(this, catalogo),
             ).label
         } else null
-        val rota = PreviewBlockRouteAdmission.decideForSelection(modelLabel, ort, hardwareLabel)
+        val rotaBase = br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.fromSelection(ort, hardwareLabel)
+        val previewModel = br.gov.sp.pcsp.launcher.livestream.PreviewBlockModel.fromLabel(modelLabel)
+        val whisperModel = WhisperLocalModel.entries.firstOrNull { it.previewModel == previewModel }
+        val threads = runCatching { WhisperOrtRoute.threadsEfetivos(this) }.getOrDefault(4)
+        val deviceCost = if (whisperModel != null && previewModel != null) runCatching {
+            WhisperBlockMeasurement.deviceCost(
+                LocalAsrHost.benchmarkStore(applicationContext).loadStreamingEntries(),
+                whisperModel, rotaBase, threads,
+            )
+        }.getOrNull() else null
+        val rota = if (deviceCost != null && previewModel != null) {
+            PreviewBlockRouteAdmission.decideWithCost(
+                previewModel, rotaBase,
+                deviceCost.cost20sMaxS, deviceCost.source,
+                deviceCost.sessionMeasured, deviceCost.note,
+            )
+        } else {
+            PreviewBlockRouteAdmission.decideForSelection(modelLabel, ort, hardwareLabel)
+        }
         // ASW7D2 §3.2 + ASW7E §2.1 — o detector da regra escolhida entra na
         // MESMA admissão: modelo/função nativa ausente ⇒ modo indisponível com
         // motivo, sessão no ao vivo atual, escolha gravada intacta

@@ -15,10 +15,12 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -917,27 +919,218 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     }
 
     private fun showRecommendation() {
-        if (installedIds.isEmpty()) {
-            showEstimate()
-            return
+        // INT-4B §5.1 — ao tocar em Recomendar/benchmark, uma lista com caixas
+        // de seleção mostra os instalados da categoria (Whisper: uma por rota).
+        val app = applicationContext
+        LocalAsrHost.operations().submitOnce("benchmark-selection:$category") {
+            val items = runCatching { buildBenchmarkChoices(app) }.getOrDefault(emptyList())
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (items.isEmpty()) showEstimate() else showBenchmarkSelectionDialog(items)
+            }
         }
-        // Tabela persistida da última rodada: reabrir o app mostra o salvo
-        // sem rodar de novo e sem aplicar nada (separado do valor aplicado).
-        val store = runCatching { LocalAsrHost.benchmarkStore(applicationContext) }.getOrNull()
+    }
+
+    private fun benchmarkPrefKey(): String =
+        if (category == CATEGORY_STREAMING) LocalAsrBenchmarkSelection.PREF_STREAMING
+        else LocalAsrBenchmarkSelection.PREF_OFFLINE
+
+    private fun buildBenchmarkChoices(app: Context): List<BenchmarkChoice> {
+        val installer = LocalAsrHost.installer(app)
+        val store = runCatching { LocalAsrHost.benchmarkStore(app) }.getOrNull()
+        val offlineEntries = runCatching { store?.loadOfflineEntries() }.getOrNull().orEmpty()
+        val streamingEntries = runCatching { store?.loadStreamingEntries() }.getOrNull().orEmpty()
+        val cores = LocalAsrSettings.cores()
+        val whisperThreads = runCatching { WhisperOrtRoute.threadsEfetivos(app) }.getOrDefault(4)
+        val items = ArrayList<BenchmarkChoice>()
         if (category == CATEGORY_STREAMING) {
-            val saved = store?.loadStreaming()
-            if (saved != null) {
-                showStreamingTable(saved.points, saved.winner, saved.allDelayed, saved.savedAtMs)
-                return
+            val streaming = listOf(
+                "nemotron-320ms" to LocalAsrCatalog.N320_ID,
+                "nemotron-560ms" to LocalAsrCatalog.N560_ID,
+                "nemotron-1120ms" to LocalAsrCatalog.N1120_ID,
+            )
+            for ((pkg, modelId) in streaming) {
+                if (!installer.packageInstalled(pkg, manifest)) continue
+                val planned = LocalAsrBenchmark.threadCandidatesFor(cores, modelId).size
+                items += BenchmarkChoice(
+                    id = modelId,
+                    modelId = modelId,
+                    routeId = modelId,
+                    title = LocalAsrCatalog.titleFor(modelId),
+                    estimateSeconds = LocalAsrBenchmarkEstimate.streaming(
+                        streamingEntries, modelId, planned, whisper = false,
+                    ),
+                )
             }
         } else {
-            val saved = store?.loadOffline()
-            if (saved != null) {
-                showOfflineTable(saved.points, saved.winner, saved.savedAtMs)
-                return
+            val offline = listOf(
+                Triple("qualcomm-cpu", LocalAsrCatalog.QUALCOMM_CPU_ID, "cpu"),
+                Triple("qualcomm-npu", LocalAsrCatalog.QUALCOMM_NPU_ID, "npu"),
+                Triple("tagarela", LocalAsrCatalog.TAGARELA_ID, "cpu"),
+                Triple("parakeet-ptbr-30s", LocalAsrCatalog.PARAKEET_PTBR_30S_ID, "parakeet-ptbr-30s"),
+            )
+            for ((pkg, modelId, _) in offline) {
+                if (!installer.packageInstalled(pkg, manifest)) continue
+                val planned = LocalAsrBenchmark.threadCandidatesFor(cores, modelId).size
+                items += BenchmarkChoice(
+                    id = modelId,
+                    modelId = modelId,
+                    routeId = modelId,
+                    title = LocalAsrCatalog.titleFor(modelId),
+                    estimateSeconds = LocalAsrBenchmarkEstimate.offline(
+                        offlineEntries, modelId, planned, whisper = false,
+                    ),
+                )
             }
         }
-        ensureBenchmarkThenRun()
+        val facts = runCatching { WhisperLocalRouteFacts.collect(app) }.getOrNull()
+        if (facts != null) {
+            for (model in WhisperLocalModel.entries) {
+                val prontas = WhisperLocalRoutes.decideAll(model, facts)
+                    .filter { it.status == WhisperRouteStatus.PRONTA }
+                for (decision in prontas) {
+                    val route = decision.route
+                    val key = WhisperBenchmarkIds.routeKey(model, route)
+                    val planned = WhisperBenchmarkPlanner
+                        .threadsForRoute(route, whisperThreads, cores).size
+                    val estimate = if (category == CATEGORY_STREAMING) {
+                        LocalAsrBenchmarkEstimate.streaming(streamingEntries, key, planned, whisper = true)
+                    } else {
+                        LocalAsrBenchmarkEstimate.offline(offlineEntries, key, planned, whisper = true)
+                    }
+                    items += BenchmarkChoice(
+                        id = key,
+                        modelId = if (category == CATEGORY_STREAMING) model.streamId else model.offlineId,
+                        routeId = key,
+                        title = "${model.title} — ${WhisperLocalRoutes.screenName(route)}",
+                        whisperRoute = route,
+                        whisper = true,
+                        estimateSeconds = estimate,
+                    )
+                }
+            }
+        }
+        return items
+    }
+
+    /** Diálogo de seleção: caixas, estimativa por item e total; "Marcar todos" e "Testar". */
+    private fun showBenchmarkSelectionDialog(items: List<BenchmarkChoice>) {
+        val prefs = getSharedPreferences("benchmark_selection", Context.MODE_PRIVATE)
+        val stored = if (prefs.contains(benchmarkPrefKey())) prefs.getString(benchmarkPrefKey(), null) else null
+        val selected = LocalAsrBenchmarkSelection.initialSelection(stored, items).toMutableSet()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFF09151E.toInt())
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        val total = TextView(this).apply {
+            textSize = 13f
+            setTextColor(0xFFA6F3FF.toInt())
+            setPadding(0, dp(8), 0, 0)
+        }
+        val store = runCatching { LocalAsrHost.benchmarkStore(applicationContext) }.getOrNull()
+        val hasSaved = if (category == CATEGORY_STREAMING) store?.loadStreaming() != null else store?.loadOffline() != null
+        if (hasSaved) {
+            box.addView(Button(this).apply {
+                text = "Ver último teste"
+                styleModelButton()
+                setOnClickListener {
+                    selectionDialog?.dismiss()
+                    showSavedBenchmark()
+                }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+        box.addView(TextView(this).apply {
+            text = "Escolha o que testar nesta categoria:"
+            textSize = 13f
+            setTextColor(0xFFEDFAFF.toInt())
+            setPadding(0, dp(8), 0, dp(4))
+        })
+        val checks = ArrayList<Pair<CheckBox, BenchmarkChoice>>()
+        for (item in items) {
+            val cb = CheckBox(this).apply {
+                text = LocalAsrBenchmarkSelection.itemTitle(item.title, item.estimateSeconds)
+                textSize = 13f
+                setTextColor(0xFFEDFAFF.toInt())
+                isChecked = item.id in selected
+            }
+            checks += cb to item
+            box.addView(cb)
+        }
+        box.addView(total)
+        val scroll = ScrollView(this).apply { addView(box) }
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(12))
+        }
+        val marcar = Button(this).apply { text = "Marcar todos"; styleModelButton() }
+        val fechar = Button(this).apply { text = "Fechar"; styleModelButton() }
+        val testar = Button(this).apply { text = "Testar"; styleModelButton() }
+        footer.addView(marcar)
+        footer.addView(fechar)
+        footer.addView(testar)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(scroll)
+            addView(footer)
+        }
+        val dialog = AlertDialog.Builder(this).setView(container).create()
+        fun refresh() {
+            if (selected.isEmpty()) {
+                total.text = "Selecione pelo menos um item para testar."
+            } else {
+                val seconds = LocalAsrBenchmarkSelection.totalEstimateSeconds(items, selected)
+                total.text = "Total estimado: ${LocalAsrBenchmarkSelection.estimateText(seconds)}"
+            }
+            testar.isEnabled = selected.isNotEmpty()
+        }
+        checks.forEach { (cb, item) ->
+            cb.setOnCheckedChangeListener { _, checked ->
+                if (checked) selected += item.id else selected -= item.id
+                refresh()
+            }
+        }
+        marcar.setOnClickListener {
+            checks.forEach { it.first.isChecked = true }
+            selected.clear()
+            selected += items.map { it.id }
+            refresh()
+        }
+        fechar.setOnClickListener { dialog.dismiss() }
+        testar.setOnClickListener {
+            prefs.edit().putString(benchmarkPrefKey(), LocalAsrBenchmarkSelection.encode(selected)).apply()
+            dialog.dismiss()
+            ensureBenchmarkThenRun(items, selected.toSet())
+        }
+        selectionDialog = dialog
+        refresh()
+        dialog.show()
+    }
+    private var selectionDialog: AlertDialog? = null
+
+    private fun showSavedBenchmark(): Boolean {
+        val app = applicationContext
+        val store = runCatching { LocalAsrHost.benchmarkStore(app) }.getOrNull() ?: return false
+        return if (category == CATEGORY_STREAMING) {
+            val saved = store.loadStreaming() ?: return false
+            val entries = store.loadStreamingEntries()
+            showStreamingTable(
+                saved.points, saved.winner, saved.allDelayed, saved.savedAtMs,
+                entryDates = entries.associate { it.routeId to it.savedAtMs },
+                incomplete = entries.filter { it.incomplete }.associate { it.routeId to it.incompleteReason },
+            )
+            true
+        } else {
+            val saved = store.loadOffline() ?: return false
+            val entries = store.loadOfflineEntries()
+            showOfflineTable(
+                saved.points, saved.winner, saved.savedAtMs,
+                entryDates = entries.associate { it.routeId to it.savedAtMs },
+                incomplete = entries.filter { it.incomplete }.associate { it.routeId to it.incompleteReason },
+            )
+            true
+        }
     }
 
     private fun showEstimate() {
@@ -991,10 +1184,11 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         )
     }
 
-    private fun ensureBenchmarkThenRun() {
+    private fun ensureBenchmarkThenRun(items: List<BenchmarkChoice>, selected: Set<String>) {
+        if (selected.isEmpty()) return
         val cached = LocalAsrHost.benchmarkAudioFile(this)
         if (cached != null) {
-            runBenchmark(cached)
+            runSelectedBenchmark(items, selected, cached)
             return
         }
         AlertDialog.Builder(this)
@@ -1011,7 +1205,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                     val file = LocalAsrHost.downloadBenchmarkAudio(this) { benchmarkCancel.get() }
                     runOnUiThread {
                         if (file != null) {
-                            runBenchmark(file)
+                            runSelectedBenchmark(items, selected, file)
                         } else if (!isFinishing && !isDestroyed) {
                             Toast.makeText(this, "Amostra não baixada", Toast.LENGTH_LONG).show()
                         }
@@ -1020,7 +1214,6 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             }
             .show()
     }
-
     private fun dp(value: Int): Int = kotlin.math.round(value * resources.displayMetrics.density).toInt()
 
     private fun showBenchmarkProgress(key: String) {
@@ -1121,12 +1314,23 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         }
     }
 
-    private fun runBenchmark(wav: File) {
+    /**
+     * INT-4B §5.1/§5.2 — roda SÓ os itens marcados. Os modelos que não são
+     * Whisper continuam no plano atual (varredura de threads); cada rota do
+     * Whisper é medida com os motores do produto, no limite de 3 min por rota
+     * e parando em térmica grave. O resultado é guardado por modelo e rota
+     * (merge) e a tabela é exibida ao fim; nada é aplicado sem "Aplicar".
+     */
+    private fun runSelectedBenchmark(items: List<BenchmarkChoice>, selected: Set<String>, wav: File) {
+        val chosen = items.filter { it.id in selected }
+        if (chosen.isEmpty()) return
         val app = applicationContext
         val ops = LocalAsrHost.operations()
         val category = this.category
-        val manifest = this.manifest
         val key = "benchmark:$category"
+        val totalRoutes = chosen.size
+        val cores = LocalAsrSettings.cores()
+        val clockMs = { System.nanoTime() / 1_000_000L }
         ops.submitOnce(key) {
             ops.setState(key, "RUNNING")
             try {
@@ -1135,67 +1339,187 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                     factory = LocalAsrHost.benchmarkFactory(app, runtime),
                     clockNanos = System::nanoTime,
                     benchmarkWav = wav,
-                    cores = LocalAsrSettings.cores(),
+                    cores = cores,
                     pace = { tickMillis, elapsedMs ->
                         val remaining = (tickMillis - elapsedMs).toLong()
                         if (remaining > 0) Thread.sleep(remaining)
                     }
                 )
+                val nonWhisper = chosen.filter { !it.whisper }
+                val whisperItems = chosen.filter { it.whisper }
+                var routeIndex = 0
                 if (category == CATEGORY_STREAMING) {
-                    val routes = listOf(
-                        LocalAsrBenchmark.Route("local.n320", "local.n320", chunkMs = 320),
-                        LocalAsrBenchmark.Route("local.n560", "local.n560", chunkMs = 560),
-                        LocalAsrBenchmark.Route("local.n1120", "local.n1120", chunkMs = 1120)
-                    ).filter { route ->
-                        LocalAsrHost.installer(app).packageInstalled(
-                            LocalAsrHost.packageForRoute(route.routeId), manifest
+                    val routes = nonWhisper.map { item ->
+                        LocalAsrBenchmark.Route(
+                            item.routeId, item.modelId,
+                            chunkMs = when (item.modelId) {
+                                LocalAsrCatalog.N320_ID -> 320
+                                LocalAsrCatalog.N560_ID -> 560
+                                else -> 1120
+                            },
                         )
                     }
-                    val run = LocalAsrOperations.reserve { ops.cancelled(key) }.use {
-                        benchmark.runStreaming(routes, { ops.cancelled(key) }) {
-                            ops.publishBenchmarkProgress(key, it)
+                    val base = if (routes.isEmpty()) {
+                        LocalAsrBenchmark.StreamingRun(emptyList(), null, false, false)
+                    } else {
+                        LocalAsrOperations.reserve { ops.cancelled(key) }.use {
+                            benchmark.runStreaming(routes, { ops.cancelled(key) }) {
+                                ops.publishBenchmarkProgress(key, it)
+                            }
                         }
                     }
-                    if (ops.cancelled(key) || run.cancelled) {
+                    val points = base.points.toMutableList()
+                    val incomplete = base.incompleteRoutes.toMutableMap()
+                    var cancelled = base.cancelled
+                    routeIndex = routes.size
+                    val pcm20s = WhisperBenchmark.build20sBlock(wav)
+                    val whisperThreads = runCatching { WhisperOrtRoute.threadsEfetivos(app) }.getOrDefault(4)
+                    for (item in whisperItems) {
+                        val model = WhisperLocalModel.fromCatalogId(item.modelId) ?: continue
+                        val route = item.whisperRoute ?: continue
+                        val plan = WhisperBenchmarkPlanner.threadsForRoute(route, whisperThreads, cores)
+                        val r = if (pcm20s == null) {
+                            WhisperBenchmark.StreamingRouteRun(emptyList(), "incompleto: amostra curta", false)
+                        } else {
+                            val start = clockMs()
+                            LocalAsrOperations.reserve { ops.cancelled(key) }.use { WhisperBenchmark.runStreaming(
+                                model = model, route = route, threadsPlan = plan, pcm20s = pcm20s,
+                                clockMs = clockMs,
+                                thermal = { WhisperBenchmark.thermalStatus(app) },
+                                cancel = { ops.cancelled(key) },
+                                openBlock = { threads, c ->
+                                    WhisperBenchmark.openBlockDecoder(app, model, route, threads, c)
+                                },
+                                onStage = { threads, pointIndex, totalPoints, stage ->
+                                    ops.publishBenchmarkProgress(
+                                        key,
+                                        LocalAsrBenchmark.Progress(
+                                            routeIndex = routeIndex + 1,
+                                            totalRoutes = totalRoutes,
+                                            modelId = item.modelId,
+                                            threads = threads,
+                                            pointIndex = pointIndex,
+                                            totalPoints = totalPoints,
+                                            stage = stage,
+                                            completedUnits = (pointIndex - 1).toDouble(),
+                                            totalUnits = totalPoints.toDouble(),
+                                            elapsedMs = clockMs() - start,
+                                            estimatedRemainingMs = null,
+                                        ),
+                                    )
+                                },
+                            ) }
+                        }
+                        points += r.points
+                        if (r.cancelled) cancelled = true
+                        if (r.incompleteReason.isNotBlank()) incomplete[item.routeId] = r.incompleteReason
+                        routeIndex++
+                    }
+                    if (ops.cancelled(key) || cancelled) {
                         ops.publishResult(key, "Teste cancelado — nenhuma recomendação aplicada")
                     } else {
-                        // Persiste a rodada concluída; aplicar continua explícito.
+                        val validos = points.filter { it.valid }
+                        val run = LocalAsrBenchmark.StreamingRun(
+                            points = points,
+                            winner = LocalAsrRecommendation.compareStreaming(points),
+                            cancelled = false,
+                            allDelayed = validos.isNotEmpty() && validos.none { it.apto },
+                            incompleteRoutes = incomplete,
+                        )
                         runCatching { LocalAsrHost.benchmarkStore(app).saveStreaming(run) }
-                            .onFailure { runOnUiThread { Toast.makeText(app, "Não foi possível salvar o teste.", Toast.LENGTH_LONG).show() } }
+                            .onFailure {
+                                runOnUiThread {
+                                    Toast.makeText(app, "Não foi possível salvar o teste.", Toast.LENGTH_LONG).show()
+                                }
+                            }
                         ops.publishResult(key, run)
                     }
                 } else {
-                    val routes = mutableListOf<LocalAsrBenchmark.Route>()
-                    if (LocalAsrHost.installer(app).packageInstalled("qualcomm-cpu", manifest)) {
-                        routes += LocalAsrBenchmark.Route(
-                            LocalAsrCatalog.QUALCOMM_CPU_ID, LocalAsrCatalog.QUALCOMM_CPU_ID, "cpu"
-                        )
-                    }
-                    if (LocalAsrHost.installer(app).packageInstalled("qualcomm-npu", manifest)) {
-                        routes += LocalAsrBenchmark.Route(
-                            LocalAsrCatalog.QUALCOMM_NPU_ID, LocalAsrCatalog.QUALCOMM_NPU_ID, "npu"
-                        )
-                    }
-                    if (LocalAsrHost.installer(app).packageInstalled("tagarela", manifest)) {
-                        routes += LocalAsrBenchmark.Route("local.tagarela", "local.tagarela", "cpu")
-                    }
-                    if (LocalAsrHost.installer(app).packageInstalled("parakeet-ptbr-30s", manifest)) {
-                        routes += LocalAsrBenchmark.Route(
-                            LocalAsrCatalog.PARAKEET_PTBR_30S_ID,
-                            LocalAsrCatalog.PARAKEET_PTBR_30S_ID,
-                            "parakeet-ptbr-30s"
-                        )
-                    }
-                    val run = LocalAsrOperations.reserve { ops.cancelled(key) }.use {
-                        benchmark.runOffline(routes, { ops.cancelled(key) }) {
-                            ops.publishBenchmarkProgress(key, it)
+                    val routes = nonWhisper.mapNotNull { item ->
+                        when (item.modelId) {
+                            LocalAsrCatalog.QUALCOMM_CPU_ID ->
+                                LocalAsrBenchmark.Route(item.modelId, item.modelId, "cpu")
+                            LocalAsrCatalog.QUALCOMM_NPU_ID ->
+                                LocalAsrBenchmark.Route(item.modelId, item.modelId, "npu")
+                            LocalAsrCatalog.TAGARELA_ID ->
+                                LocalAsrBenchmark.Route(item.modelId, item.modelId, "cpu")
+                            LocalAsrCatalog.PARAKEET_PTBR_30S_ID ->
+                                LocalAsrBenchmark.Route(item.modelId, item.modelId, "parakeet-ptbr-30s")
+                            else -> null
                         }
                     }
-                    if (ops.cancelled(key) || run.cancelled) {
+                    val base = if (routes.isEmpty()) {
+                        LocalAsrBenchmark.OfflineRun(emptyList(), null, false, emptyMap())
+                    } else {
+                        LocalAsrOperations.reserve { ops.cancelled(key) }.use {
+                            benchmark.runOffline(routes, { ops.cancelled(key) }) {
+                                ops.publishBenchmarkProgress(key, it)
+                            }
+                        }
+                    }
+                    val points = base.points.toMutableList()
+                    val load = base.loadSecondsByRoute.toMutableMap()
+                    val incomplete = base.incompleteRoutes.toMutableMap()
+                    var cancelled = base.cancelled
+                    routeIndex = routes.size
+                    val audioSeconds = runCatching { LocalAsrPcm.sampleCount(wav) }
+                        .getOrDefault(0L) / 16000.0
+                    val whisperThreads = runCatching { WhisperOrtRoute.threadsEfetivos(app) }.getOrDefault(4)
+                    for (item in whisperItems) {
+                        val model = WhisperLocalModel.fromCatalogId(item.modelId) ?: continue
+                        val route = item.whisperRoute ?: continue
+                        val plan = WhisperBenchmarkPlanner.threadsForRoute(route, whisperThreads, cores)
+                        val start = clockMs()
+                        val r = LocalAsrOperations.reserve { ops.cancelled(key) }.use { WhisperBenchmark.runOffline(
+                            model = model, route = route, threadsPlan = plan, sampleWav = wav,
+                            audioSeconds = audioSeconds,
+                            clockMs = clockMs,
+                            thermal = { WhisperBenchmark.thermalStatus(app) },
+                            cancel = { ops.cancelled(key) },
+                            openEngine = { threads, c ->
+                                WhisperBenchmark.openOfflineEngine(app, model, route, threads, c)
+                            },
+                            onStage = { threads, pointIndex, totalPoints, stage ->
+                                ops.publishBenchmarkProgress(
+                                    key,
+                                    LocalAsrBenchmark.Progress(
+                                        routeIndex = routeIndex + 1,
+                                        totalRoutes = totalRoutes,
+                                        modelId = item.modelId,
+                                        threads = threads,
+                                        pointIndex = pointIndex,
+                                        totalPoints = totalPoints,
+                                        stage = stage,
+                                        completedUnits = (pointIndex - 1).toDouble(),
+                                        totalUnits = totalPoints.toDouble(),
+                                        elapsedMs = clockMs() - start,
+                                        estimatedRemainingMs = null,
+                                    ),
+                                )
+                            },
+                        ) }
+                        points += r.points
+                        load += r.loadSeconds
+                        if (r.cancelled) cancelled = true
+                        if (r.incompleteReason.isNotBlank()) incomplete[item.routeId] = r.incompleteReason
+                        routeIndex++
+                    }
+                    if (ops.cancelled(key) || cancelled) {
                         ops.publishResult(key, "Teste cancelado — nenhuma recomendação aplicada")
                     } else {
+                        val run = LocalAsrBenchmark.OfflineRun(
+                            points = points,
+                            winner = LocalAsrRecommendation.compareOffline(points),
+                            cancelled = false,
+                            loadSecondsByRoute = load,
+                            incompleteRoutes = incomplete,
+                        )
                         runCatching { LocalAsrHost.benchmarkStore(app).saveOffline(run) }
-                            .onFailure { runOnUiThread { Toast.makeText(app, "Não foi possível salvar o teste.", Toast.LENGTH_LONG).show() } }
+                            .onFailure {
+                                runOnUiThread {
+                                    Toast.makeText(app, "Não foi possível salvar o teste.", Toast.LENGTH_LONG).show()
+                                }
+                            }
                         ops.publishResult(key, run)
                     }
                 }
@@ -1208,7 +1532,6 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             }
         }
     }
-
     // ------------------------------------------------- tabela de resultados
     // O resultado MEDIDO fica salvo/exibido separado do valor APLICADO: nada
     // aqui muda threads sem clique explícito (Aplicar ou Configurar).
@@ -1325,6 +1648,8 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         recommendations: List<LocalAsrRecommendation.ThreadRecommendation>,
         savedAtMs: Long?,
         delayed: Boolean = false,
+        whisperThreads: Int? = null,
+        incomplete: Map<String, String> = emptyMap(),
         fill: AsrPerformanceTable.() -> Unit
     ) {
         val summary = buildString {
@@ -1333,19 +1658,37 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                 append("Sugestão: ${LocalAsrCatalog.titleFor(winner.modelId)} · ${winner.threads} threads")
             } else append("Nenhuma medição válida para recomendar.")
             if (delayed) append("\nTodos os modelos apresentaram atraso.")
+            if (whisperThreads != null) {
+                append("\nSugestão Whisper: $whisperThreads threads — valem para todas as rotas do Whisper.")
+            }
+            if (incomplete.isNotEmpty()) {
+                append("\nIncompleto: ")
+                append(incomplete.values.filter { it.isNotBlank() }.distinct().joinToString("; "))
+            }
         }
-        val positiveAction: (() -> Unit)? = if (recommendations.isNotEmpty()) {
+        val positiveAction: (() -> Unit)? = if (recommendations.isNotEmpty() || whisperThreads != null) {
             {
                 recommendations.forEach { rec ->
                     applyThreadsFor(rec.modelId, rec.backend, rec.threads)
                 }
-                val message = if (recommendations.size == 1) {
-                    val only = recommendations.first()
-                    "Threads aplicadas: ${LocalAsrCatalog.titleFor(only.modelId)} (${only.threads})"
-                } else {
-                    "Threads ideais aplicadas para ${recommendations.size} modelos medidos"
+                if (whisperThreads != null) {
+                    WhisperOrtRoute.setThreads(this, whisperThreads)
                 }
-                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+                val message = buildString {
+                    if (recommendations.isNotEmpty()) {
+                        if (recommendations.size == 1) {
+                            val only = recommendations.first()
+                            append("Threads aplicadas: ${LocalAsrCatalog.titleFor(only.modelId)} (${only.threads})")
+                        } else {
+                            append("Threads ideais aplicadas para ${recommendations.size} modelos medidos")
+                        }
+                    }
+                    if (whisperThreads != null) {
+                        if (isNotEmpty()) append(" · ")
+                        append("Whisper: $whisperThreads threads em todas as rotas")
+                    }
+                }
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                 refreshCards()
             }
         } else null
@@ -1354,10 +1697,53 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             body = AsrPerformanceTable(this, summary).apply(fill),
             negativeLabel = "Fechar",
             neutralLabel = "Refazer teste",
-            onNeutral = { ensureBenchmarkThenRun() },
+            onNeutral = { showRecommendation() },
             positiveLabel = if (positiveAction != null) "Aplicar" else null,
             onPositive = positiveAction
         )
+    }
+
+    private fun sectionTitleFor(routeId: String): String {
+        for (model in WhisperLocalModel.entries) {
+            for (route in br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.entries) {
+                if (WhisperBenchmarkIds.routeKey(model, route) == routeId) {
+                    return "${model.title} — ${WhisperLocalRoutes.screenName(route)}"
+                }
+            }
+        }
+        return LocalAsrCatalog.titleFor(routeId)
+    }
+
+    private fun sectionTitleFor(routeId: String, dateMs: Long?): String {
+        val base = sectionTitleFor(routeId)
+        return if (dateMs != null) "$base — ${fmtSavedAt(dateMs)}" else base
+    }
+
+    private fun suggestWhisperThreadsOffline(points: List<LocalAsrRecommendation.OfflinePoint>): Int? {
+        val pontos = points.filter {
+            WhisperBenchmarkIds.isWhisperRoute(it.routeId) && it.valid &&
+                it.computeSeconds > 0.0 && it.audioSeconds > 0.0
+        }
+        if (pontos.isEmpty()) return null
+        val porThreads = pontos.groupBy { it.threads }.mapValues { (_, ps) ->
+            ps.map { it.audioSeconds / it.computeSeconds }.average()
+        }
+        return porThreads.entries
+            .sortedWith(compareByDescending<Map.Entry<Int, Double>> { it.value }.thenBy { it.key })
+            .firstOrNull()?.key
+    }
+
+    private fun suggestWhisperThreadsStreaming(points: List<LocalAsrRecommendation.StreamPoint>): Int? {
+        val pontos = points.filter {
+            WhisperBenchmarkIds.isWhisperRoute(it.routeId) && it.valid && it.burstsMs.isNotEmpty()
+        }
+        if (pontos.isEmpty()) return null
+        val porThreads = pontos.groupBy { it.threads }.mapValues { (_, ps) ->
+            ps.map { it.burstsMs.sum() }.average()
+        }
+        return porThreads.entries
+            .sortedWith(compareBy<Map.Entry<Int, Double>> { it.value }.thenBy { it.key })
+            .firstOrNull()?.key
     }
 
     private fun showOfflineBenchmarkResult(run: LocalAsrBenchmark.OfflineRun) {
@@ -1365,21 +1751,34 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             Toast.makeText(this, "Teste cancelado — nenhuma recomendação aplicada", Toast.LENGTH_LONG).show()
             return
         }
-        showOfflineTable(run.points, run.winner, savedAtMs = null)
+        val now = System.currentTimeMillis()
+        showOfflineTable(
+            run.points, run.winner, savedAtMs = now,
+            entryDates = run.points.map { it.routeId }.distinct().associateWith { now },
+            incomplete = run.incompleteRoutes,
+        )
     }
 
     private fun showOfflineTable(
         points: List<LocalAsrRecommendation.OfflinePoint>,
         winner: LocalAsrRecommendation.Winner?,
-        savedAtMs: Long?
+        savedAtMs: Long?,
+        entryDates: Map<String, Long> = emptyMap(),
+        incomplete: Map<String, String> = emptyMap(),
     ) {
         val best = LocalAsrRecommendation.bestPerRoute(points)
         val recommendations = LocalAsrRecommendation.recommendedThreadsOffline(points)
-        showMeasurements(winner, recommendations, savedAtMs) {
-            for ((route, measurements) in points.groupBy { it.routeId }) {
-                section(measurements.first().modelId)
+        val dateOrNull = { routeId: String -> entryDates[routeId] ?: savedAtMs }
+        showMeasurements(
+            winner, recommendations, savedAtMs,
+            whisperThreads = suggestWhisperThreadsOffline(points),
+            incomplete = incomplete,
+        ) {
+            for ((routeId, measurements) in points.groupBy { it.routeId }) {
+                sectionTitle(sectionTitleFor(routeId, dateOrNull(routeId)))
+                incomplete[routeId]?.takeIf { it.isNotBlank() }?.let { note(it) }
                 for (p in measurements) {
-                    point(p.threads, p.speed, p.firstTextSeconds?.times(1000), best[route] == p,
+                    point(p.threads, p.speed, p.firstTextSeconds?.times(1000), best[routeId] == p,
                         if (p.valid) null else p.error)
                 }
             }
@@ -1391,28 +1790,50 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             Toast.makeText(this, "Teste cancelado — nenhuma recomendação aplicada", Toast.LENGTH_LONG).show()
             return
         }
-        showStreamingTable(run.points, run.winner, run.allDelayed, savedAtMs = null)
+        val now = System.currentTimeMillis()
+        showStreamingTable(
+            run.points, run.winner, run.allDelayed, savedAtMs = now,
+            entryDates = run.points.map { it.routeId }.distinct().associateWith { now },
+            incomplete = run.incompleteRoutes,
+        )
     }
 
     private fun showStreamingTable(
         points: List<LocalAsrRecommendation.StreamPoint>,
         winner: LocalAsrRecommendation.Winner?,
         allDelayed: Boolean,
-        savedAtMs: Long?
+        savedAtMs: Long?,
+        entryDates: Map<String, Long> = emptyMap(),
+        incomplete: Map<String, String> = emptyMap(),
     ) {
-        val best = LocalAsrRecommendation.bestStreamingPerModel(points)
+        val best = points.filter { it.valid && it.burstsMs.isNotEmpty() }
+            .groupBy { it.routeId }
+            .mapValues { (_, ps) ->
+                val pool = ps.filter { it.apto }.ifEmpty { ps }
+                pool.sortedWith(
+                    compareByDescending<LocalAsrRecommendation.StreamPoint> { it.onTimePct }
+                        .thenBy { it.p95 / maxOf(1, it.chunkMs) }
+                        .thenBy { it.threads }
+                        .thenBy { it.firstTextMs ?: Double.POSITIVE_INFINITY }
+                ).first()
+            }
         val recommendations = LocalAsrRecommendation.recommendedThreadsStreaming(points)
-        showMeasurements(winner, recommendations, savedAtMs, allDelayed) {
-            for ((modelId, measurements) in points.groupBy { it.modelId }) {
-                section(modelId)
+        val dateOrNull = { routeId: String -> entryDates[routeId] ?: savedAtMs }
+        showMeasurements(
+            winner, recommendations, savedAtMs, allDelayed,
+            whisperThreads = suggestWhisperThreadsStreaming(points),
+            incomplete = incomplete,
+        ) {
+            for ((routeId, measurements) in points.groupBy { it.routeId }) {
+                sectionTitle(sectionTitleFor(routeId, dateOrNull(routeId)))
+                incomplete[routeId]?.takeIf { it.isNotBlank() }?.let { note(it) }
                 for (p in measurements) {
-                    point(p.threads, p.speed, p.firstTextMs, best[modelId] == p,
+                    point(p.threads, p.speed, p.firstTextMs, best[routeId] == p,
                         if (p.valid) null else p.error)
                 }
             }
         }
     }
-
     // ------------------------------------------------------------------ apoio
 
     private fun statFreeBytes(): Long = runCatching {

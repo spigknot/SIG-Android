@@ -1,5 +1,7 @@
 package br.gov.sp.pcsp.launcher
 
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockCostMeasurement
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
 import java.io.File
 
 /** Benchmark no aparelho (§6.6/§6.7): amostra em cache, um motor por vez.
@@ -50,14 +52,18 @@ class LocalAsrBenchmark(
         val points: List<LocalAsrRecommendation.OfflinePoint>,
         val winner: LocalAsrRecommendation.Winner?,
         val cancelled: Boolean,
-        val loadSecondsByRoute: Map<String, Double>
+        val loadSecondsByRoute: Map<String, Double>,
+        /** INT-4B §5.2 — rotas que pararam por limite de 3 min ou térmica. */
+        val incompleteRoutes: Map<String, String> = emptyMap(),
     )
 
     data class StreamingRun(
         val points: List<LocalAsrRecommendation.StreamPoint>,
         val winner: LocalAsrRecommendation.Winner?,
         val cancelled: Boolean,
-        val allDelayed: Boolean
+        val allDelayed: Boolean,
+        /** INT-4B §5.2 — rotas que pararam por limite de 3 min ou térmica. */
+        val incompleteRoutes: Map<String, String> = emptyMap(),
     )
 
     /** Progresso observável da rodada de benchmark (puro, testável em JVM). */
@@ -88,16 +94,7 @@ class LocalAsrBenchmark(
      * [1, 2, 4, 6, 8, 10, 12]. Sem ponto automático/default na varredura.
      * `modelId` fica na assinatura para compatibilidade dos chamadores.
      */
-    fun threadCandidates(modelId: String): List<Int> {
-        val limit = minOf(cores.coerceAtLeast(1) + 4, 64)
-        val candidates = mutableListOf(1)
-        var threads = 2
-        while (threads <= limit) {
-            candidates += threads
-            threads += 2
-        }
-        return candidates
-    }
+    fun threadCandidates(modelId: String): List<Int> = threadCandidatesFor(cores, modelId)
 
     fun runOffline(
         routes: List<Route>,
@@ -425,6 +422,18 @@ class LocalAsrBenchmark(
     companion object {
         const val TICK_MS = 100L
 
+        /** INT-4B §5.1 — candidatos de threads para um plano (sem instanciar o runner). */
+        fun threadCandidatesFor(cores: Int, modelId: String): List<Int> {
+            val limit = minOf(cores.coerceAtLeast(1) + 4, 64)
+            val candidates = mutableListOf(1)
+            var threads = 2
+            while (threads <= limit) {
+                candidates += threads
+                threads += 2
+            }
+            return candidates
+        }
+
         /** Estima tempo restante (ms) a partir do decorrido e das unidades concluídas. */
         fun estimateRemainingMs(elapsedMs: Long, completedUnits: Double, totalUnits: Double): Long? {
             if (elapsedMs <= 0L || completedUnits <= 0.0 || totalUnits <= 0.0) return null
@@ -447,5 +456,184 @@ class LocalAsrBenchmark(
                 else -> "$seconds s"
             }
         }
+    }
+}
+
+/**
+ * INT-4B §5.1 — **seleção do que medir** no benchmark da tela de modelos locais.
+ *
+ * Uma lista de itens instalados da categoria; no Whisper cada rota pronta é um
+ * item. Na primeira vez nada vem marcado; depois vale a última escolha salva.
+ * O total é a soma das estimativas e fica "tempo desconhecido" quando algum
+ * item selecionado não tem base para estimar.
+ */
+data class BenchmarkChoice(
+    val id: String,
+    val modelId: String,
+    val routeId: String,
+    val title: String,
+    /** Rota concreta do Whisper (quando for item de Whisper). */
+    val whisperRoute: PreviewBlockRoute? = null,
+    val whisper: Boolean = false,
+    val estimateSeconds: Long? = null,
+)
+
+object LocalAsrBenchmarkSelection {
+    const val PREF_OFFLINE = "benchmark_selected_offline"
+    const val PREF_STREAMING = "benchmark_selected_streaming"
+
+    fun decode(raw: String?): Set<String> =
+        raw.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
+    fun encode(ids: Set<String>): String = ids.sorted().joinToString(",")
+
+    /** `stored == null` = primeira vez: nada marcado. Depois, a última escolha. */
+    fun initialSelection(stored: String?, items: List<BenchmarkChoice>): Set<String> {
+        if (stored == null) return emptySet()
+        val valid = items.map { it.id }.toSet()
+        return decode(stored).filter { it in valid }.toSet()
+    }
+
+    fun totalEstimateSeconds(items: List<BenchmarkChoice>, selected: Set<String>): Long? {
+        val chosen = items.filter { it.id in selected }
+        if (chosen.isEmpty()) return 0L
+        if (chosen.any { it.estimateSeconds == null }) return null
+        return chosen.sumOf { it.estimateSeconds ?: 0L }
+    }
+
+    fun estimateText(seconds: Long?): String = when {
+        seconds == null -> "tempo desconhecido"
+        seconds <= 0L -> "menos de 1 s"
+        else -> LocalAsrBenchmark.formatDuration(seconds * 1000L)
+    }
+
+    fun itemTitle(title: String, estimate: Long?): String =
+        "$title — ${estimateText(estimate)}"
+}
+
+/**
+ * INT-4B §5.1 — estimativa de duração a partir dos resultados já salvos (sem
+ * base = `null`; nunca inventa tempo). Para Whisper: pontos de threads do
+ * plano × (aquecimento + medida). Para os demais: varredura de threads atual
+ * × passadas do plano de hoje.
+ */
+object LocalAsrBenchmarkEstimate {
+    private fun media(valor: List<Double>): Double? =
+        valor.filter { it.isFinite() && it > 0.0 }.takeIf { it.isNotEmpty() }?.average()
+
+    fun offline(
+        entries: List<LocalAsrBenchmarkStore.OfflineEntry>,
+        routeId: String,
+        plannedPoints: Int,
+        whisper: Boolean,
+    ): Long? {
+        val pontos = entries.filter { it.routeId == routeId }
+            .flatMap { it.points }
+            .filter { it.valid && it.computeSeconds > 0.0 }
+        val media = media(pontos.map { it.computeSeconds }) ?: return null
+        val passadas = if (whisper) 2.0 else 3.0
+        val carga = entries.filter { it.routeId == routeId }.mapNotNull {
+            it.loadSecondsByRoute[routeId]
+        }.firstOrNull() ?: 0.0
+        return kotlin.math.round((carga + plannedPoints * passadas * media) * 1000.0).toLong()
+    }
+
+    fun streaming(
+        entries: List<LocalAsrBenchmarkStore.StreamingEntry>,
+        routeId: String,
+        plannedPoints: Int,
+        whisper: Boolean,
+    ): Long? {
+        val pontos = entries.filter { it.routeId == routeId }
+            .flatMap { it.points }
+            .filter { it.valid && it.audioSeconds > 0.0 && it.computeSeconds > 0.0 }
+        val media = media(pontos.map { it.computeSeconds }) ?: return null
+        val audio = if (whisper) 0.0 else (pontos.map { it.audioSeconds }.average())
+        return kotlin.math.round(plannedPoints * (audio + media) * 1000.0).toLong()
+    }
+}
+
+/** INT-4B §5.2 — identidade estável de um item de rota do Whisper no benchmark. */
+object WhisperBenchmarkIds {
+    fun routeKey(model: WhisperLocalModel, route: PreviewBlockRoute): String =
+        "whisper:${model.key}:${route.id}"
+
+    fun isWhisperRoute(routeId: String): Boolean = routeId.startsWith("whisper:")
+}
+
+/**
+ * INT-4B §5.2 — plano puro do benchmark do Whisper: threads por rota e as
+ * paradas (limite de 3 min por rota, térmica grave ou cancelamento).
+ *
+ * Threads: na NPU, só o valor atual; na CPU, o valor atual primeiro e depois
+ * 2, 4, 6 e 8, sem repetir e sem passar dos núcleos do aparelho.
+ */
+object WhisperBenchmarkPlanner {
+    const val ROUTE_LIMIT_MS: Long = 3L * 60L * 1000L
+    /** `PowerManager.THERMAL_STATUS_SEVERE` (constante Android, sem dependência). */
+    const val THERMAL_SEVERE: Int = 3
+
+    enum class Stop { NONE, ROUTE_LIMIT, THERMAL, CANCELLED }
+
+    fun threadsForRoute(route: PreviewBlockRoute, currentThreads: Int, cores: Int): List<Int> {
+        val nucleos = cores.coerceAtLeast(1)
+        val atual = currentThreads.coerceIn(1, nucleos)
+        if (route == PreviewBlockRoute.ORT_NPU || route == PreviewBlockRoute.ORT_HYBRID) {
+            return listOf(atual)
+        }
+        return (listOf(atual) + listOf(2, 4, 6, 8)).distinct().filter { it <= nucleos }
+    }
+
+    fun pointsForRoute(route: PreviewBlockRoute, currentThreads: Int, cores: Int): List<Int> =
+        threadsForRoute(route, currentThreads, cores)
+
+    fun stopReason(elapsedMs: Long, thermalStatus: Int, cancelled: Boolean): Stop = when {
+        cancelled -> Stop.CANCELLED
+        thermalStatus >= THERMAL_SEVERE -> Stop.THERMAL
+        elapsedMs >= ROUTE_LIMIT_MS -> Stop.ROUTE_LIMIT
+        else -> Stop.NONE
+    }
+
+    fun reasonText(stop: Stop): String = when (stop) {
+        Stop.NONE -> ""
+        Stop.ROUTE_LIMIT -> "incompleto: limite de 3 min por rota"
+        Stop.THERMAL -> "incompleto: térmica grave"
+        Stop.CANCELLED -> "cancelado"
+    }
+}
+
+/**
+ * INT-4B §5.4 — custo do bloco de 20 s **medido no próprio aparelho** para o
+ * Streaming emulado. Vale no lugar da tabela fixa com os mesmos limites de
+ * hoje; resultado incompleto ou com falha não substitui a tabela. A fonte
+ * carrega a data do teste para o motivo na tela.
+ */
+object WhisperBlockMeasurement {
+
+    fun deviceCost(
+        entries: List<LocalAsrBenchmarkStore.StreamingEntry>,
+        model: WhisperLocalModel,
+        route: PreviewBlockRoute,
+        currentThreads: Int,
+    ): PreviewBlockCostMeasurement? {
+        val key = WhisperBenchmarkIds.routeKey(model, route)
+        val entry = entries.filter { it.routeId == key && !it.incomplete }
+            .maxByOrNull { it.savedAtMs } ?: return null
+        val point = entry.points.firstOrNull {
+            it.valid && it.chunkMs == 20_000 && it.burstsMs.isNotEmpty() && it.threads == currentThreads
+        } ?: return null
+        val costS = point.burstsMs.sum() / 1000.0
+        if (!costS.isFinite() || costS <= 0.0) return null
+        val data = java.text.DateFormat.getDateTimeInstance(
+            java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT,
+            java.util.Locale.forLanguageTag("pt-BR"),
+        ).format(java.util.Date(entry.savedAtMs))
+        return PreviewBlockCostMeasurement(
+            model = model.previewModel,
+            route = route,
+            cost20sMaxS = costS,
+            source = "teste no aparelho em $data",
+            sessionMeasured = false,
+        )
     }
 }

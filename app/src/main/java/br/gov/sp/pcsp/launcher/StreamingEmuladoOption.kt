@@ -1,5 +1,6 @@
 package br.gov.sp.pcsp.launcher
 
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockCostMeasurement
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRouteAdmission
 
@@ -53,6 +54,8 @@ object StreamingEmuladoOption {
         route: PreviewBlockRoute?,
         storedPreference: Boolean?,
         whisperEnabled: Boolean = LocalAsrCatalog.WHISPER_PRODUCT_ENABLED,
+        /** INT-4B §5.4 — custo do bloco de 20 s medido no aparelho, se houver. */
+        deviceCost: PreviewBlockCostMeasurement? = null,
     ): StreamingEmuladoOptionState {
         val model = WhisperLocalModel.fromCatalogId(selectedModelId)
         val visible = whisperEnabled && model != null && model.streamId == selectedModelId
@@ -70,7 +73,15 @@ object StreamingEmuladoOption {
                 decisao = decisao,
             )
         }
-        val admissao = PreviewBlockRouteAdmission.decide(model.previewModel, route)
+        val admissao = if (deviceCost != null) {
+            PreviewBlockRouteAdmission.decideWithCost(
+                model.previewModel, route,
+                deviceCost.cost20sMaxS, deviceCost.source,
+                deviceCost.sessionMeasured, deviceCost.note,
+            )
+        } else {
+            PreviewBlockRouteAdmission.decide(model.previewModel, route)
+        }
         val decisao = StreamingEmuladoDecision.decidir(
             storedPreference, model.previewModel.label, admissao,
         )

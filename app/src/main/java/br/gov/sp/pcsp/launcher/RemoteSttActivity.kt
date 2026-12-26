@@ -1516,7 +1516,24 @@ class RemoteSttActivity : AppCompatActivity() {
                         else -> null
                     }
                 }
-                val admission = PreviewBlockRouteAdmission.decide(m.previewModel, route)
+                val threads = runCatching { WhisperOrtRoute.threadsEfetivos(applicationContext) }.getOrDefault(4)
+                val deviceCost = route?.let { r ->
+                    runCatching {
+                        WhisperBlockMeasurement.deviceCost(
+                            LocalAsrHost.benchmarkStore(applicationContext).loadStreamingEntries(),
+                            m, r, threads,
+                        )
+                    }.getOrNull()
+                }
+                val admission = if (deviceCost != null) {
+                    PreviewBlockRouteAdmission.decideWithCost(
+                        m.previewModel, route,
+                        deviceCost.cost20sMaxS, deviceCost.source,
+                        deviceCost.sessionMeasured, deviceCost.note,
+                    )
+                } else {
+                    PreviewBlockRouteAdmission.decide(m.previewModel, route)
+                }
                 val decision = StreamingEmuladoDecision.decidir(
                     LocalAsrSettings.whisperEmulatedStored(), m.previewModel.label, admission,
                 )
