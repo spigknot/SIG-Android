@@ -1733,31 +1733,21 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         return if (dateMs != null) "$base — ${fmtSavedAt(dateMs)}" else base
     }
 
-    private fun suggestWhisperThreadsOffline(points: List<LocalAsrRecommendation.OfflinePoint>): Int? {
-        val pontos = points.filter {
-            WhisperBenchmarkIds.isWhisperRoute(it.routeId) && it.valid &&
-                it.computeSeconds > 0.0 && it.audioSeconds > 0.0
-        }
-        if (pontos.isEmpty()) return null
-        val porThreads = pontos.groupBy { it.threads }.mapValues { (_, ps) ->
-            ps.map { it.audioSeconds / it.computeSeconds }.average()
-        }
-        return porThreads.entries
-            .sortedWith(compareByDescending<Map.Entry<Int, Double>> { it.value }.thenBy { it.key })
-            .firstOrNull()?.key
+    // INT-6A §2.2 — a sugestão global mora no seam puro e é a mesma para a
+    // tabela ao vivo e para a tabela salva: as duas usam o universo de pontos
+    // salvos por rota (o que falhou em qualquer rota medida continua no cálculo).
+    private fun sugerirThreadsOffline(points: List<LocalAsrRecommendation.OfflinePoint>): Int? {
+        val salvos = runCatching {
+            LocalAsrHost.benchmarkStore(applicationContext).loadOfflineEntries().flatMap { it.points }
+        }.getOrNull().orEmpty()
+        return WhisperThreadSuggestion.offline(salvos.ifEmpty { points })
     }
 
-    private fun suggestWhisperThreadsStreaming(points: List<LocalAsrRecommendation.StreamPoint>): Int? {
-        val pontos = points.filter {
-            WhisperBenchmarkIds.isWhisperRoute(it.routeId) && it.valid && it.burstsMs.isNotEmpty()
-        }
-        if (pontos.isEmpty()) return null
-        val porThreads = pontos.groupBy { it.threads }.mapValues { (_, ps) ->
-            ps.map { it.burstsMs.sum() }.average()
-        }
-        return porThreads.entries
-            .sortedWith(compareBy<Map.Entry<Int, Double>> { it.value }.thenBy { it.key })
-            .firstOrNull()?.key
+    private fun sugerirThreadsStreaming(points: List<LocalAsrRecommendation.StreamPoint>): Int? {
+        val salvos = runCatching {
+            LocalAsrHost.benchmarkStore(applicationContext).loadStreamingEntries().flatMap { it.points }
+        }.getOrNull().orEmpty()
+        return WhisperThreadSuggestion.streaming(salvos.ifEmpty { points })
     }
 
     private fun showOfflineBenchmarkResult(run: LocalAsrBenchmark.OfflineRun) {
@@ -1785,7 +1775,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         val dateOrNull = { routeId: String -> entryDates[routeId] ?: savedAtMs }
         showMeasurements(
             winner, recommendations, savedAtMs,
-            whisperThreads = suggestWhisperThreadsOffline(points),
+            whisperThreads = sugerirThreadsOffline(points),
             incomplete = incomplete,
         ) {
             for ((routeId, measurements) in points.groupBy { it.routeId }) {
@@ -1835,7 +1825,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         val dateOrNull = { routeId: String -> entryDates[routeId] ?: savedAtMs }
         showMeasurements(
             winner, recommendations, savedAtMs, allDelayed,
-            whisperThreads = suggestWhisperThreadsStreaming(points),
+            whisperThreads = sugerirThreadsStreaming(points),
             incomplete = incomplete,
         ) {
             for ((routeId, measurements) in points.groupBy { it.routeId }) {

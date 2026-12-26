@@ -2,6 +2,9 @@ package br.gov.sp.pcsp.launcher
 
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockAdmission
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
+import java.text.DecimalFormat
+import java.text.DecimalFormatSymbols
+import java.util.Locale
 
 /**
  * ADENDO ASW7D-02 §2.3 — **texto do botão "?"** do "Streaming emulado",
@@ -120,14 +123,43 @@ object StreamingEmuladoHelp {
             "Nos dois modos, o texto fica pronto em até 3 s depois de tocar em Parar.\n\n" +
             "Sua escolha fica salva."
 
+    /** INT-6A §2.1 — marca da fonte quando o custo foi medido no aparelho. */
+    private const val DEVICE_TEST_MARKER: String = "teste no aparelho em"
+
+    private val costFormat = DecimalFormat(
+        "0.###",
+        DecimalFormatSymbols(Locale.forLanguageTag("pt-BR")),
+    )
+
+    /**
+     * INT-6A §2.1 — texto do "?" na rota `whisper.cpp` com custo do aparelho.
+     * Cita a fonte datada e o valor; o texto do PC continua valendo quando o
+     * custo medido no aparelho não está em uso.
+     */
+    private fun whisperCppDeviceText(admissao: PreviewBlockAdmission): String {
+        val valor = admissao.cost20sMaxS
+            ?.let { "${costFormat.format(it)} s" }
+            ?: "custo não informado"
+        return "Streaming emulado (whisper.cpp)\n\n" +
+            "Nesta rota o texto aparece durante a fala como prévia, e cada bloco fechado é " +
+            "transcrito de novo para valer. O custo de um bloco de 20 s foi medido no aparelho: " +
+            "$valor (${admissao.source}). O intervalo entre os textos e o tempo depois de " +
+            "tocar em Parar ainda não foram medidos neste modelo.\n\n" +
+            "Sua escolha fica salva."
+    }
+
     /**
      * Texto final do "?": base + sufixo quando a rota não comporta o modo.
      * O motivo é o da admissão (`indisponível: …`, sem fonte) para a mensagem
      * ficar legível; a fonte continua no texto de ajuda da tela.
      */
     fun text(admissao: PreviewBlockAdmission? = null): String {
-        // INT-3A §2.3 — na rota whisper.cpp o "?" diz a verdade medida no PC.
+        // INT-3A §2.3 — na rota whisper.cpp o "?" diz a verdade medida no PC;
+        // INT-6A §2.1 — com custo do aparelho em uso, cita a fonte datada e o valor.
         if (admissao != null && admissao.route == PreviewBlockRoute.WHISPER_CPP && admissao.available) {
+            if (admissao.source?.contains(DEVICE_TEST_MARKER) == true) {
+                return whisperCppDeviceText(admissao)
+            }
             return if (admissao.sessionMeasured) CPP_BASE_TEXT else CPP_BLOCK_ONLY_TEXT
         }
         if (admissao == null || admissao.available) return BASE_TEXT

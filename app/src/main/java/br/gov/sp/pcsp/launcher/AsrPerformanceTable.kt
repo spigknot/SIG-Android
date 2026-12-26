@@ -26,7 +26,7 @@ internal class AsrPerformanceTable(context: Context, summary: String) : ScrollVi
         rows.addView(
             label(
                 "1º token: tempo até o primeiro texto disponível. No Whisper em streaming, a coluna " +
-                    "diz Bloco de 20 s (custo do bloco). A linha verde indica as threads sugeridas para cada modelo.",
+                    "diz Bloco de 20 s (custo do bloco). A linha verde indica o melhor ponto de cada rota.",
                 false,
             )
         )

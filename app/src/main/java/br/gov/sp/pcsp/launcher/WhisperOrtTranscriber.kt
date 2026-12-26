@@ -25,16 +25,23 @@ class WhisperOrtTranscriber(
     private val hopSamples: Int = DEFAULT_HOP_SAMPLES,
     private val clock: () -> Long = { System.nanoTime() },
     /**
-     * ASW5F §2.2 — `true` somente no caminho ao vivo: liga o teto dinâmico de
-     * tokens e o detector de repetição do decoder. O modo arquivo fica
-     * exatamente como antes (`false`).
+     * ASW5F §2.2 + INT-6A §2.3 — `true` no caminho ao vivo: liga o teto
+     * dinâmico de tokens e o detector de repetição do decoder. No arquivo o
+     * detector de repetição TAMBÉM vale; o teto dinâmico continua só no ao vivo.
      */
     private val aoVivo: Boolean = false,
 ) {
 
     private val generator = WhisperOrtGenerator(tokenizer, policy, clock)
-    private val loopAoVivo: WhisperOrtLiveLoopGuard? =
-        if (aoVivo) WhisperOrtLiveLoopGuard() else null
+    /**
+     * INT-6A §2.3 — Tiny × Onnx RT CPU em 30 s repetia "bem" até o teto de
+     * tokens porque o caminho de ARQUIVO não passava guard nenhum ao gerador.
+     * O detector (ciclo de 2 a 6 tokens repetido 4 vezes) passa a valer aqui
+     * também; o teto por duração segue exclusivo do ao vivo.
+     */
+    private val loopGuard: WhisperOrtLiveLoopGuard =
+        if (aoVivo) WhisperOrtLiveLoopGuard()
+        else WhisperOrtLiveLoopGuard(limitarTeto = false, detectarLoop = true)
 
     /**
      * Transcreve [pcm] (16 kHz mono float) usando [backend].
@@ -143,7 +150,7 @@ class WhisperOrtTranscriber(
                 features,
                 isCancelled,
                 cbJanela,
-                liveLoop = loopAoVivo,
+                liveLoop = loopGuard,
                 duracaoJanelaMs = usable * 1000L / WhisperOrtFrontend.SAMPLE_RATE,
             )
             val generation = geracao
@@ -255,7 +262,7 @@ class WhisperOrtTranscriber(
                 features,
                 isCancelled,
                 cbJanela,
-                liveLoop = loopAoVivo,
+                liveLoop = loopGuard,
                 duracaoJanelaMs = janela.usableSamples.toLong() * 1000L / WhisperOrtFrontend.SAMPLE_RATE,
             )
             emitProgress(onProgress, janela.offsetSamples + janela.usableSamples, pcm.size)
