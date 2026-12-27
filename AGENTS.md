@@ -37,11 +37,11 @@ no fluxo assíncrono sem teste novo no `AssemblyAiAsyncFlowTest` não está pron
 
 ## Hotspot local: Whisper / ORT / NPU (`RemoteSttActivity.kt`)
 
-`RemoteSttActivity` roda o Whisper local (CPU/GPU/ORT/NPU) no produto; rota e
-seletores ficam em `WhisperLocalModelActivity`/`ModelSettingsActivity`. Regras
-testáveis moram em seams puros; tabela por rota em
+`RemoteSttActivity` roda o Whisper local (CPU/GPU/ORT/NPU) no produto; rotas e
+seletores em `WhisperLocalModelActivity`/`ModelSettingsActivity`. Regras em
+seams puros; tabela por rota em
 [MODULE-MAP.md](MODULE-MAP.md#hotspots-e-detalhe-técnico). A página antiga
-(`WhisperActivity`) é só do laboratório (`src/whisperlab`).
+(`WhisperActivity`) é do laboratório (`src/whisperlab`).
 
 ## Seams puros (regra de negócio fora da Activity)
 
