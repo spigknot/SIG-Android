@@ -92,6 +92,7 @@ class Int6DCaudaPararTest {
         private val script: List<PreviewBlockDecode>,
         private val gateEmCurso: (() -> Boolean)? = null,
         private val gateFimDoBloco: ((Long, Long) -> Long?)? = null,
+        private val atrasoDecodeMs: Long = 0L,
     ) : PreviewBlockEngine {
         val calls = AtomicInteger()
         val viuGateEmCurso = AtomicBoolean(false)
@@ -106,6 +107,7 @@ class Int6DCaudaPararTest {
             if (gateFimDoBloco != null && gateFimDoBloco.invoke(record.wsSample, record.weSample) == null) {
                 viuBlocoSemPorta.set(true)
             }
+            if (atrasoDecodeMs > 0L) Thread.sleep(atrasoDecodeMs)
             return script.getOrElse(n) { script.last() }
         }
 
@@ -463,6 +465,202 @@ class Int6DCaudaPararTest {
             // A porta pode estar avaliando OUTRO bloco enquanto a cauda decodifica
             // (blocos distintos); a prova é a porta DESTE bloco já resolvida.
             assertFalse("conclusão chamou o motor sem a porta do bloco", engine.viuBlocoSemPorta.get())
+        } finally {
+            runCatching { s.close() }
+            cache.deleteRecursively()
+        }
+    }
+
+    // ---------------------------------------------------------------- INT-7 §2
+    // Texto devolvido pelo motor depois de a espera antes do motor esgotar:
+    // a porta é consultada de novo com o motor parado. NoSpeech confirmado
+    // descarta o texto do motor; Speech/falha/novo tempo esgotado o mantêm.
+
+    /**
+     * O caso da auditoria: a porta responde NoSpeech ENQUANTO o motor ainda
+     * trabalha e devolve texto. Até a INT-6D esse texto era publicado.
+     */
+    @Test(timeout = 30_000)
+    fun noSpeechQueChegaDuranteOMotorDescartaTextoDoMotor() {
+        val cache = tmp()
+        val gate = RoteiroGate(listOf(PreviewBlockGateOutcome.NoSpeech to 150L))
+        val engine = RoteiroEngine(
+            listOf(sucesso("frase inventada no silencio absoluto")),
+            { gate.emCurso.get() },
+            atrasoDecodeMs = 150L,
+        )
+        val s = session(cache, "int7-nospeech-durante-motor", gate)
+        try {
+            val pcm = speechLike(20)
+            assertTrue(s.onCapturePcm(pcmBytes(pcm)))
+            val total = pcm.size.toLong()
+            assertNotNull(s.onStop(total, inFlightRemainingMs = 0.0))
+            orchestrator(s, engine, stopGateTimeoutMs = 100L).drainStopTail()
+            assertEquals("o motor trabalhou uma vez", 1, engine.calls.get())
+            assertEquals("a segunda consulta encontra o veredito já decidido", 1, gate.calls.get())
+            val cauda = s.blocksSnapshot().last()
+            assertEquals(PreviewBlockState.NO_SPEECH, cauda.state)
+            assertEquals("sem retentativa depois de NoSpeech confirmado", 1, cauda.attempts)
+            assertEquals(JobTerminalState.NO_SPEECH, s.terminal(total))
+            val texto = s.exportText(total)
+            assertFalse("o texto do motor não pode aparecer: $texto", texto.contains("frase inventada"))
+            assertFalse("sem parcial: $texto", texto.contains("[PARCIAL"))
+            assertTrue(
+                "tempo esgotado da espera não pode virar Failure da porta: ${s.gateInfos().map { it.outcome }}",
+                s.gateInfos().none { it.outcome == "Failure" },
+            )
+        } finally {
+            runCatching { s.close() }
+            cache.deleteRecursively()
+        }
+    }
+
+    /** A porta responde NoSpeech durante a SEGUNDA espera (depois do motor). */
+    @Test(timeout = 30_000)
+    fun noSpeechQueChegaNaNovaEsperaDescartaTexto() {
+        val cache = tmp()
+        val gate = RoteiroGate(listOf(PreviewBlockGateOutcome.NoSpeech to 150L))
+        val engine = RoteiroEngine(listOf(sucesso("outra frase inventada")))
+        val s = session(cache, "int7-nospeech-na-nova-espera", gate)
+        try {
+            val pcm = speechLike(20)
+            assertTrue(s.onCapturePcm(pcmBytes(pcm)))
+            val total = pcm.size.toLong()
+            assertNotNull(s.onStop(total, inFlightRemainingMs = 0.0))
+            orchestrator(s, engine, stopGateTimeoutMs = 100L).drainStopTail()
+            assertEquals(1, engine.calls.get())
+            assertEquals(1, gate.calls.get())
+            val cauda = s.blocksSnapshot().last()
+            assertEquals(PreviewBlockState.NO_SPEECH, cauda.state)
+            assertEquals(JobTerminalState.NO_SPEECH, s.terminal(total))
+            val texto = s.exportText(total)
+            assertFalse("o texto do motor não pode aparecer: $texto", texto.contains("frase inventada"))
+            assertFalse("sem parcial: $texto", texto.contains("[PARCIAL"))
+            assertTrue(
+                "sem Failure da porta: ${s.gateInfos().map { it.outcome }}",
+                s.gateInfos().none { it.outcome == "Failure" },
+            )
+        } finally {
+            runCatching { s.close() }
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun speechTardioMantemTextoInteiroInclusiveAUltimaPalavra() {
+        val cache = tmp()
+        val gate = RoteiroGate(listOf(PreviewBlockGateOutcome.Speech to 150L))
+        val textoInteiro = "texto inteiro sem perder a última palavra"
+        val engine = RoteiroEngine(listOf(sucesso(textoInteiro)))
+        val s = session(cache, "int7-speech-tardio", gate)
+        try {
+            val pcm = speechLike(20)
+            assertTrue(s.onCapturePcm(pcmBytes(pcm)))
+            val total = pcm.size.toLong()
+            assertNotNull(s.onStop(total, inFlightRemainingMs = 0.0))
+            orchestrator(s, engine, stopGateTimeoutMs = 100L).drainStopTail()
+            assertEquals(1, engine.calls.get())
+            assertEquals(1, gate.calls.get())
+            val cauda = s.blocksSnapshot().last()
+            assertEquals(PreviewBlockState.SUCCESS, cauda.state)
+            assertEquals(JobTerminalState.SUCCESS, s.terminal(total))
+            val texto = s.exportText(total)
+            assertTrue("texto inteiro, inclusive a última palavra: $texto", texto.contains(textoInteiro))
+            assertTrue(
+                "Speech tardio não vira Failure: ${s.gateInfos().map { it.outcome }}",
+                s.gateInfos().none { it.outcome == "Failure" },
+            )
+        } finally {
+            runCatching { s.close() }
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun portaTravadaMantemTextoComT1Ate3sESemFailure() {
+        val cache = tmp()
+        val gate = RoteiroGate(listOf(PreviewBlockGateOutcome.Speech to 3_000L))
+        val texto = "texto mantido mesmo com a porta travada"
+        val engine = RoteiroEngine(listOf(sucesso(texto)))
+        val s = session(cache, "int7-porta-travada", gate)
+        try {
+            val pcm = speechLike(20)
+            assertTrue(s.onCapturePcm(pcmBytes(pcm)))
+            val total = pcm.size.toLong()
+            assertNotNull(s.onStop(total, inFlightRemainingMs = 0.0))
+            val t0 = System.nanoTime()
+            orchestrator(s, engine, stopGateTimeoutMs = 1_000L).drainStopTail()
+            val t1Ms = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue("T1 deve ser até 3 s: $t1Ms ms", t1Ms <= 3_000L)
+            assertTrue("a segunda espera de 1 s precisa ocorrer antes de manter o texto: $t1Ms ms", t1Ms >= 1_800L)
+            assertEquals(1, engine.calls.get())
+            assertEquals(1, gate.calls.get())
+            val cauda = s.blocksSnapshot().last()
+            assertEquals(PreviewBlockState.SUCCESS, cauda.state)
+            assertEquals(JobTerminalState.SUCCESS, s.terminal(total))
+            assertTrue("texto mantido: ${s.exportText(total)}", s.exportText(total).contains(texto))
+            assertTrue(
+                "porta travada não registra Failure: ${s.gateInfos().map { it.outcome }}",
+                s.gateInfos().none { it.outcome == "Failure" },
+            )
+        } finally {
+            runCatching { s.close() }
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun cancelarNaNovaEsperaNaoPublicaTexto() {
+        val cache = tmp()
+        val gate = RoteiroGate(listOf(PreviewBlockGateOutcome.Speech to 3_000L))
+        val texto = "texto que nao pode ser publicado"
+        val engine = RoteiroEngine(listOf(sucesso(texto)))
+        val s = session(cache, "int7-cancelar-na-nova-espera", gate)
+        val cancelado = AtomicBoolean(false)
+        try {
+            val pcm = speechLike(20)
+            assertTrue(s.onCapturePcm(pcmBytes(pcm)))
+            val total = pcm.size.toLong()
+            assertNotNull(s.onStop(total, inFlightRemainingMs = 0.0))
+            val orch = orchestrator(s, engine, stopGateTimeoutMs = 1_000L) { cancelado.get() }
+            val t = Thread { orch.drainStopTail() }
+            t.start()
+            val limite = System.nanoTime() + 5_000_000_000L
+            while (engine.calls.get() == 0 && System.nanoTime() < limite) Thread.sleep(5)
+            assertEquals("o motor precisa ter devolvido texto", 1, engine.calls.get())
+            // O motor acabou de voltar (≈1 s); a segunda espera vai até ≈2 s.
+            Thread.sleep(150L)
+            cancelado.set(true)
+            t.join(5_000L)
+            assertFalse("a cauda precisa encerrar ao cancelar", t.isAlive)
+            assertEquals(JobTerminalState.CANCELLED, s.terminal(total))
+            val exportado = s.exportText(total)
+            assertFalse("cancelar na segunda espera não publica o texto: $exportado", exportado.contains("texto que nao pode"))
+            assertEquals("não decodifica de novo", 1, engine.calls.get())
+        } finally {
+            cancelado.set(true)
+            runCatching { s.close() }
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun portaQueRespondeuATempoNaoGeraSegundaConsulta() {
+        val cache = tmp()
+        val gate = RoteiroGate(listOf(PreviewBlockGateOutcome.Speech to 5L))
+        val texto = "texto com porta a tempo"
+        val engine = RoteiroEngine(listOf(sucesso(texto)))
+        val s = session(cache, "int7-porta-a-tempo", gate)
+        try {
+            val pcm = speechLike(20)
+            assertTrue(s.onCapturePcm(pcmBytes(pcm)))
+            val total = pcm.size.toLong()
+            assertNotNull(s.onStop(total, inFlightRemainingMs = 0.0))
+            orchestrator(s, engine, stopGateTimeoutMs = 1_000L).drainStopTail()
+            assertEquals("porta a tempo não é consultada de novo", 1, gate.calls.get())
+            assertEquals(1, engine.calls.get())
+            assertEquals(PreviewBlockState.SUCCESS, s.blocksSnapshot().last().state)
+            assertTrue(s.exportText(total).contains(texto))
         } finally {
             runCatching { s.close() }
             cache.deleteRecursively()

@@ -572,6 +572,26 @@ class PreviewBlockOrchestrator(
         // Speech ou nova falha mantêm a regra da INT-6C.
         var gateFinal = gate
         var decodeFinal = decode
+        // INT-7 §2 — texto devolvido pelo motor depois de a espera antes do
+        // motor esgotar (gate == null): com o motor parado, consulta de novo a
+        // porta pelo mesmo limite e sem registrar Failure. NoSpeech
+        // confirmado descarta o texto do motor; Speech, falha ou novo tempo
+        // esgotado o mantêm. Cancelar/sair da tela encerra sem publicar.
+        if (awaitGate && gate == null &&
+            decode.kind == PreviewBlockDecodeKind.SUCCESS && decode.text.isNotBlank()
+        ) {
+            val nova = session.awaitGateOutcomeBeforeMotor(rec.index, gateWaitMs, ::abortWait)
+            if (abortWait()) {
+                session.markCancelled()
+                return rec
+            }
+            if (nova is PreviewBlockGateOutcome.NoSpeech) {
+                gateFinal = nova
+                decodeFinal = decodeFinal.copy(kind = PreviewBlockDecodeKind.NO_SPEECH, text = "")
+            } else if (nova != null) {
+                gateFinal = nova
+            }
+        }
         if (awaitGate && (gate == null || gate is PreviewBlockGateOutcome.Failure) &&
             (decode.kind == PreviewBlockDecodeKind.NO_SPEECH ||
                 decode.kind == PreviewBlockDecodeKind.FAILED) &&
