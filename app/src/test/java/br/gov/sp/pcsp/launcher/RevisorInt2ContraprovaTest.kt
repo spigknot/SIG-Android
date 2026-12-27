@@ -6,8 +6,10 @@ import br.gov.sp.pcsp.launcher.livestream.LiveRouteReferenceCost
 import br.gov.sp.pcsp.launcher.livestream.LiveThermalReading
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecode
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecodeKind
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRecord
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechRule
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -101,6 +103,54 @@ class RevisorInt2ContraprovaTest {
     private fun feed(s: WhisperLiveSession, x: ShortArray) { var o = 0; while (o < x.size) { val n = minOf(320, x.size - o); s.offer(x.copyOfRange(o, o + n)); o += n } }
     private fun ate(ms: Long, c: () -> Boolean): Boolean { val d = System.nanoTime() + ms * 1_000_000L; while (System.nanoTime() < d) { if (c()) return true; Thread.sleep(3) }; return c() }
 
+    /**
+     * INT-6C §2 — oráculo de fala pela AMOSTRA ESPERADA (não pelo estado que o
+     * código sob teste produziu): todo bloco que contém amostra não nula no
+     * áudio de entrada tem de terminar SUCCESS com o texto do decodificador
+     * correspondente; bloco integralmente zerado tem de ser NO_SPEECH; o texto
+     * final tem de terminar pela palavra do último bloco com fala.
+     */
+    private fun violacoesDeFala(
+        x: ShortArray,
+        blocos: List<PreviewBlockRecord>,
+        finalText: String,
+    ): List<String> {
+        val out = ArrayList<String>()
+        if (blocos.isEmpty()) return listOf("sem blocos")
+        if (blocos.first().wsSample != 0L) out.add("primeiro bloco não começa em 0")
+        if (blocos.last().weSample != x.size.toLong()) out.add("fim ${blocos.last().weSample} != áudio ${x.size}")
+        for (i in 1 until blocos.size) {
+            if (blocos[i].wsSample != blocos[i - 1].weSample) {
+                out.add("partição não contígua entre ${i - 1} e $i")
+            }
+        }
+        val comFala = ArrayList<PreviewBlockRecord>()
+        for (b in blocos) {
+            val ini = b.wsSample.coerceIn(0L, x.size.toLong()).toInt()
+            val fim = b.weSample.coerceIn(0L, x.size.toLong()).toInt()
+            var temFala = false
+            for (i in ini until fim) {
+                if (x[i].toInt() != 0) { temFala = true; break }
+            }
+            if (temFala) {
+                comFala.add(b)
+                if (b.state != PreviewBlockState.SUCCESS) {
+                    out.add("bloco ${b.index} [$ini,$fim) tem amostra não nula mas estado=${b.state}")
+                } else if (b.text.trim() != "b${b.index}") {
+                    out.add("bloco ${b.index} [$ini,$fim) tem fala mas texto='${b.text}'")
+                }
+            } else if (b.state != PreviewBlockState.NO_SPEECH) {
+                out.add("bloco ${b.index} [$ini,$fim) é silêncio digital mas estado=${b.state}")
+            }
+        }
+        if (comFala.isEmpty()) out.add("nenhum bloco com fala no áudio esperado")
+        val esperado = comFala.joinToString(" ") { "b${it.index}" }
+        if (!finalText.trim().endsWith(esperado)) {
+            out.add("texto final '$finalText' não termina com '$esperado' (última palavra)")
+        }
+        return out
+    }
+
     /** A — bloco pendente com mais de 30 s de idade no Parar não pode sumir do texto final. */
     @Test(timeout = 60_000)
     fun a_conclusaoNaoPerdeBlocoForaDosUltimos30s() {
@@ -115,15 +165,42 @@ class RevisorInt2ContraprovaTest {
         val blocos = b.ctl().blocks!!.track.blocks
         println("A geometria=" + blocos.map { "${it.index}[${it.wsSample / 16000.0}-${it.weSample / 16000.0}]${it.state}:${it.error}" })
         println("A conclusao=$rotas"); println("A T2=${b.sink.t2()} terminal=${b.ctl().t2?.terminal}")
-        // INT-6B §2 — bloco que o segmentador marcou sem fala (a cauda de 20 ms
-        // depois da última fala) resolve como NO_SPEECH sem decodificar e não é
-        // trecho perdido; o que não pode sumir é o bloco com fala.
-        val perdido = blocos.filter {
-            it.state.name != "SUCCESS" && it.state.name != "NO_SPEECH"
-        }
-        for (p in perdido) assertNotNull("o WAV da sessao tem o audio do bloco ${p.index}", b.ctl().blocks!!.readSessionAudioPcm(p.wsSample, p.weSample))
+        // INT-6C §2 — nada de "qualquer NO_SPEECH serve": o oráculo confere os
+        // intervalos com fala contra as AMOSTRAS da entrada, o texto de cada
+        // bloco e a última palavra do texto final.
+        val finalText = b.sink.t2()!!.substringAfter(":partial=").substringAfter(':')
+        val violacoes = violacoesDeFala(x, blocos, finalText)
+        for (p in blocos) assertNotNull("o WAV da sessao tem o audio do bloco ${p.index}", b.ctl().blocks!!.readSessionAudioPcm(p.wsSample, p.weSample))
         b.s.close()
-        assertTrue("blocos perdidos no texto final: ${perdido.map { it.index to it.error }}", perdido.isEmpty())
+        assertTrue("oráculo de fala (intervalos+texto+última palavra): ${violacoes.joinToString("; ")}", violacoes.isEmpty())
+    }
+
+    /** INT-6C §2 — suprimir um bloco com fala tem de matar o oráculo (não é prova decorativa). */
+    @Test(timeout = 40_000)
+    fun a2_oraculoDeFalaMataBlocoSuprimido() {
+        val b = build(temp.newFolder(), true, Dec())
+        b.s.start()
+        try {
+            val x = silencio(20) + fala(100) + silencio(50)
+            feed(b.s, x)
+            assertTrue("bloco formado", ate(5_000) { (b.ctl().blocks?.track?.blocks?.size ?: 0) >= 1 })
+            b.s.stop()
+            assertTrue("T2", ate(15_000) { b.sink.t2() != null })
+            val blocos = b.ctl().blocks!!.track.blocks.toList()
+            val finalText = b.sink.t2()!!.substringAfter(":partial=").substringAfter(':')
+            val limpo = violacoesDeFala(x, blocos, finalText)
+            assertTrue("linha de base sem violação: ${limpo.joinToString("; ")}", limpo.isEmpty())
+            val alvo = blocos.first { bl ->
+                (bl.wsSample until bl.weSample).any { i -> i < x.size && x[i.toInt()].toInt() != 0 }
+            }
+            val suprimido = blocos.map {
+                if (it.index == alvo.index) it.copy(state = PreviewBlockState.NO_SPEECH, text = "") else it
+            }
+            val violacoes = violacoesDeFala(x, suprimido, finalText)
+            assertTrue("suprimir o bloco ${alvo.index} com fala tem de matar a prova", violacoes.isNotEmpty())
+        } finally {
+            b.s.close()
+        }
     }
 
     /** B — Parar logo depois de abrir não pode ser esquecido. */

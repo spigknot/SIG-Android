@@ -25,11 +25,14 @@ import kotlin.math.min
  *   (300 ms) pelo mesmo estado de energia e corta no início dela; sem essa
  *   corrida, usa o quadro de menor energia dos últimos 2 s (empate: o mais
  *   antigo). Partição contígua e contexto 0;
- * - INT-6B §2 — `hasSpeech` da regra efetiva é `hasSpeechIn(ws, we)`: o bloco
- *   com pelo menos um quadro-de-fala continua candidato à porta Silero por
- *   bloco (`PreviewBlockSpeechGate`), que decide `NO_SPEECH` sem decodificar;
- *   o bloco sem nenhum quadro-de-fala já nasce `NO_SPEECH` sem chamar o motor
- *   e sem esperar a porta (inclusive a cauda do Parar).
+ * - INT-6C §2 — a energia NÃO dá baixa definitiva em áudio incerto. O
+ *   `hasSpeech` da regra efetiva só é falso para **silêncio digital provável**:
+ *   todas as amostras de `[ws, we)` são zero, incluindo as que ainda não
+ *   formam quadro completo. Todo o resto (mesmo sem contraste de energia)
+ *   continua candidato à porta Silero por bloco (`PreviewBlockSpeechGate`),
+ *   que decide `NO_SPEECH` sem decodificar; falha/timeout da porta nunca é
+ *   `NoSpeech`. `hasSpeechIn`/`speechFramesIn` seguem como indício de energia
+ *   para cortes, relógio de fala e o controle legado.
  *
  * A regra [PreviewBlockSpeechRule.ASW7A2_LEGACY] é o controle das 36
  * geometrias da ASW6A/C20-X0 (limiar `min(p10+3, −48)`, pausa 400 ms, teto no
@@ -62,6 +65,8 @@ class PreviewBlockSegmenter(
     private val ring = DoubleArray(lookbackFrames)
     /** Ring do quadro-de-fala por índice absoluto de quadro. */
     private val speechRing = BooleanArray(lookbackFrames)
+    /** Ring do quadro integralmente zerado (silêncio digital provável). */
+    private val zeroRing = BooleanArray(lookbackFrames)
     /** Ring do quadro quieto (pausa/teto) por índice absoluto de quadro. */
     private val quietRing = BooleanArray(lookbackFrames)
     private var energySpeechState: Boolean = false
@@ -122,6 +127,7 @@ class PreviewBlockSegmenter(
         speechFramesTotal = 0L
         nextIndex = 0
         java.util.Arrays.fill(speechRing, false)
+        java.util.Arrays.fill(zeroRing, false)
         java.util.Arrays.fill(quietRing, false)
         energySpeechState = false
     }
@@ -216,7 +222,11 @@ class PreviewBlockSegmenter(
     private fun processFrame(frame: ShortArray) {
         val i = frameCount
         var sum = 0.0
-        for (v in frame) sum += v.toDouble() * v.toDouble()
+        var allZero = true
+        for (v in frame) {
+            sum += v.toDouble() * v.toDouble()
+            if (v.toInt() != 0) allZero = false
+        }
         val rms = kotlin.math.sqrt(sum / frame.size)
         val db = if (rms <= 0.0) -90.0 else 20.0 * kotlin.math.log10(rms / 32768.0)
         ring[ringIndex(i)] = db
@@ -238,6 +248,7 @@ class PreviewBlockSegmenter(
             legacyPause = false
         }
         speechRing[ringIndex(i)] = speechFrame
+        zeroRing[ringIndex(i)] = allZero
         quietRing[ringIndex(i)] = quietFrame
         if (speechFrame) speechFramesTotal += 1L
 
@@ -396,6 +407,43 @@ class PreviewBlockSegmenter(
         k in (frameCount - lookbackFrames) until frameCount && speechRing[ringIndex(k)]
 
     /**
+     * INT-6C §2 — o trecho `[ws, we)` é **silêncio digital provável**?
+     *
+     * Só devolve `true` quando TODAS as amostras do trecho são zero e o
+     * trecho está inteiramente dentro do que foi observado (ring + quadro
+     * parcial em formação). Amostras não nulas fora do último quadro completo
+     * contam. Qualquer dúvida — trecho fora do ring, não observado, parcial —
+     * devolve `false`: a única resposta segura é "pode haver fala".
+     */
+    fun isProvablySilent(ws: Long, we: Long): Boolean {
+        if (we <= ws || ws < 0L || we > totalSamples) return false
+        val firstFrame = ws / frameSamples
+        val lastFrame = (we - 1L) / frameSamples
+        val oldest = frameCount - lookbackFrames
+        if (firstFrame < oldest.coerceAtLeast(0L)) return false
+        var k = firstFrame
+        while (k <= lastFrame) {
+            if (k < frameCount) {
+                if (!zeroRing[ringIndex(k)]) return false
+            } else if (k == frameCount) {
+                // Quadro em formação: olha exatamente as amostras do trecho.
+                val need = minOf(frameSamples.toLong(), we - k * frameSamples).toInt()
+                if (need <= 0) return false
+                if (partialLen < need) return false
+                var j = 0
+                while (j < need) {
+                    if (partial[j].toInt() != 0) return false
+                    j++
+                }
+            } else {
+                return false
+            }
+            k++
+        }
+        return true
+    }
+
+    /**
      * ASW7E3 §2.1 — quantos quadros-de-fala (de 20 ms cada) existem no trecho
      * `[wsSample, weSample)`. Só quadros completos dentro do trecho contam e só
      * o que ainda está no ring (24 s > teto de 20 s do bloco) é observável.
@@ -416,11 +464,12 @@ class PreviewBlockSegmenter(
 
     private fun emit(ws: Long, we: Long, kind: PreviewBlockClose, hasSpeech: Boolean? = null) {
         if (we <= ws) return
-        // INT-6B §2 — o segmentador já marca `hasSpeech` (regra efetiva: presença
-        // de quadro-de-fala); bloco sem fala não vai ao motor nem à porta Silero.
+        // INT-6C §2 — regra efetiva: só silêncio digital provável dispensa a
+        // porta/motor. O controle legado mantém a classificação de energia.
         val speech = when {
             hasSpeech != null -> hasSpeech
-            else -> hasSpeechIn(ws, we)
+            rule == PreviewBlockSpeechRule.ASW7A2_LEGACY -> hasSpeechIn(ws, we)
+            else -> !isProvablySilent(ws, we)
         }
         closed.add(PreviewBlockWindow(nextIndex++, ws, we, kind, hasSpeech = speech))
     }

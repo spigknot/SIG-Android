@@ -441,9 +441,16 @@ class PreviewBlockOrchestrator(
                 }
                 val wallMs = clockMs() - t0
                 session.agenda.endDecode()
-                val after = session.completeDecode(rec.index, decode)
+                // INT-6C §2 — ausência/erro nunca é NoSpeech: bloco sem
+                // confirmação de silêncio retenta UMA vez na mesma rota; se
+                // continuar vazio, vira PARTIAL com o intervalo do trecho.
+                val requeued = retentarSemFala(rec, decode, gate)
+                val finalDecode = if (requeued == null) {
+                    converterVazioSemConfirmacaoEmParcial(rec, decode, gate)
+                } else decode
+                val after = requeued ?: session.completeDecode(rec.index, finalDecode)
                 concluidos += 1
-                hooks.onConclusionBlockDecoded(rec, from, to, decode, after, wallMs)
+                hooks.onConclusionBlockDecoded(rec, from, to, finalDecode, after, wallMs)
                 hooks.onPublishConclusionText()
             } finally {
                 session.agenda.endDecode()
@@ -509,8 +516,53 @@ class PreviewBlockOrchestrator(
         // Libera o motor antes de fechar o bloco; o try/finally do chamador
         // cobre qualquer exceção anterior.
         session.agenda.endDecode()
-        val after = session.completeDecode(rec.index, decode)
-        hooks.onBlockDecoded(rec, from, upTo, decode, after, gate, wallMs)
+        // INT-6C §2 — sem NoSpeech confirmado, vazio/falha retenta uma vez na
+        // mesma rota; persistindo, o bloco fechado vira FAILED (PARTIAL com o
+        // intervalo), nunca sucesso.
+        val requeued = retentarSemFala(rec, decode, gate)
+        val finalDecode = if (requeued == null) {
+            converterVazioSemConfirmacaoEmParcial(rec, decode, gate)
+        } else decode
+        val after = requeued ?: session.completeDecode(rec.index, finalDecode)
+        hooks.onBlockDecoded(rec, from, upTo, finalDecode, after, gate, wallMs)
         return after
+    }
+
+    /**
+     * INT-6C §2 — vazio/falha de inferência num bloco que não teve `NoSpeech`
+     * confirmado pela porta devolve o bloco para UMA retentativa na mesma rota.
+     * O controle legado e o streaming direto (sem blocos) ficam de fora.
+     */
+    private fun retentarSemFala(
+        rec: PreviewBlockRecord,
+        decode: PreviewBlockDecode,
+        gate: PreviewBlockGateOutcome?,
+    ): PreviewBlockRecord? {
+        if (session.rule != br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechRule.CORTE_NO_SILENCIO) return null
+        if (gate is PreviewBlockGateOutcome.NoSpeech) return null
+        if (decode.kind != PreviewBlockDecodeKind.NO_SPEECH &&
+            decode.kind != PreviewBlockDecodeKind.FAILED
+        ) return null
+        return session.requeueUnconfirmedSpeech(rec.index)
+    }
+
+    /**
+     * INT-6C §2 — se a retentativa já foi usada e a decodificação ainda voltou
+     * vazia sem `NoSpeech` confirmado, o bloco vira `FAILED`: a trilha marca
+     * `[PARCIAL mm:ss-mm:ss]` e o terminal é `PARTIAL`, nunca `SUCCESS`.
+     */
+    private fun converterVazioSemConfirmacaoEmParcial(
+        rec: PreviewBlockRecord,
+        decode: PreviewBlockDecode,
+        gate: PreviewBlockGateOutcome?,
+    ): PreviewBlockDecode {
+        if (session.rule != br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechRule.CORTE_NO_SILENCIO) return decode
+        if (gate is PreviewBlockGateOutcome.NoSpeech) return decode
+        if (decode.kind != PreviewBlockDecodeKind.NO_SPEECH || !rec.speechRetried) return decode
+        return decode.copy(
+            kind = PreviewBlockDecodeKind.FAILED,
+            error = "sem fala reconhecida em [${rec.wsSample},${rec.weSample}) após retentativa na mesma rota" +
+                (decode.error?.let { ": $it" } ?: ""),
+        )
     }
 }

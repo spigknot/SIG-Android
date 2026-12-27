@@ -43,9 +43,13 @@ import java.util.concurrent.PriorityBlockingQueue
  * como fala e vai para o recibo. No Parar, a porta do último bloco roda em
  * paralelo com o decode da cauda ([awaitGateOutcome]) e o texto só entra se a
  * porta aprovar ou falhar.
- * INT-6B §2: o bloco que o segmentador já marcou sem fala (`hasSpeech=false`,
- * inclusive a cauda e as partes do plano do Parar) vira `NO_SPEECH` direto,
- * sem motor e sem entrar na porta do Silero.
+ * INT-6C §2: o bloco que o segmentador marcou como silêncio digital provável
+ * (`hasSpeech=false`, todas as amostras de `[ws, we)` zeradas, inclusive as
+ * sobras fora do último quadro completo) vira `NO_SPEECH` direto, sem motor e
+ * sem entrar na porta do Silero. Qualquer áudio incerto continua indo à porta
+ * (ou ao motor, sem porta ativa): energia não dá baixa definitiva em fala.
+ * `NoSpeech` da porta é a única confirmação de silêncio sem decodificar;
+ * ausência, erro, dados incompletos e timeout nunca valem `NoSpeech`.
  *
  * A regra pedida é a regra efetiva: **não existe fallback** para limiar
  * relativo. Detector ausente ao iniciar ⇒ a admissão do modo fica indisponível
@@ -484,6 +488,15 @@ class PreviewBlockSession(
     }
 
     /**
+     * INT-6C §2 — devolve ao trabalho um bloco cuja decodificação voltou vazia
+     * ou falhou sem `NoSpeech` confirmado pela porta, para UMA retentativa na
+     * mesma rota. O track controla o flag único (`speechRetried`).
+     */
+    fun requeueUnconfirmedSpeech(index: Int): PreviewBlockRecord? = synchronized(lock) {
+        track.requeueUnconfirmedSpeech(index)
+    }
+
+    /**
      * PCM de um bloco/fatia para o decode: no T1/anterior ao fim vem do buffer
      * da sessão (chamador decide a fonte); na conclusão vem do WAV da sessão
      * via [readSessionAudioPcm].
@@ -549,9 +562,14 @@ class PreviewBlockSession(
         for (p in plan.parts) {
             val ends = p.weSample == plan.openWeSample
             val close = if (ends) PreviewBlockClose.STOP else PreviewBlockClose.SPLIT
-            // INT-6B §2 — cada parte do plano do Parar herda a marca de fala do
-            // segmentador: a cauda sem fala não é decodificada nem espera a porta.
-            val speech = segmenter.hasSpeechIn(p.wsSample, p.weSample)
+            // INT-6C §2 — a única dispensa sem porta é o silêncio digital
+            // provável (todas as amostras zero, inclusive as sobras). O resto
+            // das partes herda a porta do bloco aberto inteiro.
+            val speech = if (rule == PreviewBlockSpeechRule.ASW7A2_LEGACY) {
+                segmenter.hasSpeechIn(p.wsSample, p.weSample)
+            } else {
+                !segmenter.isProvablySilent(p.wsSample, p.weSample)
+            }
             val w = PreviewBlockWindow(track.blocks.size, p.wsSample, p.weSample, close, hasSpeech = speech)
             val rec = if (!speech) {
                 track.addClosed(w)
@@ -814,6 +832,17 @@ class PreviewBlockSession(
         if (pcm == null) {
             return PreviewBlockGateEvaluation(
                 PreviewBlockGateOutcome.Failure("PCM do bloco indisponível [$ws,$we)"),
+                0.0,
+            )
+        }
+        val esperado = ((we - ws) * 2L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        if (we > segmenter.samplesConsumed || pcm.size != esperado) {
+            // INT-6C §2 — dado incompleto nunca é NoSpeech: sem o trecho
+            // inteiro a porta não pode dar baixa definitiva em fala.
+            return PreviewBlockGateEvaluation(
+                PreviewBlockGateOutcome.Failure(
+                    "PCM do bloco incompleto [$ws,$we): ${pcm.size} B, esperado $esperado B",
+                ),
                 0.0,
             )
         }

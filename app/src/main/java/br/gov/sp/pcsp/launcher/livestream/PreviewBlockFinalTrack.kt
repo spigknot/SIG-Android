@@ -185,6 +185,29 @@ class PreviewBlockFinalTrack(
         return updated
     }
 
+    /**
+     * INT-6C §2 — a decodificação voltou vazia (ou falhou) num bloco que NÃO
+     * foi confirmado como silêncio pela porta. Ausência de texto/erro nunca é
+     * `NoSpeech`: devolve o bloco ao estado anterior para UMA retentativa na
+     * mesma rota (o flag `speechRetried` impede laço). Devolve `null` quando a
+     * retentativa já foi usada ou o bloco não está em voo.
+     */
+    fun requeueUnconfirmedSpeech(index: Int): PreviewBlockRecord? {
+        require(index in list.indices) { "bloco inexistente: $index" }
+        val rec = list[index]
+        if (rec.state != PreviewBlockState.IN_FLIGHT || rec.speechRetried) return null
+        val back = if (rec.deferred) PreviewBlockState.CONCLUDING else PreviewBlockState.PENDING
+        val next = rec.copy(
+            state = back,
+            speechRetried = true,
+            inFlightEndSample = 0L,
+            error = null,
+        )
+        list[index] = next
+        invalidate()
+        return next
+    }
+
     /** Marca o Parar pedido: aberto passa a terminar `PARTIAL` e a conclusão é devida. */
     fun markStopRequested() {
         stopRequested = true
@@ -587,6 +610,8 @@ data class PreviewBlockRecord(
     val inFlightEndSample: Long = 0L,
     /** A única retentativa de I/O já foi usada. */
     val ioRetried: Boolean = false,
+    /** INT-6C §2 — a retentativa única por decodificação vazia/falha sem fala já foi usada. */
+    val speechRetried: Boolean = false,
 ) {
     val durationMs: Long get() = (weSample - wsSample) * 1000L / 16_000L
     /** Janela decodificada: bloco + pad de zeros do Parar/EOF. */

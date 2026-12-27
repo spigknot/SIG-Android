@@ -5,7 +5,9 @@ import br.gov.sp.pcsp.launcher.livestream.LiveRouteCost
 import br.gov.sp.pcsp.launcher.livestream.LiveThermalReading
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecode
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockDecodeKind
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRecord
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechRule
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -209,6 +211,49 @@ class WhisperLiveSessionTest {
         return condition()
     }
 
+    /**
+     * INT-6C §2 — oráculo pela AMOSTRA ESPERADA (não pelo estado produzido):
+     * bloco com qualquer amostra não nula tem de ser SUCCESS com o texto do
+     * decodificador (`b<índice>`); bloco todo zero tem de ser NO_SPEECH; o
+     * texto final tem de terminar pela palavra do último bloco com fala.
+     */
+    private fun violacoesDeFala(
+        entrada: ShortArray,
+        blocos: List<PreviewBlockRecord>,
+        finalText: String,
+    ): List<String> {
+        val out = ArrayList<String>()
+        if (blocos.isEmpty()) return listOf("sem blocos")
+        if (blocos.first().wsSample != 0L) out.add("primeiro bloco não começa em 0")
+        if (blocos.last().weSample != entrada.size.toLong()) out.add("fim != áudio esperado")
+        for (i in 1 until blocos.size) {
+            if (blocos[i].wsSample != blocos[i - 1].weSample) out.add("partição não contígua em $i")
+        }
+        val comFala = ArrayList<PreviewBlockRecord>()
+        for (b in blocos) {
+            val ini = b.wsSample.coerceIn(0L, entrada.size.toLong()).toInt()
+            val fim = b.weSample.coerceIn(0L, entrada.size.toLong()).toInt()
+            var temFala = false
+            for (i in ini until fim) if (entrada[i].toInt() != 0) { temFala = true; break }
+            if (temFala) {
+                comFala.add(b)
+                if (b.state != PreviewBlockState.SUCCESS) {
+                    out.add("bloco ${b.index} [$ini,$fim) tem amostra não nula mas estado=${b.state}")
+                } else if (b.text.trim() != "b${b.index}") {
+                    out.add("bloco ${b.index} tem fala mas texto='${b.text}'")
+                }
+            } else if (b.state != PreviewBlockState.NO_SPEECH) {
+                out.add("bloco ${b.index} [$ini,$fim) é zeros mas estado=${b.state}")
+            }
+        }
+        if (comFala.isEmpty()) out.add("nenhum bloco com fala")
+        val esperado = comFala.joinToString(" ") { "b${it.index}" }
+        if (!finalText.trim().endsWith(esperado)) {
+            out.add("texto final '$finalText' não termina com '$esperado' (última palavra)")
+        }
+        return out
+    }
+
     @Test(timeout = 20_000)
     fun streamingDireto_T1T2UmaVezComMesmoTextoEAtualizacoesEmOrdem() {
         val dir = temp.newFolder("direto")
@@ -243,7 +288,8 @@ class WhisperLiveSessionTest {
         val b = build(dir, previewBlocksMode = true, decoder = decoder)
         b.session.start()
         try {
-            feed(b.session, silenceSamples(100) + speechSamples(100) + silenceSamples(50))
+            val entrada = silenceSamples(100) + speechSamples(100) + silenceSamples(50)
+            feed(b.session, entrada)
             assertTrue(
                 "bloco 0 resolvido",
                 waitUntil {
@@ -284,7 +330,8 @@ class WhisperLiveSessionTest {
         val b = build(dir, previewBlocksMode = true, decoder = decoder, blockPreviewEnabled = false)
         b.session.start()
         try {
-            feed(b.session, silenceSamples(100) + speechSamples(100) + silenceSamples(50))
+            val entrada = silenceSamples(100) + speechSamples(100) + silenceSamples(50)
+            feed(b.session, entrada)
             assertTrue(
                 "bloco 0 resolvido",
                 waitUntil {
@@ -297,16 +344,56 @@ class WhisperLiveSessionTest {
             assertEquals("variante C não chama a prévia", 0, decoder.windowCalls.get())
             assertTrue("blocos decodificados", decoder.blockCalls.get() > 0)
             val blocks = b.controller().blocks!!.track.blocks
-            val decodificados = decoder.blockCalls.get()
+            val comFala = blocks.filter { bl ->
+                (bl.wsSample until bl.weSample).any { i -> i < entrada.size && entrada[i.toInt()].toInt() != 0 }
+            }
+            val finalText = b.controller().finalText
+            val violacoes = violacoesDeFala(entrada, blocks, finalText)
             assertEquals(
                 "cada bloco fechado com fala decodifica uma única vez (sem fatia de 2 s)",
-                blocks.count { it.state.name == "SUCCESS" }, decodificados,
+                comFala.size, decoder.blockCalls.get(),
             )
-            val finalText = b.controller().finalText
-            assertTrue("texto final tem bloco: $finalText", finalText.contains("b0"))
+            assertTrue(
+                "oráculo de fala (intervalos+texto+última palavra): ${violacoes.joinToString("; ")}",
+                violacoes.isEmpty(),
+            )
             assertFalse("prévia fora do texto final: $finalText", finalText.contains("previa"))
             assertTrue("T1 antes do T2", b.sink.events.indexOfFirst { it.startsWith("T1:") } <
                 b.sink.events.indexOfFirst { it.startsWith("T2:") })
+        } finally {
+            b.session.close()
+        }
+    }
+
+    /** INT-6C §2 — suprimir um bloco com fala tem de matar o oráculo desta suíte. */
+    @Test(timeout = 25_000)
+    fun oraculoDeFalaMataBlocoSuprimido() {
+        val dir = temp.newFolder("oraculo")
+        val decoder = FakeDecoder()
+        val b = build(dir, previewBlocksMode = true, decoder = decoder, blockPreviewEnabled = false)
+        b.session.start()
+        try {
+            val entrada = silenceSamples(20) + speechSamples(100) + silenceSamples(50)
+            feed(b.session, entrada)
+            assertTrue("áudio consumido", waitUntil(5_000L) {
+                (b.controller().session?.capturedSamples() ?: 0L) == entrada.size.toLong()
+            })
+            b.session.stop()
+            assertTrue("T2", waitUntil(8_000L) { b.sink.events.any { it.startsWith("T2:") } })
+            val blocos = b.controller().blocks!!.track.blocks.toList()
+            val finalText = b.controller().finalText
+            val limpo = violacoesDeFala(entrada, blocos, finalText)
+            assertTrue("linha de base sem violação: ${limpo.joinToString("; ")}", limpo.isEmpty())
+            val alvo = blocos.first { bl ->
+                (bl.wsSample until bl.weSample).any { i -> i < entrada.size && entrada[i.toInt()].toInt() != 0 }
+            }
+            val suprimido = blocos.map {
+                if (it.index == alvo.index) it.copy(state = PreviewBlockState.NO_SPEECH, text = "") else it
+            }
+            assertTrue(
+                "suprimir o bloco ${alvo.index} com fala tem de matar a prova",
+                violacoesDeFala(entrada, suprimido, finalText).isNotEmpty(),
+            )
         } finally {
             b.session.close()
         }
