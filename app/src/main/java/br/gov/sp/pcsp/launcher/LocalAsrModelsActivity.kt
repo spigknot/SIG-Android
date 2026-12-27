@@ -149,6 +149,15 @@ class LocalAsrModelsActivity : AppCompatActivity() {
     }
 
     /**
+     * INT-11 §4 — mesma compatibilidade de NPU da cadência e do produto: o
+     * aviso vermelho só manda preferir a NPU quando ela é compatível aqui.
+     */
+    private fun npuCompativel(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            WhisperOrtHtpAdmissao.socDe(Build.SOC_MODEL)?.habilitado == true &&
+            WhisperOrtHtpAdmissao.fabricanteAdmitido(Build.SOC_MANUFACTURER)
+
+    /**
      * ASW4 — desenha a seção de cadência: perfil atual, ajuda com o custo de
      * cada um e o motivo de indisponibilidade por rota (nunca esconde perfil).
      */
@@ -370,9 +379,16 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         view.findViewById<Button>(R.id.item_delete).styleModelButton()
         view.findViewById<Button>(R.id.item_configure).styleModelButton()
         val threadsButton = view.findViewById<Button>(R.id.item_configure)
+        val whisperWarning = view.findViewById<TextView>(R.id.item_whisper_warning)
         if (card.backend == "whisper") {
             // INT-4A §3.1 — o cartão do Whisper não tem Threads, Recomendar,
             // Baixar nem Excluir: o estado e as ações vivem na tela de rotas.
+            // INT-11 §4 — aviso vermelho em todo cartão do Whisper, antes de
+            // baixar e depois de instalado; só o texto e a visibilidade.
+            whisperWarning.text = WhisperLocalCatalog.modelFor(card.modelId)
+                ?.let { WhisperModelWarnings.card(it, npuCompativel()) }.orEmpty()
+            whisperWarning.visibility =
+                if (whisperWarning.text.isNotBlank()) View.VISIBLE else View.GONE
             view.findViewById<Button>(R.id.item_download).visibility = View.GONE
             view.findViewById<Button>(R.id.item_delete).visibility = View.GONE
             threadsButton.text = "Rotas"
@@ -384,6 +400,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             }
             return view
         }
+        whisperWarning.visibility = View.GONE
         view.findViewById<Button>(R.id.item_delete).setOnClickListener {
             confirmDelete(card)
         }
@@ -496,6 +513,12 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             val status = root.findViewById<TextView>(R.id.item_status)
             val size = root.findViewById<TextView>(R.id.item_size)
             val progressBar = root.findViewById<ProgressBar>(R.id.item_progress)
+            // INT-11 §4 — o aviso é do modelo, não do estado: continua visível
+            // em qualquer estado (antes de baixar, instalando, pronto, pausado).
+            root.findViewById<TextView>(R.id.item_whisper_warning).apply {
+                text = WhisperModelWarnings.card(model, npuCompativel())
+                visibility = View.VISIBLE
+            }
             val installing = ops.stateOf(card.packageId) == "INSTALLING"
             val progress = ops.workProgress(card.packageId)
             val decisions = if (installing) emptyList() else WhisperLocalRoutes.decideAll(model, facts)

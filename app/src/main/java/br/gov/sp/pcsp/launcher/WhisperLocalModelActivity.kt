@@ -1,6 +1,7 @@
 package br.gov.sp.pcsp.launcher
 
 import android.os.Bundle
+import android.os.Build
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.Button
@@ -103,7 +104,7 @@ class WhisperLocalModelActivity : AppCompatActivity() {
         detailsButton = findViewById(R.id.whisper_details_button)
         detailsText = findViewById(R.id.whisper_details_text)
         findViewById<TextView>(R.id.whisper_detail_title).text = found.displayName
-        applyTinyPrecisionWarning(found)
+        applyModelWarning(found)
         findViewById<ImageButton>(R.id.whisper_detail_back).setOnClickListener { finish() }
         listOf(cancelButton, retryButton, removeModelButton, detailsButton).forEach { it.styleModelButton() }
 
@@ -122,12 +123,22 @@ class WhisperLocalModelActivity : AppCompatActivity() {
         }
     }
 
-    /** INT-9 §3 — aviso de precisão do Tiny no detalhe; é só aviso, sem diálogo. */
-    private fun applyTinyPrecisionWarning(model: WhisperLocalModel) {
+    /**
+     * INT-11 §4 — aviso vermelho do modelo no topo do detalhe (o mesmo do
+     * cartão): todo modelo do Whisper tem o seu, instalado ou não. É só texto
+     * e visibilidade; não bloqueia ação, não abre diálogo e não troca rota.
+     */
+    private fun applyModelWarning(model: WhisperLocalModel) {
         val warning = findViewById<TextView>(R.id.whisper_detail_precision_warning)
-        warning.text = WhisperTinyPrecisionWarning.TEXT
-        warning.visibility = if (WhisperTinyPrecisionWarning.appliesTo(model)) View.VISIBLE else View.GONE
+        warning.text = WhisperModelWarnings.detailHeader(model, npuCompativel())
+        warning.visibility = if (warning.text.isNotBlank()) View.VISIBLE else View.GONE
     }
+
+    /** INT-11 §4 — mesma compatibilidade de NPU do produto e da cadência. */
+    private fun npuCompativel(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            WhisperOrtHtpAdmissao.socDe(Build.SOC_MODEL)?.habilitado == true &&
+            WhisperOrtHtpAdmissao.fabricanteAdmitido(Build.SOC_MANUFACTURER)
 
     override fun onStart() {
         super.onStart()
@@ -226,6 +237,13 @@ class WhisperLocalModelActivity : AppCompatActivity() {
                 else -> "Não instalada"
             }
             row.findViewById<TextView>(R.id.route_reason).text = decision.reason
+            // INT-11 §4 — linha vermelha própria da rota com limitação
+            // importante; rota sem limitação relevante fica sem linha.
+            row.findViewById<TextView>(R.id.route_warning).apply {
+                val aviso = WhisperModelWarnings.routeWarning(model, route, npuCompativel())
+                text = aviso.orEmpty()
+                visibility = if (aviso.isNullOrBlank()) View.GONE else View.VISIBLE
+            }
             row.findViewById<TextView>(R.id.route_size).apply {
                 text = when {
                     pausado != null -> pausado.text

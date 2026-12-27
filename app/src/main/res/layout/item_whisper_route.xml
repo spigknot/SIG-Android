@@ -29,6 +29,14 @@
         android:textColor="#FFCFD8DC"
         android:textSize="12sp" />
     <TextView
+        android:id="@+id/route_warning"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="3dp"
+        android:textColor="#FFFF6B6B"
+        android:textSize="12sp"
+        android:visibility="gone" />
+    <TextView
         android:id="@+id/route_size"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

@@ -1589,7 +1589,34 @@ class RemoteSttActivity : AppCompatActivity() {
                 val decision = StreamingEmuladoDecision.decidir(
                     LocalAsrSettings.whisperEmulatedStored(), m.previewModel.label, admission,
                 )
-                StreamingEmuladoHelp.directModeWarning(decision)
+                // INT-11 §4.2 — se outra rota do mesmo modelo está pronta e
+                // aceita o Streaming emulado, o diálogo diz qual; a rota
+                // escolhida nunca é trocada sozinha.
+                val sugestaoRota = if (decision.bloqueadoPelaRota && facts != null && route != null) {
+                    val prontas = WhisperLocalRoutes.decideAll(m, facts)
+                        .filter { it.status == WhisperRouteStatus.PRONTA }
+                        .map { it.route }
+                        .toSet()
+                    val store = runCatching { LocalAsrHost.benchmarkStore(applicationContext) }.getOrNull()
+                    val entries = runCatching { store?.loadStreamingEntries() }.getOrNull().orEmpty()
+                    StreamingEmuladoHelp.suggestedRoute(m, route, prontas) { r ->
+                        val custo = runCatching {
+                            WhisperBlockMeasurement.deviceCost(entries, m, r, threads)
+                        }.getOrNull()
+                        val adm = if (custo != null) {
+                            PreviewBlockRouteAdmission.decideWithCost(
+                                m.previewModel, r, custo.cost20sMaxS, custo.source,
+                                custo.sessionMeasured, custo.note,
+                            )
+                        } else {
+                            PreviewBlockRouteAdmission.decide(m.previewModel, r)
+                        }
+                        adm.available
+                    }?.let { WhisperLocalRoutes.screenName(it) }
+                } else {
+                    null
+                }
+                StreamingEmuladoHelp.directModeWarning(decision, admission, route, sugestaoRota)
             }
             if (warn != null) {
                 AlertDialog.Builder(this)

@@ -74,14 +74,16 @@ class Int6ACorrecoesTest {
     ) = PreviewBlockRouteAdmission.decideWithCost(model, route, cost, source)
 
     @Test
-    fun r1_ajudaCitaTesteNoAparelhoComDataEValor() {
+    fun r1_ajudaCitaAparelhoDeTesteComValorSemFonteInterna() {
         val admissao = admissaoAparelho()
         assertTrue("custo do aparelho cabe no limite: ${admissao.reason}", admissao.available)
         val texto = StreamingEmuladoHelp.text(admissao)
-        assertTrue("a ajuda deve citar o teste no aparelho em <data>: $texto",
-            texto.contains("teste no aparelho em 26 de dez. de 2026 09:34"))
+        assertTrue("a ajuda deve citar o aparelho de teste: $texto",
+            texto.contains("aparelho de teste"))
         assertTrue("a ajuda deve citar o valor do custo: $texto",
             texto.contains("3,619 s"))
+        assertFalse("a ajuda não pode levar a fonte interna da rodada: $texto",
+            texto.contains("teste no aparelho em") || texto.contains("26 de dez"))
         assertFalse("com custo do aparelho não pode dizer 'medido no PC': $texto",
             texto.contains("medido no PC"))
         assertFalse("com custo do aparelho não pode dizer que a confirmação está pendente: $texto",
@@ -102,8 +104,8 @@ class Int6ACorrecoesTest {
         assertTrue(base.available)
         assertEquals(StreamingEmuladoHelp.CPP_BASE_TEXT, StreamingEmuladoHelp.text(base))
         assertTrue(base.available)
-        assertTrue("o texto do PC continua citando a medição no PC",
-            StreamingEmuladoHelp.text(base).contains("Medido no PC"))
+        assertTrue("o texto usa a medição do aparelho de teste",
+            StreamingEmuladoHelp.text(base).contains("aparelho de teste"))
     }
 
     @Test
@@ -137,8 +139,10 @@ class Int6ACorrecoesTest {
         assertTrue("a opção usa o custo do aparelho", estado.habilitada)
         assertTrue("o motivo cita a fonte do aparelho: ${estado.motivo}",
             estado.motivo.contains("teste no aparelho em 26 de dez. de 2026 09:34"))
-        assertTrue("a ajuda cita o teste no aparelho: ${estado.ajuda}",
-            estado.ajuda.contains("teste no aparelho em 26 de dez. de 2026 09:34"))
+        assertTrue("a ajuda cita o aparelho de teste: ${estado.ajuda}",
+            estado.ajuda.contains("aparelho de teste"))
+        assertFalse("a ajuda não leva a fonte interna: ${estado.ajuda}",
+            estado.ajuda.contains("teste no aparelho em") || estado.ajuda.contains("26 de dez"))
         assertTrue("a ajuda cita o valor: ${estado.ajuda}", estado.ajuda.contains("5,77 s"))
     }
 

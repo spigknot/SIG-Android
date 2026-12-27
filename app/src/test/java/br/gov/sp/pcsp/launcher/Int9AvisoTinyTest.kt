@@ -43,13 +43,12 @@ class Int9AvisoTinyTest {
     }
 
     @Test
-    fun detalheDoTinyTemOTextoEAvisoSoParaTiny() {
+    fun detalheUsaOSeamNovoDeAvisoVermelho() {
         val tela = fonte("WhisperLocalModelActivity.kt")
         assertTrue(
-            "a tela de detalhe tem de usar o aviso do seam",
+            "a tela de detalhe tem de usar o aviso vermelho do seam novo (INT-11)",
             tela.contains("R.id.whisper_detail_precision_warning") &&
-                tela.contains("WhisperTinyPrecisionWarning.TEXT") &&
-                tela.contains("WhisperTinyPrecisionWarning.appliesTo("),
+                tela.contains("WhisperModelWarnings.detailHeader("),
         )
         val xml = layout("activity_whisper_local_model.xml")
         assertTrue(
@@ -106,8 +105,12 @@ class Int9AvisoTinyTest {
         val detalhe = fonte("WhisperLocalModelActivity.kt")
         val blocoDetalhe = trecho(
             detalhe,
-            "private fun applyTinyPrecisionWarning(",
+            "private fun applyModelWarning(",
             "override fun onStart()",
+        )
+        assertTrue(
+            "o aviso do detalhe usa a regra pura do seam novo",
+            blocoDetalhe.contains("WhisperModelWarnings.detailHeader("),
         )
         for (proibido in listOf(
             "AlertDialog", "LocalAsrSettings", "selectWhisperRoute", "isEnabled", "Toast", "startActivity",
@@ -157,7 +160,7 @@ class Int9AvisoTinyTest {
         val detalhe = fonte("WhisperLocalModelActivity.kt")
         assertTrue(
             "o detalhe aplica o aviso ao abrir, sem consultar rota",
-            detalhe.contains("applyTinyPrecisionWarning(found)"),
+            detalhe.contains("applyModelWarning(found)"),
         )
     }
 }

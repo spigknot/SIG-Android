@@ -6,6 +6,7 @@
         <Button android:id="@+id/item_configure" android:layout_width="108dp" android:layout_height="wrap_content" android:minWidth="0dp" android:text="Threads: 7" android:textAllCaps="false" />
     </LinearLayout>
     <TextView android:id="@+id/item_description" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:textColor="#FFCFD8DC" android:textSize="13sp" />
+    <TextView android:id="@+id/item_whisper_warning" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:textColor="#FFFF6B6B" android:textSize="13sp" android:visibility="gone" />
     <TextView android:id="@+id/item_status" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:textColor="#FF80DEEA" android:textSize="13sp" android:textStyle="bold" />
     <TextView android:id="@+id/item_size" android:layout_width="match_parent" android:layout_height="wrap_content" android:textColor="#FFB0BEC5" android:textSize="12sp" />
     <ProgressBar android:id="@+id/item_progress" style="?android:attr/progressBarStyleHorizontal" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:visibility="gone" />

@@ -4,7 +4,9 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Rect
 import android.os.BatteryManager
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
 import android.view.View
@@ -673,5 +675,170 @@ class Int11AceiteAparelhoTest {
             SystemClock.sleep(300)
             LocalAsrSettings.setStreamId(original.streamId)
         }
+    }
+
+    // ------------------------------------------------------------------ INT-11 §5
+
+    private fun shellText(cmd: String): String {
+        val pfd = inst.uiAutomation.executeShellCommand(cmd)
+        return ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes().decodeToString().trim() }
+    }
+
+    private fun abrirListaWhisper(): LocalAsrModelsActivity {
+        val i = Intent(app, LocalAsrModelsActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .putExtra(LocalAsrModelsActivity.EXTRA_CATEGORY, LocalAsrModelsActivity.CATEGORY_OFFLINE)
+        val a = inst.startActivitySync(i) as LocalAsrModelsActivity
+        await("cartões Whisper da lista de modelos", 120_000) {
+            val c = a.findViewById<android.widget.LinearLayout>(R.id.models_cards) ?: return@await false
+            WhisperLocalModel.entries.all { m ->
+                c.findViewWithTag<View>(WhisperModelKey.forModel(m))
+                    ?.findViewById<TextView>(R.id.item_whisper_warning)?.text?.isNotBlank() == true
+            }
+        }
+        dismissNativePrompt()
+        return a
+    }
+
+    /** Lê os avisos do cartão e no cartão de cada modelo, rolando até ele e capturando. */
+    private fun capturarCartoes(lista: LocalAsrModelsActivity, prefixo: String, ampliada: Boolean) {
+        val cards = lista.findViewById<android.widget.LinearLayout>(R.id.models_cards)
+        var naoWhisperVisiveis = 0
+        inst.runOnMainSync {
+            for (i in 0 until cards.childCount) {
+                val v = cards.getChildAt(i)
+                val tag = v.tag?.toString().orEmpty()
+                if (!tag.startsWith("whisper-")) {
+                    val w = v.findViewById<TextView>(R.id.item_whisper_warning)
+                    if (w != null && w.visibility == View.VISIBLE) naoWhisperVisiveis++
+                }
+            }
+        }
+        registrar("${prefixo}_NAO_WHISPER_COM_AVISO", naoWhisperVisiveis.toString())
+        for (m in WhisperLocalModel.entries) {
+            val root = cards.findViewWithTag<View>(WhisperModelKey.forModel(m)) ?: continue
+            val w = root.findViewById<TextView>(R.id.item_whisper_warning)
+            val botao = root.findViewById<Button>(R.id.item_configure)
+            registrar("${prefixo}_${m.key}_AVISO", w.text?.toString().orEmpty())
+            registrar("${prefixo}_${m.key}_VISIVEL", (w.visibility == View.VISIBLE && w.isShown).toString())
+            registrar("${prefixo}_${m.key}_LINHAS", w.lineCount.toString())
+            registrar("${prefixo}_${m.key}_ALTURA_PX", w.height.toString())
+            registrar("${prefixo}_${m.key}_BOTAO_ROTAS_VISIVEL", (botao.isShown && botao.height > 0).toString())
+            val r = Rect(0, 0, root.width.coerceAtLeast(1), root.height.coerceAtLeast(1))
+            inst.runOnMainSync { root.requestRectangleOnScreen(r, true) }
+            SystemClock.sleep(500)
+            snap("$prefixo-${m.key}")
+        }
+    }
+
+    /**
+     * INT-11 §5 — capturas e leituras da conferência no aparelho: lista com os
+     * quatro avisos vermelhos, detalhe dos quatro modelos, diálogos do Small na
+     * CPU e no whisper.cpp, e lista com a fonte do sistema ampliada (restaurada
+     * ao fim). Exige o Small instalado nas rotas CPU e whisper.cpp.
+     */
+    @Test(timeout = 1_500_000)
+    fun capturasAvisosInt11() {
+        // 1) lista de modelos offline, fonte original
+        var lista = abrirListaWhisper()
+        try {
+            capturarCartoes(lista, "lista-avisos", false)
+        } finally {
+            finishActivity(lista)
+        }
+
+        // 2) detalhe de cada um dos quatro modelos (aviso no topo e por rota)
+        for (m in WhisperLocalModel.entries) {
+            val a = openDetail(m)
+            try {
+                val topo = a.findViewById<TextView>(R.id.whisper_detail_precision_warning)
+                registrar("DETALHE_${m.key}_AVISO", topo.text?.toString().orEmpty())
+                registrar("DETALHE_${m.key}_AVISO_VISIVEL", (topo.visibility == View.VISIBLE && topo.isShown).toString())
+                registrar("DETALHE_${m.key}_AVISO_LINHAS", topo.lineCount.toString())
+                inst.waitForIdleSync()
+                snap("detalhe-${m.key}-topo")
+                for (route in PreviewBlockRoute.entries) {
+                    val nome = WhisperLocalRoutes.screenName(route)
+                    val row = routeRowLive(a, nome) ?: continue
+                    val rw = row.findViewById<TextView>(R.id.route_warning)
+                    val visivel = rw.visibility == View.VISIBLE && rw.text.isNotBlank()
+                    registrar("DETALHE_${m.key}_ROTA_${route.id}_AVISO", rw.text?.toString().orEmpty())
+                    registrar("DETALHE_${m.key}_ROTA_${route.id}_AVISO_VISIVEL", visivel.toString())
+                    if (visivel) {
+                        val r = Rect(0, 0, rw.width.coerceAtLeast(1), rw.height.coerceAtLeast(1))
+                        inst.runOnMainSync { rw.requestRectangleOnScreen(r, true) }
+                        SystemClock.sleep(450)
+                        snap("detalhe-${m.key}-rota-${route.id}")
+                    }
+                }
+            } finally {
+                finishActivity(a)
+            }
+        }
+
+        // 3) diálogos do Small na CPU (Onnx RT) e no whisper.cpp
+        val original = LocalAsrSettings.readStateRaw()
+        try {
+            for ((route, tag) in listOf(PreviewBlockRoute.ORT_CPU to "small-ort-cpu", PreviewBlockRoute.WHISPER_CPP to "small-whispercpp")) {
+                ensureRouteReady(WhisperLocalModel.SMALL, route)
+                LocalAsrSettings.setStreamId(WhisperLocalModel.SMALL.streamId)
+                LocalAsrSettings.selectWhisperRoute(WhisperLocalModel.SMALL, route.id)
+                val act = inst.startActivitySync(
+                    Intent(app, RemoteSttActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        .putExtra(RemoteSttActivity.EXTRA_MODE, RemoteSttActivity.MODE_OCCURRENCE)
+                ) as RemoteSttActivity
+                try {
+                    await("microfone vermelho habilitado ($tag)", 60_000) {
+                        var ok = false
+                        inst.runOnMainSync {
+                            val v = act.findViewById<View>(R.id.button_live_mic_stop)
+                            ok = v != null && v.isShown && v.isEnabled
+                        }
+                        ok
+                    }
+                    inst.runOnMainSync {
+                        assertTrue("toque no microfone vermelho ($tag)", act.findViewById<View>(R.id.button_live_mic_stop).performClick())
+                    }
+                    val msg = awaitView("mensagem do diálogo Streaming direto ($tag)", 40_000) {
+                        device.findObject(By.textContains("A gravação usará o streaming direto"))
+                    }
+                    val titulo = device.findObject(By.text("Streaming direto"))
+                    snap("dialogo-$tag")
+                    registrar("DIALOGO_${tag}_TITULO", titulo?.text?.toString().orEmpty())
+                    registrar("DIALOGO_${tag}_TEXTO", msg.text?.toString().orEmpty().replace("\n", "\\n"))
+                    val cancelar = awaitView("botão Cancelar do diálogo ($tag)", 10_000) {
+                        device.findObjects(By.text("Cancelar")).firstOrNull { it.isEnabled }
+                    }
+                    cancelar.click()
+                    SystemClock.sleep(500)
+                    registrar("DIALOGO_${tag}_CANCELADO", (device.findObject(By.text("Streaming direto")) == null).toString())
+                } finally {
+                    finishActivity(act)
+                }
+            }
+        } finally {
+            LocalAsrSettings.setStreamId(original.streamId)
+        }
+
+        // 4) lista com a fonte do sistema ampliada, depois restaurada
+        val fontOriginal = shellText("settings get system font_scale")
+        registrar("FONTE_ORIGINAL", fontOriginal)
+        try {
+            shellText("settings put system font_scale 1.4")
+            SystemClock.sleep(900)
+            registrar("FONTE_AMPLIADA", shellText("settings get system font_scale"))
+            lista = abrirListaWhisper()
+            try {
+                capturarCartoes(lista, "lista-fonte-ampliada", true)
+            } finally {
+                finishActivity(lista)
+            }
+        } finally {
+            shellText("settings put system font_scale $fontOriginal")
+            SystemClock.sleep(700)
+            registrar("FONTE_RESTAURADA", shellText("settings get system font_scale"))
+        }
+        registrar("CAPTURAS_AVISOS_INT11", "fim")
     }
 }

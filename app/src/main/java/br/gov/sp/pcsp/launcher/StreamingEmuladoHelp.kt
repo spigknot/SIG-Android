@@ -1,6 +1,7 @@
 package br.gov.sp.pcsp.launcher
 
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockAdmission
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockAdmissionStatus
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
@@ -91,23 +92,24 @@ object StreamingEmuladoHelp {
         "Streaming emulado (whisper.cpp)\n\n" +
             "Nesta rota o texto aparece durante a fala como prévia, e cada trecho fechado é " +
             "transcrito de novo para valer; quando um trecho está sendo transcrito, a prévia do " +
-            "trecho seguinte espera. Medido no PC com o modelo Base: na sessão de 5 min o texto " +
-            "mudou a cada 5,0 a 6,7 s em média (mediana), com o maior intervalo de 14,7 a 23,2 s; " +
-            "o primeiro texto apareceu por volta de 3 a 7 s.\n\n" +
-            "Depois de tocar em Parar, o texto final ficou pronto em 6,1 a 9,6 s " +
-            "(7 execuções válidas).\n\n" +
-            "Precisão medida no PC: 16 a 20 erros a cada 100 palavras, sem perder trechos de 6 " +
-            "ou mais palavras. O streaming direto, na mesma medição do PC, erra mais e pode " +
-            "perder palavras. No aparelho, a confirmação ainda será feita.\n\n" +
+            "trecho seguinte espera. Medido no aparelho de teste (PJA110) com o modelo Base: " +
+            "numa fala de cerca de 54 s, o primeiro texto apareceu entre 16,0 e 16,9 s e o " +
+            "maior intervalo sem mudança ficou entre 16,3 e 16,9 s.\n\n" +
+            "Depois de tocar em Parar, o texto final ficou pronto entre 6,2 e 6,9 s " +
+            "(5 execuções válidas).\n\n" +
+            "Precisão medida no aparelho de teste: cerca de 20 erros a cada 100 palavras, sem " +
+            "perder trechos de 6 ou mais palavras. O streaming direto, na mesma medição do " +
+            "aparelho de referência, erra mais e pode perder palavras.\n\n" +
             "Sua escolha fica salva."
 
     /** Texto do "?" para `whisper.cpp` com custo só por bloco (Tiny). */
     const val CPP_BLOCK_ONLY_TEXT: String =
         "Streaming emulado (whisper.cpp)\n\n" +
             "Nesta rota o texto aparece durante a fala como prévia, e cada bloco fechado é " +
-            "transcrito de novo para valer. O custo de um bloco de 20 s foi medido no PC; o " +
-            "intervalo entre os textos e o tempo depois de tocar em Parar ainda não foram " +
-            "medidos neste modelo — a confirmação ainda será feita no aparelho.\n\n" +
+            "transcrito de novo para valer. Medido no aparelho de teste com o modelo Tiny: " +
+            "o primeiro texto apareceu em cerca de 11 s e o maior intervalo sem mudança foi de " +
+            "cerca de 11 s; depois de tocar em Parar, o texto final levou cerca de 3 s. " +
+            "Precisão: cerca de 30 erros a cada 100 palavras.\n\n" +
             "Sua escolha fica salva."
 
     /** Texto base (rota disponível ou decisão não informada). */
@@ -120,7 +122,7 @@ object StreamingEmuladoHelp {
             "sem a segunda transcrição.\n\n" +
             "Por que vem marcado: nos testes com fala de 5 minutos no aparelho de referência, " +
             "o streaming emulado errou cerca de 8 a cada 100 palavras, e o streaming direto entre 23 e 36. " +
-            "Nos dois modos, o texto fica pronto em até 3 s depois de tocar em Parar.\n\n" +
+            "O tempo depois de tocar em Parar varia com o modelo, a rota e o aparelho.\n\n" +
             "Sua escolha fica salva."
 
     /** INT-6A §2.1 — marca da fonte quando o custo foi medido no aparelho. */
@@ -142,9 +144,8 @@ object StreamingEmuladoHelp {
             ?: "custo não informado"
         return "Streaming emulado (whisper.cpp)\n\n" +
             "Nesta rota o texto aparece durante a fala como prévia, e cada bloco fechado é " +
-            "transcrito de novo para valer. O custo de um bloco de 20 s foi medido no aparelho: " +
-            "$valor (${admissao.source}). O intervalo entre os textos e o tempo depois de " +
-            "tocar em Parar ainda não foram medidos neste modelo.\n\n" +
+            "transcrito de novo para valer. O custo de um bloco de 20 s foi medido no aparelho " +
+            "de teste: $valor. O tempo depois de tocar em Parar varia com o modelo e a rota.\n\n" +
             "Sua escolha fica salva."
     }
 
@@ -170,16 +171,67 @@ object StreamingEmuladoHelp {
             "Indisponível neste modelo ou rota: $motivo. Será usado o streaming direto."
     }
 
+    // ---- diálogo "Streaming direto" (INT-11 §4.2) --------------------------
+    // Textos visíveis nunca levam a fonte interna (rodada, §, código de bloco,
+    // "rota encerrada", nome de arquivo de teste): a fonte completa fica só no
+    // motivo do recibo (`StreamingEmuladoDecision.motivo`/`receiptFields`).
+
+    /** Rota medida e lenta demais para o Streaming emulado. */
+    const val DIRECT_SLOW_TEXT: String =
+        "Esta rota é lenta demais para o Streaming emulado. A gravação usará o streaming direto: o texto pode sair incompleto."
+
+    /** Rota ainda sem custo medido: diz que não foi medida, nunca que é lenta. */
+    const val DIRECT_UNMEASURED_TEXT: String =
+        "Esta rota ainda não foi medida para o Streaming emulado. A gravação usará o streaming direto: o texto pode sair incompleto."
+
+    /** Acréscimo obrigatório nas rotas `whisper.cpp`. */
+    const val DIRECT_WHISPER_CPP_TEXT: String =
+        "O texto pode aparecer só depois de tocar em Parar e demorar mais que a própria gravação."
+
+    /** Início da sugestão de outra rota (o nome exibido vem depois). */
+    const val DIRECT_SUGGESTION_PREFIX: String = "Para usar o Streaming emulado, escolha a rota "
+
     /**
-     * INT-3A §2.3 — aviso à tela antes de gravar quando o Streaming emulado
-     * foi pedido, mas a rota não o admite: o streaming direto roda e o texto
-     * pode faltar. `null` = não há aviso (modo liberado ou não pedido).
+     * Outra rota do mesmo modelo, pronta, que aceita o Streaming emulado.
+     * Só devolve rota oferecida, pronta (`readyRoutes`) e aceita por [aceita];
+     * nunca troca a rota sozinho. A ordem é a da matriz de rotas.
      */
-    fun directModeWarning(decision: StreamingEmuladoDecision): String? {
+    fun suggestedRoute(
+        model: WhisperLocalModel,
+        chosen: PreviewBlockRoute?,
+        readyRoutes: Set<PreviewBlockRoute>,
+        aceita: (PreviewBlockRoute) -> Boolean,
+    ): PreviewBlockRoute? {
+        if (chosen == null) return null
+        return PreviewBlockRoute.entries.firstOrNull {
+            it != chosen && it in readyRoutes && WhisperLocalRoutes.routeOffered(model, it) && aceita(it)
+        }
+    }
+
+    /**
+     * Aviso à tela antes de gravar quando o Streaming emulado foi pedido e a
+     * rota não o admite (INT-3A §2.3 + INT-11 §4.2). `admissao` é a mesma que
+     * decidiu o bloqueio; `route` é a rota escolhida; `sugestaoRota` é o nome
+     * exibido de outra rota pronta que aceita o modo (ou `null`).
+     * `null` = não há aviso (modo liberado ou não pedido).
+     */
+    fun directModeWarning(
+        decision: StreamingEmuladoDecision,
+        admissao: PreviewBlockAdmission? = null,
+        route: PreviewBlockRoute? = null,
+        sugestaoRota: String? = null,
+    ): String? {
         if (!decision.bloqueadoPelaRota) return null
-        val motivo = decision.motivo.trim()
-        return "O Streaming emulado não está disponível nesta rota" +
-            (if (motivo.isEmpty()) "" else " ($motivo)") +
-            ".\n\nA gravação usará o streaming direto; nesse modo o texto pode ser parcial ou faltar."
+        val partes = mutableListOf<String>()
+        partes += if (admissao == null || admissao.status == PreviewBlockAdmissionStatus.NAO_MEDIDO) {
+            DIRECT_UNMEASURED_TEXT
+        } else {
+            DIRECT_SLOW_TEXT
+        }
+        if (route == PreviewBlockRoute.WHISPER_CPP) partes += DIRECT_WHISPER_CPP_TEXT
+        if (!sugestaoRota.isNullOrBlank()) {
+            partes += DIRECT_SUGGESTION_PREFIX + sugestaoRota.trim() + "."
+        }
+        return partes.joinToString(" ")
     }
 }
