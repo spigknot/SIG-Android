@@ -808,7 +808,8 @@ class Int11AceiteAparelhoTest {
                     registrar("DIALOGO_${tag}_TITULO", titulo?.text?.toString().orEmpty())
                     registrar("DIALOGO_${tag}_TEXTO", msg.text?.toString().orEmpty().replace("\n", "\\n"))
                     val cancelar = awaitView("botão Cancelar do diálogo ($tag)", 10_000) {
-                        device.findObjects(By.text("Cancelar")).firstOrNull { it.isEnabled }
+                        device.findObjects(By.text(Pattern.compile("(?i)cancelar")))
+                            .firstOrNull { it.isEnabled }
                     }
                     cancelar.click()
                     SystemClock.sleep(500)
@@ -833,6 +834,33 @@ class Int11AceiteAparelhoTest {
                 capturarCartoes(lista, "lista-fonte-ampliada", true)
             } finally {
                 finishActivity(lista)
+            }
+            // O mesmo aviso no detalhe (topo e rodapé de cada rota) com a fonte ampliada.
+            for (m in WhisperLocalModel.entries) {
+                val a = openDetail(m)
+                try {
+                    val topo = a.findViewById<TextView>(R.id.whisper_detail_precision_warning)
+                    registrar("DETALHE_FONTE_AMPLIADA_${m.key}_AVISO", topo.text?.toString().orEmpty())
+                    registrar("DETALHE_FONTE_AMPLIADA_${m.key}_AVISO_VISIVEL", (topo.visibility == View.VISIBLE && topo.isShown).toString())
+                    registrar("DETALHE_FONTE_AMPLIADA_${m.key}_AVISO_LINHAS", topo.lineCount.toString())
+                    registrar("DETALHE_FONTE_AMPLIADA_${m.key}_AVISO_ALTURA_PX", topo.height.toString())
+                    inst.waitForIdleSync()
+                    snap("detalhe-fonte-ampliada-${m.key}-topo")
+                    for (route in PreviewBlockRoute.entries) {
+                        val row = routeRowLive(a, WhisperLocalRoutes.screenName(route)) ?: continue
+                        val rw = row.findViewById<TextView>(R.id.route_warning)
+                        if (rw.visibility == View.VISIBLE && rw.text.isNotBlank()) {
+                            registrar("DETALHE_FONTE_AMPLIADA_${m.key}_ROTA_${route.id}_AVISO", rw.text?.toString().orEmpty())
+                            registrar("DETALHE_FONTE_AMPLIADA_${m.key}_ROTA_${route.id}_LINHAS", rw.lineCount.toString())
+                            val r = Rect(0, 0, rw.width.coerceAtLeast(1), rw.height.coerceAtLeast(1))
+                            inst.runOnMainSync { rw.requestRectangleOnScreen(r, true) }
+                            SystemClock.sleep(450)
+                            snap("detalhe-fonte-ampliada-${m.key}-rota-${route.id}")
+                        }
+                    }
+                } finally {
+                    finishActivity(a)
+                }
             }
         } finally {
             shellText("settings put system font_scale $fontOriginal")
