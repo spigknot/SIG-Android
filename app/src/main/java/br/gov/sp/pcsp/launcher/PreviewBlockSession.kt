@@ -479,6 +479,81 @@ class PreviewBlockSession(
         gateResults[key]?.outcome
     }
 
+    /**
+     * INT-6D §2 — nova consulta à porta para ESTE bloco, depois de uma
+     * falha/timeout e com o motor parado. Descarta o veredito provisório de
+     * falha e reenfileira o bloco (prioridade da cauda); se a avaliação ainda
+     * estiver em voo, apenas a aguarda. `NoSpeech` confirmado resolve o bloco
+     * sem retentativa; `Speech`/nova falha seguem a regra da INT-6C.
+     * `null` quando não há porta ativa ou quando cancelado/saiu da tela.
+     */
+    fun recheckGateOutcome(
+        index: Int,
+        timeoutMs: Long = STOP_GATE_TIMEOUT_MS,
+        abort: () -> Boolean = { false },
+    ): PreviewBlockGateOutcome? = synchronized(lock) {
+        if (!gateActive) return@synchronized null
+        val key = blockGate[index] ?: return@synchronized null
+        val decidido = gateResults[key]?.outcome
+        if (decidido is PreviewBlockGateOutcome.Speech || decidido is PreviewBlockGateOutcome.NoSpeech) {
+            return@synchronized decidido
+        }
+        gateTimedOut.remove(key)
+        gateResults.remove(key)
+        if (closed || gateClosed) {
+            return@synchronized PreviewBlockGateOutcome.Failure("porta de fala encerrada")
+        }
+        synchronized(gateLock) {
+            if (!gateClosed && gateInFlight != key) {
+                val existing = gateTasks[key]
+                when {
+                    existing == null -> {
+                        val task = GateTask.Block(key, true, ++gateTaskSeq)
+                        gateTasks[key] = task
+                        gateQueued.add(key)
+                        gateQueue.offer(task)
+                    }
+                    !existing.priority -> {
+                        gateQueue.remove(existing)
+                        val task = GateTask.Block(key, true, ++gateTaskSeq)
+                        gateTasks[key] = task
+                        gateQueue.offer(task)
+                    }
+                }
+            }
+            ensureGateThreadLocked()
+        }
+        val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
+        while (true) {
+            gateResults[key]?.let { evaluation ->
+                val outcome = evaluation.outcome
+                if (outcome is PreviewBlockGateOutcome.NoSpeech) {
+                    for (i in gateBlocks[key].orEmpty()) track.markGateNoSpeech(i)
+                }
+                return@synchronized outcome
+            }
+            if (abort() || track.isCancelled) return@synchronized null
+            if (gateClosed) {
+                return@synchronized PreviewBlockGateOutcome.Failure("porta de fala encerrada")
+            }
+            val remainingNs = deadlineNs - System.nanoTime()
+            if (remainingNs <= 0L) {
+                val reason = "porta de fala: tempo esgotado (${timeoutMs.coerceAtLeast(0L)} ms, nova consulta)"
+                markGateTimeoutLocked(key, timeoutMs, reason)
+                return@synchronized gateTimedOut[key]
+            }
+            val sliceMs = (remainingNs / 1_000_000L).coerceIn(1L, 50L)
+            try {
+                lock.wait(sliceMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return@synchronized null
+            }
+        }
+        @Suppress("UNREACHABLE_CODE")
+        null
+    }
+
     /** Aplica o decode do bloco em voo (retentativa de I/O fica a critério da trilha). */
     fun completeDecode(index: Int, decode: PreviewBlockDecode): PreviewBlockRecord = synchronized(lock) {
         track.completeDecode(index, decode)

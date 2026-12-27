@@ -339,7 +339,7 @@ class Int6CPreservacaoFalaTest {
             orch.drainStopTail()
             if (s.conclusionPending()) orch.runConclusion()
             assertEquals("retenta uma vez na mesma rota", 2, engine.calls.get())
-            assertEquals("uma porta para o bloco", 1, gate.calls.get())
+            assertEquals("INT-6D §2: porta falha -> nova consulta antes da retentativa", 2, gate.calls.get())
             val terminal = s.terminal(total)
             assertEquals(JobTerminalState.PARTIAL, terminal)
             val texto = s.exportText(total)

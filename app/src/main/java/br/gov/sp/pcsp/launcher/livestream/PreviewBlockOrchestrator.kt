@@ -527,15 +527,27 @@ class PreviewBlockOrchestrator(
         val from = rec.decodedUntilSample
         val upTo = rec.inFlightEndSample.takeIf { it > from && it <= rec.weSample } ?: rec.weSample
         val pad = if (upTo == rec.weSample) rec.padSamples else 0L
+        // INT-6D §2 — no Parar a porta é esperada ANTES do motor, com o limite
+        // que já existe: NoSpeech confirmado não decodifica; Speech, falha ou
+        // tempo esgotado seguem para UMA decodificação. Cancelar/sair da tela
+        // durante a espera encerra sem decodificar. Fora do Parar (EOF e
+        // conclusão) o chamador já veio de nextPending(waitForGate = true).
+        val gate: PreviewBlockGateOutcome? = if (awaitGate) {
+            val awaited = session.awaitGateOutcome(rec.index, gateWaitMs, ::abortWait)
+            if (awaited == null && abortWait()) {
+                session.agenda.endDecode()
+                return rec
+            }
+            awaited
+        } else {
+            session.gateOutcomeNow(rec.index)
+        }
         hooks.onBlockStart(rec, from, upTo, PreviewBlockCosts.estimateMs(upTo - from, pad))
         val t0 = clockMs()
         var decode: PreviewBlockDecode
         try {
-            // INT-4 §3 (D) — bloco que o Silero JÁ marcou como sem fala não é
-            // decodificado, mesmo na cauda do Parar (antes decodificava e
-            // descartava o texto depois).
-            val semFala = awaitGate &&
-                session.gateOutcomeNow(rec.index) is PreviewBlockGateOutcome.NoSpeech
+            // INT-6D §2 — NoSpeech confirmado pela porta não decodifica.
+            val semFala = awaitGate && gate is PreviewBlockGateOutcome.NoSpeech
             decode = if (semFala) {
                 PreviewBlockDecode(PreviewBlockDecodeKind.NO_SPEECH, route = "filterVad")
             } else {
@@ -550,27 +562,42 @@ class PreviewBlockOrchestrator(
         } finally {
             hooks.onBlockEnd()
         }
-        val gate: PreviewBlockGateOutcome? = if (awaitGate) {
-            session.awaitGateOutcome(rec.index, gateWaitMs, ::abortWait)
-        } else {
-            session.gateOutcomeNow(rec.index)
-        }
-        if (awaitGate && gate is PreviewBlockGateOutcome.NoSpeech) {
-            decode = decode.copy(kind = PreviewBlockDecodeKind.NO_SPEECH, text = "")
-        }
         val wallMs = clockMs() - t0
         // Libera o motor antes de fechar o bloco; o try/finally do chamador
         // cobre qualquer exceção anterior.
         session.agenda.endDecode()
+        // INT-6D §2 — falso parcial: a porta falhou/estourou e o motor devolveu
+        // vazio. Com o motor parado, consulta de novo a porta para ESTE bloco
+        // antes da retentativa; NoSpeech confirmado encerra sem retentar.
+        // Speech ou nova falha mantêm a regra da INT-6C.
+        var gateFinal = gate
+        var decodeFinal = decode
+        if (awaitGate && gate is PreviewBlockGateOutcome.Failure &&
+            (decode.kind == PreviewBlockDecodeKind.NO_SPEECH ||
+                decode.kind == PreviewBlockDecodeKind.FAILED) &&
+            !rec.speechRetried
+        ) {
+            val nova = session.recheckGateOutcome(rec.index, gateWaitMs, ::abortWait)
+            if (nova == null && abortWait()) {
+                session.markCancelled()
+                return rec
+            }
+            if (nova != null) {
+                gateFinal = nova
+                if (nova is PreviewBlockGateOutcome.NoSpeech) {
+                    decodeFinal = decodeFinal.copy(kind = PreviewBlockDecodeKind.NO_SPEECH, text = "")
+                }
+            }
+        }
         // INT-6C §2 — sem NoSpeech confirmado, vazio/falha retenta uma vez na
         // mesma rota; persistindo, o bloco fechado vira FAILED (PARTIAL com o
         // intervalo), nunca sucesso.
-        val requeued = retentarSemFala(rec, decode, gate)
+        val requeued = retentarSemFala(rec, decodeFinal, gateFinal)
         val finalDecode = if (requeued == null) {
-            converterVazioSemConfirmacaoEmParcial(rec, decode, gate)
-        } else decode
+            converterVazioSemConfirmacaoEmParcial(rec, decodeFinal, gateFinal)
+        } else decodeFinal
         val after = requeued ?: session.completeDecode(rec.index, finalDecode)
-        hooks.onBlockDecoded(rec, from, upTo, finalDecode, after, gate, wallMs)
+        hooks.onBlockDecoded(rec, from, upTo, finalDecode, after, gateFinal, wallMs)
         return after
     }
 
