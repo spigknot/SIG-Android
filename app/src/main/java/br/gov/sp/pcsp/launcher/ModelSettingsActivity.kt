@@ -48,6 +48,8 @@ class ModelSettingsActivity : AppCompatActivity() {
     private lateinit var streamUnavailable: TextView
     private lateinit var restRouteLabel: TextView
     private lateinit var streamRouteLabel: TextView
+    private lateinit var restTinyPrecision: TextView
+    private lateinit var streamTinyPrecision: TextView
     private lateinit var emulatedRow: View
     private lateinit var emulatedCheck: CheckBox
     private lateinit var emulatedHelp: Button
@@ -105,6 +107,8 @@ class ModelSettingsActivity : AppCompatActivity() {
         streamUnavailable = findViewById(R.id.stt_stream_unavailable)
         restRouteLabel = findViewById(R.id.stt_rest_route)
         streamRouteLabel = findViewById(R.id.stt_stream_route)
+        restTinyPrecision = findViewById(R.id.stt_rest_tiny_precision)
+        streamTinyPrecision = findViewById(R.id.stt_stream_tiny_precision)
         emulatedRow = findViewById(R.id.stt_whisper_emulated_row)
         emulatedCheck = findViewById(R.id.stt_whisper_emulated)
         emulatedHelp = findViewById(R.id.stt_whisper_emulated_help)
@@ -472,12 +476,19 @@ class ModelSettingsActivity : AppCompatActivity() {
         val whiteModel = if (whisperOn) LocalAsrCatalog.whisperModelFor(state.restId) else null
         val redModel = if (whisperOn) LocalAsrCatalog.whisperModelFor(state.streamId) else null
         applyWhisperDisplay(
-            state.restId, whiteModel, restRouteLabel, restUnavailable, white = true,
+            state.restId, whiteModel, restRouteLabel, restUnavailable, restTinyPrecision, white = true,
         )
         applyWhisperDisplay(
-            state.streamId, redModel, streamRouteLabel, streamUnavailable, white = false,
+            state.streamId, redModel, streamRouteLabel, streamUnavailable, streamTinyPrecision, white = false,
         )
         updateEmulatedOption(state.streamId, redModel)
+    }
+
+    /** INT-9 §3 — o aviso de precisão é só do Tiny: mostra ou esconde, nada mais. */
+    private fun applyTinyPrecisionWarning(warning: TextView, model: WhisperLocalModel?) {
+        warning.text = WhisperTinyPrecisionWarning.TEXT
+        warning.visibility =
+            if (whisperOn && WhisperTinyPrecisionWarning.appliesTo(model)) View.VISIBLE else View.GONE
     }
 
     private fun applyWhisperDisplay(
@@ -485,8 +496,10 @@ class ModelSettingsActivity : AppCompatActivity() {
         model: WhisperLocalModel?,
         routeView: TextView,
         unavailable: TextView,
+        precisionWarning: TextView,
         white: Boolean,
     ) {
+        applyTinyPrecisionWarning(precisionWarning, model)
         if (!whisperOn || model == null) {
             routeView.visibility = View.GONE
             if (whisperOn && id.startsWith("local.whisper")) {

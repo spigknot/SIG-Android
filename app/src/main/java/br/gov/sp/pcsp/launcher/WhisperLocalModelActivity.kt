@@ -103,6 +103,7 @@ class WhisperLocalModelActivity : AppCompatActivity() {
         detailsButton = findViewById(R.id.whisper_details_button)
         detailsText = findViewById(R.id.whisper_details_text)
         findViewById<TextView>(R.id.whisper_detail_title).text = found.displayName
+        applyTinyPrecisionWarning(found)
         findViewById<ImageButton>(R.id.whisper_detail_back).setOnClickListener { finish() }
         listOf(cancelButton, retryButton, removeModelButton, detailsButton).forEach { it.styleModelButton() }
 
@@ -119,6 +120,13 @@ class WhisperLocalModelActivity : AppCompatActivity() {
             detailsText.visibility = if (detailsVisible) View.VISIBLE else View.GONE
             if (detailsVisible) renderDetails()
         }
+    }
+
+    /** INT-9 §3 — aviso de precisão do Tiny no detalhe; é só aviso, sem diálogo. */
+    private fun applyTinyPrecisionWarning(model: WhisperLocalModel) {
+        val warning = findViewById<TextView>(R.id.whisper_detail_precision_warning)
+        warning.text = WhisperTinyPrecisionWarning.TEXT
+        warning.visibility = if (WhisperTinyPrecisionWarning.appliesTo(model)) View.VISIBLE else View.GONE
     }
 
     override fun onStart() {

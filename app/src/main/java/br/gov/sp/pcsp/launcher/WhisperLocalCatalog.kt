@@ -163,3 +163,19 @@ enum class WhisperLocalModel(
             entries.firstOrNull { it.key == key }
     }
 }
+
+/**
+ * INT-9 §3 — aviso de precisão do Tiny: texto e regra de quem o mostra, os
+ * mesmos nas duas telas (detalhe do modelo e Configurações). É só aviso: não
+ * bloqueia, não troca modelo nem rota, não abre diálogo e não aparece nos
+ * outros modelos (nem remotos).
+ */
+object WhisperTinyPrecisionWarning {
+    const val TEXT: String = "Menor precisão: pode errar várias palavras. Para textos importantes, prefira um modelo maior."
+
+    /** Só o Tiny, em qualquer rota (os dois IDs de catálogo, branco e vermelho). */
+    fun appliesTo(model: WhisperLocalModel?): Boolean = model == WhisperLocalModel.TINY
+
+    /** Mesma regra a partir do ID do catálogo; falso para qualquer outro modelo. */
+    fun appliesToCatalogId(id: String?): Boolean = appliesTo(WhisperLocalCatalog.modelFor(id))
+}
