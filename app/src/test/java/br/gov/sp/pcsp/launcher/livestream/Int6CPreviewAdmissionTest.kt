@@ -16,9 +16,12 @@ import org.junit.Test
 class Int6CPreviewAdmissionTest {
 
     @Test
-    fun candidatoEEDefaultDoProdutoSoEmWhisperCpp() {
+    fun candidatoENaoPromovidoDefaultDEmTodasAsRotas() {
+        // INT-6C §3: PC e PJA110 não mostraram ganho consistente de E
+        // (T2 pc sem ganho; PJA110 11,2/12,0 s em 2 dos 3 pares). O default
+        // do produto segue D; a guarda fica disponível ao replay/teste.
         val base = WhisperLocalModel.BASE
-        assertTrue(WhisperLiveSessions.planFor(base, PreviewBlockRoute.WHISPER_CPP, null).blockPreviewAdmissionGuard)
+        assertFalse(WhisperLiveSessions.planFor(base, PreviewBlockRoute.WHISPER_CPP, null).blockPreviewAdmissionGuard)
         assertFalse(WhisperLiveSessions.planFor(base, PreviewBlockRoute.ORT_CPU, null).blockPreviewAdmissionGuard)
         assertFalse(WhisperLiveSessions.planFor(base, PreviewBlockRoute.ORT_NPU, null).blockPreviewAdmissionGuard)
         assertValidPlans(base)

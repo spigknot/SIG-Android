@@ -591,9 +591,12 @@ object WhisperLiveSessions {
             blockPreviewEnabled = true,
             blockPreviewOnlyWhenIdle = whisperCpp,
             preemptPreviewOnBlockClose = whisperCpp,
-            // INT-6C §3 — candidato E: não iniciar prévia cara que atrasaria
-            // um bloco definitivo (o controle D de aceite desliga só isto).
-            blockPreviewAdmissionGuard = whisperCpp,
+            // INT-6C §3 — candidato E NÃO promovido: nos replays PC e nos
+            // 3 pares do PJA110 não houve ganho consistente (T2 piorou em
+            // 11,2/12,0 s de 3 no aparelho; sem ganho de T2 no PC).
+            // O default do produto permanece D (sem a barreira); a barreira
+            // segue ligável explicitamente nos replays e testes.
+            blockPreviewAdmissionGuard = false,
         )
     }
 

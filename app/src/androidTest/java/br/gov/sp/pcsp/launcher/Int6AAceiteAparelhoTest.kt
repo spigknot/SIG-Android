@@ -893,4 +893,96 @@ class Int6AAceiteAparelhoTest {
             }
         }
     }
+
+    /**
+     * INT-6C §4.3 (P1) — após reabrir a tela de modelos, o botão "Ver último
+     * teste" está visível nas duas categorias e mostra a tabela salva (datas
+     * e sugerida/incompleta), sem precisar medir de novo. Lê os dois arquivos
+     * de resultado e registra o resumo para confronto automático com os JSONs.
+     */
+    @Test(timeout = 300_000)
+    fun verUltimoTesteSalvo() {
+        for (cat in listOf(LocalAsrModelCards.CATEGORY_OFFLINE, LocalAsrModelCards.CATEGORY_STREAMING)) {
+            val a = openModels(cat)
+            try {
+                await("botão Ver último teste visível em $cat", 30_000) {
+                    var vis = false
+                    inst.runOnMainSync {
+                        vis = a.findViewById<Button>(R.id.models_last_test)?.isShown == true
+                    }
+                    vis
+                }
+                inst.runOnMainSync { a.findViewById<Button>(R.id.models_last_test).performClick() }
+                awaitObject("tabela do último teste em $cat", 30_000) {
+                    device.findObject(By.textContains("Medido em"))
+                }
+                val textos = device.findObjects(By.clazz(TextView::class.java.name)).mapNotNull { it.text }
+                val sum = textos.filter {
+                    it.contains("Medido em") || it.contains("Incompleto") ||
+                        it.contains("Sugestão") || it.contains("datas")
+                }.joinToString(" | ")
+                registrar("ULTIMO_TESTE_$cat", sum.take(4000))
+                // INT-6C §4.3 — texto integral do diálogo para confronto automático
+                // das seis rotas/datas contra os JSONs (não só a data do topo).
+                registrar("ULTIMO_TESTE_TEXTO_$cat", textos.joinToString(" | ").take(8000))
+                snap("ultimo-teste-$cat")
+                fecharDialogo()
+            } finally {
+                finishActivity(a)
+            }
+        }
+    }
+
+    /**
+     * INT-6C §5 — repete SÓ o recorte de 30 s da N1-A (prefixo de 67 palavras)
+     * em Tiny × ORT CPU, pelo motor do produto e com as threads efetivas da
+     * configuração salva (8). Sela status/terminal, parcial/guarda, contagem
+     * e texto; o WER pelo avaliador da INT-4 é cálculo externo sobre o texto.
+     */
+    @Test(timeout = 600_000)
+    fun tinyOrtCpu30() {
+        val model = WhisperLocalModel.TINY
+        val route = PreviewBlockRoute.ORT_CPU
+        ensureRouteReady(model, route)
+        val threads = WhisperOrtRoute.threadsEfetivos(app)
+        registrar("TINY30_THREADS", threads.toString())
+        registrar("TINY30_WAV_BYTES", wav30.length().toString())
+        val opened = WhisperOfflineEngines.open(app, model.offlineId, route, "pt", threads)
+        val engine = when (opened) {
+            is WhisperOfflineEngines.Open.Ready -> opened.engine
+            is WhisperOfflineEngines.Open.Refused -> error("abertura recusada: ${opened.reason}")
+        }
+        try {
+            val t0 = SystemClock.elapsedRealtime()
+            val outcome = engine.transcribe(wav30, { false }, {})
+            val dt = SystemClock.elapsedRealtime() - t0
+            val words = outcome.text.split(Regex("\\s+")).filter { it.isNotBlank() }
+            registrar("TINY30_STATUS", outcome.status.name)
+            registrar("TINY30_PARTIAL", outcome.partial.toString())
+            registrar("TINY30_PHASE", outcome.phase)
+            registrar("TINY30_MESSAGE", outcome.message.take(400))
+            registrar("TINY30_MS", dt.toString())
+            registrar("TINY30_CHARS", outcome.text.length.toString())
+            registrar("TINY30_WORDS", words.size.toString())
+            registrar("TINY30_BEM", Regex("(?i)\\bbem\\b").findAll(outcome.text).count().toString())
+            registrar(
+                "TINY30_GUARDA_INDICADA",
+                if (outcome.partial && (outcome.message.contains("loop", true) ||
+                        outcome.message.contains("repet", true) || outcome.message.contains("parcial", true))) {
+                    "parcial:" + outcome.message.take(200)
+                } else if (outcome.status != TranscriptionOutcome.Status.SUCCESS) {
+                    "terminal=" + outcome.status.name
+                } else {
+                    "sem_aborto_indicado_no_terminal"
+                },
+            )
+            val rep = engine.lastReport
+            registrar("TINY30_REPORT_CHUNKS", rep?.chunks?.joinToString(";") { "${it.route}:${it.replay}" }.orEmpty())
+            registrar("TINY30_REPORT_CAPACITY", rep?.capacityNotes?.joinToString(";").orEmpty().take(1000))
+            registrar("TINY30_REPORT_CUTNOTES", rep?.cutNotes?.joinToString(";").orEmpty().take(1000))
+            salvarTexto("tiny-ort-cpu-n1a30", outcome.text)
+        } finally {
+            runCatching { engine.close() }
+        }
+    }
 }
