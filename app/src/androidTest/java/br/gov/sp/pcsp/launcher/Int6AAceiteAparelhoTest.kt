@@ -589,11 +589,18 @@ class Int6AAceiteAparelhoTest {
         val usadas = WhisperOrtRoute.threadsEfetivos(app)
         registrar("VERMELHO_USADAS_THREADS", usadas.toString())
         registrar("VERMELHO_THERMAL_ANTES", thermalStatus().toString())
+        // INT-6C §3 P3 — candidato E é o padrão do produto; o par D usa o
+        // desligamento de aceite da MESMA barreira, no mesmo APK.
+        val policy = texto("previewPolicy", "E").uppercase()
+        registrar("VERMELHO_PREVIEW_POLICY", policy)
+        val policyAnterior = WhisperLiveSessions.acceptancePreviewAdmissionGuardOff
+        WhisperLiveSessions.acceptancePreviewAdmissionGuardOff = policy == "D"
         val key = "${model.key}-${route.id}-${texto("audio", "n1a30")}-t$usadas-${texto("execucao", "1")}"
         try {
             microfoneVermelho(model, route, audio, key)
         } finally {
             salvarEventosLive(key)
+            WhisperLiveSessions.acceptancePreviewAdmissionGuardOff = policyAnterior
             if (threads != null) WhisperOrtRoute.setThreads(app, originalThreads)
         }
     }

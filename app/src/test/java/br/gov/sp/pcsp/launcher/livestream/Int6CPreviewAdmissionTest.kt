@@ -1,5 +1,7 @@
 package br.gov.sp.pcsp.launcher.livestream
 
+import br.gov.sp.pcsp.launcher.WhisperLiveSessions
+import br.gov.sp.pcsp.launcher.WhisperLocalModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -12,6 +14,24 @@ import org.junit.Test
  * tempo restante estimado até o próximo corte; sem histórico, permite (D).
  */
 class Int6CPreviewAdmissionTest {
+
+    @Test
+    fun candidatoEEDefaultDoProdutoSoEmWhisperCpp() {
+        val base = WhisperLocalModel.BASE
+        assertTrue(WhisperLiveSessions.planFor(base, PreviewBlockRoute.WHISPER_CPP, null).blockPreviewAdmissionGuard)
+        assertFalse(WhisperLiveSessions.planFor(base, PreviewBlockRoute.ORT_CPU, null).blockPreviewAdmissionGuard)
+        assertFalse(WhisperLiveSessions.planFor(base, PreviewBlockRoute.ORT_NPU, null).blockPreviewAdmissionGuard)
+        assertValidPlans(base)
+    }
+
+    private fun assertValidPlans(base: WhisperLocalModel) {
+        for (route in PreviewBlockRoute.entries) {
+            val plan = WhisperLiveSessions.planFor(base, route, null)
+            assertTrue(plan.blockPreviewEnabled)
+            assertEquals(route == PreviewBlockRoute.WHISPER_CPP, plan.blockPreviewOnlyWhenIdle)
+            assertEquals(route == PreviewBlockRoute.WHISPER_CPP, plan.preemptPreviewOnBlockClose)
+        }
+    }
 
     @Test
     fun semHistoricoPermiteComoD() {

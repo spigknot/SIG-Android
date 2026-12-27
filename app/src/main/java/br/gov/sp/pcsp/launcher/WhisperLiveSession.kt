@@ -511,6 +511,15 @@ internal class ReservationGuard(private val lease: LocalAsrOperations.Lease?) {
  */
 object WhisperLiveSessions {
 
+    /**
+     * INT-6C §3 (P3) — o candidato E é o padrão do produto em whisper.cpp.
+     * A variante de aceite pode desligar SÓ a barreira de admissão para
+     * reproduzir o controle D no mesmo APK; o pacote de produção ignora esta
+     * chave (`app.packageName.endsWith(".asracceptance")`).
+     */
+    @Volatile
+    var acceptancePreviewAdmissionGuardOff: Boolean = false
+
     /** Regra pura: escolha explícita entre as rotas decididas pelos fatos. */
     fun resolveRoute(
         model: WhisperLocalModel,
@@ -582,6 +591,9 @@ object WhisperLiveSessions {
             blockPreviewEnabled = true,
             blockPreviewOnlyWhenIdle = whisperCpp,
             preemptPreviewOnBlockClose = whisperCpp,
+            // INT-6C §3 — candidato E: não iniciar prévia cara que atrasaria
+            // um bloco definitivo (o controle D de aceite desliga só isto).
+            blockPreviewAdmissionGuard = whisperCpp,
         )
     }
 
@@ -778,7 +790,9 @@ object WhisperLiveSessions {
                         blockPreviewEnabled = plan.blockPreviewEnabled,
                         blockPreviewOnlyWhenIdle = plan.blockPreviewOnlyWhenIdle,
                         preemptPreviewOnBlockClose = plan.preemptPreviewOnBlockClose,
-                        blockPreviewAdmissionGuard = plan.blockPreviewAdmissionGuard,
+                        blockPreviewAdmissionGuard = plan.blockPreviewAdmissionGuard &&
+                            !(app.packageName.endsWith(".asracceptance") &&
+                                acceptancePreviewAdmissionGuardOff),
                         // INT-6C §3 — na variante de aceite os recibos do
                         // controlador viram JSONL ESTRITO no filesDir, em
                         // arquivo próprio desta execução; no produto é no-op.
