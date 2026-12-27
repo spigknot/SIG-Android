@@ -34,7 +34,10 @@ class Int3aMotorRealTest {
      */
     private fun cfg(key: String, def: String? = null): String? {
         System.getenv(key)?.let { return it }
-        val f = File(System.getenv("INT3A_ATUAL") ?: "E:/SIG-whisper-testes/INT3A/medicao/atual.properties")
+        // INT-7 §3 — o arquivo só é lido quando INT3A_ATUAL o aponta de
+        // propósito; o caminho legado em E: não liga mais o motor real.
+        val caminho = System.getenv("INT3A_ATUAL")?.takeIf { it.isNotBlank() } ?: return def
+        val f = File(caminho)
         if (f.isFile) {
             val p = java.util.Properties()
             f.inputStream().use { p.load(it) }
@@ -172,7 +175,15 @@ class Int3aMotorRealTest {
     @Test(timeout = 1_800_000)
     fun sessaoEmuladaReal() {
         val cfg = ::cfg
-        assumeTrue("teste de motor real fora da suíte padrão", cfg("INT3A_MOTOR_REAL", null) == "1")
+        // INT-7 §3 — só roda com variável de ambiente definida de propósito
+        // (INT3A_ATUAL explícito ou INT3A_MOTOR_REAL=1); arquivo solto em E:
+        // ou properties sem a variável não ligam o motor real.
+        val ligadoPorAmbiente =
+            !System.getenv("INT3A_ATUAL").isNullOrBlank() || System.getenv("INT3A_MOTOR_REAL") == "1"
+        assumeTrue(
+            "teste de motor real fora da suíte padrão: defina INT3A_ATUAL ou INT3A_MOTOR_REAL=1",
+            ligadoPorAmbiente,
+        )
         val variant = cfg("INT3A_VARIANT", null) ?: "B"
         require(variant == "B" || variant == "C" || variant == "D" || variant == "E") {
             "INT3A_VARIANT deve ser B, C, D ou E: $variant"
@@ -193,9 +204,12 @@ class Int3aMotorRealTest {
         val sched = Executors.newSingleThreadScheduledExecutor()
         val gate = probeGate(saida, cfg)
         val ctlRef = java.util.concurrent.atomic.AtomicReference<WhisperLiveController?>(null)
+        var geracaoAberta: Long? = null
+        var sessaoViva: WhisperLiveSession? = null
         val sessao = try {
             val modelo = File(temp.root, "m-$rotulo.bin").apply { writeBytes(ByteArray(32) { 1 }) }
             val g = (WhisperProductNative.open(modelo.absolutePath) as WhisperProductNative.Open.Ready).generation
+            geracaoAberta = g
             val dir = temp.newFolder("run-$rotulo")
             val s = WhisperLiveSession(
                 source = OfferPcmSource(), lease = null, clock = clock, startImmediately = false,
@@ -237,6 +251,7 @@ class Int3aMotorRealTest {
                     ).also { ctlRef.set(it) }
                 },
             )
+            sessaoViva = s
             val tela = CopyOnWriteArrayList<Pair<Long, String>>()
             val fim = CopyOnWriteArrayList<Triple<Long, String, TranscriptionOutcome>>()
             val ini = longArrayOf(0L)
@@ -326,6 +341,12 @@ class Int3aMotorRealTest {
             s.awaitFinished(30_000L)
             s
         } finally {
+            // INT-7 §3 — falha depois de abrir a sessão não deixa geração viva.
+            runCatching { sessaoViva?.close() }
+            runCatching { sessaoViva?.awaitFinished(30_000L) }
+            geracaoAberta?.let { gen ->
+                runCatching { WhisperProductNative.release(gen, 10_000L) }
+            }
             sched.shutdownNow()
             WhisperProductNative.reset()
             c.shutdown()

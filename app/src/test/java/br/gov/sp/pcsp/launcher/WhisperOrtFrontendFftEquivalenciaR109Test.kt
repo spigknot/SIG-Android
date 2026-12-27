@@ -27,17 +27,19 @@ import java.security.MessageDigest
  * O PCM vem de UM único utilitário ([WhisperOrtWav.ler]) para as duas
  * implementações.
  *
- * Caminhos em `D:/tmp/r109/r109-config.json` (override por `R109_CONFIG`). Sem o
- * arquivo o teste é PULADO (`Assume`), porque o corpus de fala não está no
- * repositório — a prova vale pelo recibo bruto da rodada, gravado em
- * `<saida>/t02-equivalencia.json`.
+ * Caminhos no arquivo apontado por `R109_CONFIG`. Sem a variável o teste é
+ * PULADO (`Assume`), porque o corpus de fala não está no repositório — a
+ * prova vale pelo recibo bruto da rodada, gravado em `<saida>/t02-equivalencia.json`.
+ * INT-7 §3 — o caminho legado `D:/tmp/r109/r109-config.json` não é mais lido
+ * sozinho: um arquivo esquecido não liga a prova sem a variável explícita.
  */
 class WhisperOrtFrontendFftEquivalenciaR109Test {
 
-    private val configPath: String get() = System.getenv("R109_CONFIG") ?: "D:/tmp/r109/r109-config.json"
+    private val configPath: String?
+        get() = System.getenv("R109_CONFIG")?.trim()?.takeIf { it.isNotEmpty() }
 
     private val config: JSONObject? by lazy {
-        val file = File(configPath)
+        val file = File(configPath ?: return@lazy null)
         if (file.isFile) JSONObject(file.readText(Charsets.UTF_8)) else null
     }
 
@@ -93,7 +95,7 @@ class WhisperOrtFrontendFftEquivalenciaR109Test {
     @Test
     fun `fft do produto e o oraculo nos 210 clipes com a entrada int16 identica`() {
         val cfg = config
-        assumeTrue("config ausente em $configPath: prova de corpus nao executada", cfg != null)
+        assumeTrue("config ausente (defina R109_CONFIG): prova de corpus nao executada", cfg != null)
         requireNotNull(cfg)
         val corpus = File(cfg.getString("corpus"))
         assumeTrue("corpus ausente em $corpus", corpus.isDirectory)
