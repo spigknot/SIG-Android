@@ -21,6 +21,7 @@ import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -134,10 +135,13 @@ class Int6AAceiteAparelhoTest {
         PreviewBlockRoute.entries.firstOrNull { it.id == texto("route") }
             ?: error("route ausente/inválido: ${texto("route")}")
 
-    private fun audioFile(): File = when (texto("audio", "n1a30")) {
+    private fun audioFile(): File = when (val a = texto("audio", "n1a30")) {
         "n1a" -> wavFull
         "long300" -> wavLong
-        else -> wav30
+        "n1a30" -> wav30
+        // INT-6D §5.2 — fixture externo (ex.: N1A-CORTE.wav em getExternalFilesDir):
+        // nome de arquivo no diretório externo do app, sem áudio no repositório.
+        else -> File(app.getExternalFilesDir(null), a)
     }
 
     private fun byRes(id: String): UiObject2? = device.findObject(By.res(pkg, id))
@@ -939,6 +943,125 @@ class Int6AAceiteAparelhoTest {
      * configuração salva (8). Sela status/terminal, parcial/guarda, contagem
      * e texto; o WER pelo avaliador da INT-4 é cálculo externo sobre o texto.
      */
+    /**
+     * INT-6D §5.3 — 60 s de microfone real em silêncio com a tela apagada e
+     * Parar ao acordar. Termina sem fala, sem `[PARCIAL …]`, e o serviço some.
+     * Args: model, route, threads, execucao, previewPolicy.
+     */
+    @Test(timeout = 600_000)
+    fun silencioRealTelaApagada() {
+        val model = modelArg()
+        val route = routeArg()
+        ensureRouteReady(model, route)
+        val original = LocalAsrSettings.readStateRaw()
+        val originalThreads = WhisperOrtRoute.threadsEfetivos(app)
+        val threads = texto("threads").toIntOrNull()
+        if (threads != null) WhisperOrtRoute.setThreads(app, threads)
+        val usadas = WhisperOrtRoute.threadsEfetivos(app)
+        val policy = texto("previewPolicy", "D").uppercase()
+        val policyAnterior = WhisperLiveSessions.acceptancePreviewAdmissionGuardOff
+        WhisperLiveSessions.acceptancePreviewAdmissionGuardOff = policy == "D"
+        val key = texto("execucao", "silencio-real")
+        registrar("SILENCIO_REAL_THREADS", usadas.toString())
+        registrar("SILENCIO_REAL_POLICY", policy)
+        registrar("SILENCIO_REAL_PKG", pkg)
+        registrar("SILENCIO_REAL_THERMAL_ANTES", thermalStatus().toString())
+        var activity: RemoteSttActivity? = null
+        try {
+            LocalAsrSettings.setStreamId(model.streamId)
+            LocalAsrSettings.selectWhisperRoute(model, route.id)
+            activity = inst.startActivitySync(
+                Intent(app, RemoteSttActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra(RemoteSttActivity.EXTRA_MODE, RemoteSttActivity.MODE_OCCURRENCE)
+            ) as RemoteSttActivity
+            val act = activity!!
+            dismissNativePrompt()
+            await("botão vermelho habilitado", 90_000) {
+                var ready = false
+                inst.runOnMainSync {
+                    val v = act.findViewById<View>(R.id.button_live_mic_stop)
+                    ready = v.isShown && v.isEnabled
+                }
+                ready
+            }
+            val t0 = SystemClock.elapsedRealtime()
+            inst.runOnMainSync {
+                assertTrue("iniciar microfone real", act.findViewById<View>(R.id.button_live_mic_stop).performClick())
+            }
+            await("microfone real abriu", 120_000) {
+                widgetText(act, R.id.status).contains("Ouvindo")
+            }
+            registrar("SILENCIO_REAL_ABERTURA_MS", (SystemClock.elapsedRealtime() - t0).toString())
+            registrar("SILENCIO_REAL_STATUS_OUVINDO", widgetText(act, R.id.status).replace('\n', ' '))
+            // O helper shell() do UiAutomation não aplica pipes: filtrar em Kotlin.
+            val svcAntes = shell("dumpsys activity services $pkg").contains("WhisperJobService")
+            registrar("SILENCIO_REAL_SERVICO_ANTES", svcAntes.toString())
+            // Tela apagada durante 60 s de silêncio real.
+            inst.uiAutomation.executeShellCommand("input keyevent 26").close()
+            SystemClock.sleep(1500)
+            val tApagou = SystemClock.elapsedRealtime()
+            registrar(
+                "SILENCIO_REAL_WAKE_AO_APAGAR",
+                shell("dumpsys power").lines().firstOrNull { it.contains("mWakefulness=") }?.trim().orEmpty(),
+            )
+            SystemClock.sleep(60_000)
+            registrar("SILENCIO_REAL_TELA_APAGADA_MS", (SystemClock.elapsedRealtime() - tApagou).toString())
+            // Acorda e toca em Parar.
+            inst.uiAutomation.executeShellCommand("input keyevent 224").close()
+            SystemClock.sleep(800)
+            runCatching { inst.uiAutomation.executeShellCommand("wm dismiss-keyguard").close() }
+            SystemClock.sleep(400)
+            await("botão vermelho depois de acordar", 30_000) {
+                var ready = false
+                inst.runOnMainSync {
+                    val v = act.findViewById<View>(R.id.button_live_mic_stop)
+                    ready = v.isShown && v.isEnabled
+                }
+                ready
+            }
+            val tStop = SystemClock.elapsedRealtime()
+            snap("silencio-real-$key-parar")
+            inst.runOnMainSync {
+                assertTrue("parar do silêncio real", act.findViewById<View>(R.id.button_live_mic_stop).performClick())
+            }
+            // Terminal: status fora dos estados de andamento e serviço ausente.
+            await("finalizou silêncio real", 600_000) {
+                val st = widgetText(act, R.id.status)
+                val concluido = !st.contains("Ouvindo") && !st.contains("Carregando") &&
+                    !st.contains("Em conclusão") && !st.contains("Aguarde")
+                val servindo = shell("dumpsys activity services $pkg").contains("WhisperJobService")
+                concluido && !servindo
+            }
+            val tFinal = SystemClock.elapsedRealtime()
+            inst.waitForIdleSync()
+            val txt = widgetText(act, R.id.live_transcript_text)
+            val status = widgetText(act, R.id.status)
+            salvarTexto("silencio-real-$key", txt)
+            registrar("SILENCIO_REAL_T2_MS", (tFinal - tStop).toString())
+            registrar("SILENCIO_REAL_CHARS", txt.length.toString())
+            registrar("SILENCIO_REAL_STATUS", status.replace('\n', ' '))
+            registrar("SILENCIO_REAL_TEXTO", txt.replace('\n', ' ').take(400))
+            registrar("SILENCIO_REAL_THERMAL_DEPOIS", thermalStatus().toString())
+            snap("silencio-real-$key-resultado")
+            assertFalse("não pode sair parcial: $txt", txt.contains("[PARCIAL"))
+            assertTrue("sem fala: o texto precisa ficar vazio: ${txt.take(120)}", txt.trim().isEmpty())
+            assertFalse("status não pode indicar parcial: $status", status.contains("parcial", ignoreCase = true))
+            assertTrue(
+                "o serviço WhisperJobService precisa sumir",
+                !shell("dumpsys activity services $pkg").contains("WhisperJobService"),
+            )
+        } finally {
+            runCatching { inst.uiAutomation.executeShellCommand("input keyevent 224").close() }
+            runCatching { salvarEventosLive(key) }
+            activity?.let { a -> runCatching { inst.runOnMainSync { a.finish() } } }
+            SystemClock.sleep(300)
+            WhisperLiveSessions.acceptancePreviewAdmissionGuardOff = policyAnterior
+            if (threads != null) WhisperOrtRoute.setThreads(app, originalThreads)
+            LocalAsrSettings.setStreamId(original.streamId)
+        }
+    }
+
     @Test(timeout = 600_000)
     fun tinyOrtCpu30() {
         val model = WhisperLocalModel.TINY
