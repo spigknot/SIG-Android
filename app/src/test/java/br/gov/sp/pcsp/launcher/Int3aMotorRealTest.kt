@@ -174,14 +174,17 @@ class Int3aMotorRealTest {
         val cfg = ::cfg
         assumeTrue("teste de motor real fora da suíte padrão", cfg("INT3A_MOTOR_REAL", null) == "1")
         val variant = cfg("INT3A_VARIANT", null) ?: "B"
-        require(variant == "B" || variant == "C" || variant == "D") {
-            "INT3A_VARIANT deve ser B, C ou D: $variant"
+        require(variant == "B" || variant == "C" || variant == "D" || variant == "E") {
+            "INT3A_VARIANT deve ser B, C, D ou E: $variant"
         }
         val fixture = File(
             cfg("INT3A_FIXTURE", null) ?: "E:/SIG-whisper-testes/ASW5/20261216/fixtures/N1-A.pcm"
         )
         val saida = File(cfg("INT3A_SAIDA", null) ?: temp.root.absolutePath).also { it.mkdirs() }
         val rotulo = cfg("INT3A_RUN", null) ?: "${variant}-${fixture.nameWithoutExtension}"
+        // INT-6C §3 — grava também o JSONL estrito por execução para a análise
+        // monotônica (o arquivo legado eventos-*.txt continua para comparação).
+        val eventLog = WhisperAcceptanceEventLog(File(saida, "eventos-live-$rotulo.jsonl"), rotulo)
         val gw = Cli(saida, cfg)
         val clock = { System.nanoTime() / 1_000_000L }
         val eventos = CopyOnWriteArrayList<Triple<String, Int, String>>()
@@ -212,15 +215,18 @@ class Int3aMotorRealTest {
                         decoder = WhisperCppLiveDecoder(g, "pt", 5, 5, dir, c),
                         previewBlocksMode = true,
                         blockPreviewEnabled = variant != "C",
-                        blockPreviewOnlyWhenIdle = variant == "B" || variant == "D",
-                        preemptPreviewOnBlockClose = variant == "D",
+                        blockPreviewOnlyWhenIdle = variant == "B" || variant == "D" || variant == "E",
+                        preemptPreviewOnBlockClose = variant == "D" || variant == "E",
+                        blockPreviewAdmissionGuard = variant == "E",
                         event = { name, idx, fields ->
+                            eventLog.append(name, idx, fields)
                             if (name == "live_preview_blocks_terminal" ||
                                 name == "live_stream_terminal" ||
                                 name == "live_stream_pass" ||
                                 name == "live_preview_block" ||
                                 name == "live_preview_block_conclusao" ||
                                 name == "live_stream_refused"
+                                || name.startsWith("int6c_")
                             ) {
                                 eventos += Triple(name, idx, fields)
                             }
@@ -315,6 +321,7 @@ class Int3aMotorRealTest {
                 eventos.filter { it.first == "live_preview_blocks_terminal" || it.first == "live_stream_terminal" }
                     .joinToString("\n") { "${it.first}|${it.second}|${it.third}" }
             )
+            eventLog.close()
             s.close()
             s.awaitFinished(30_000L)
             s

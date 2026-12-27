@@ -100,6 +100,11 @@ class PreviewBlockOrchestrator(
     private val sleeper: (Long) -> Unit = { Thread.sleep(it) },
     /** Contadores de atraso compartilhados com o recibo do terminal. */
     val lagGuard: PreviewBlockLagGuard = PreviewBlockLagGuard(),
+    /**
+     * INT-6C §3 — política candidata **E**: barra a prévia cara quando o
+     * orçamento de tempo até o próximo corte não a comporta. Default = D.
+     */
+    private val previewAdmissionGuard: Boolean = false,
 ) {
 
     /** `true` quando o Parar/EOF/erro fechou a trilha de blocos. */
@@ -141,6 +146,30 @@ class PreviewBlockOrchestrator(
         ) {}
         open fun onPublishBlocksText() {}
         open fun onPublishConclusionText() {}
+        open fun onPreviewAdmissionDenied(decision: PreviewBlockPreviewAdmission.Decision) {}
+    }
+
+    private var lastAdmissionDeniedReason: String? = null
+    private var lastAdmissionDeniedAtMs: Long = Long.MIN_VALUE
+
+    /** Decide se há folga para mais uma prévia (E); sem histórico permite (D). */
+    private fun admissionDecision(): PreviewBlockPreviewAdmission.Decision {
+        val openStart = session.openBlockStartSample()
+        val we = session.samplesConsumed()
+        val ageMs = ((we - openStart).coerceAtLeast(0L) * 1000L) / 16_000L
+        val recent = session.blocksSnapshot()
+            .filter {
+                (it.close == PreviewBlockClose.PAUSE || it.close == PreviewBlockClose.CEILING) &&
+                    (it.state == PreviewBlockState.SUCCESS || it.state == PreviewBlockState.PARTIAL)
+            }
+            .takeLast(PreviewBlockPreviewAdmission.HISTORY_BLOCKS)
+            .map { it.durationMs }
+        val tracesCosts = preview.traces()
+            .takeLast(PreviewBlockPreviewAdmission.HISTORY_BLOCKS)
+            .mapNotNull { if (it.decodeS > 0.0) it.decodeS * 1000.0 else null }
+        val base = PreviewBlockCosts.estimateMs((we - openStart).coerceAtLeast(0L), 0L)
+        val estimated = maxOf(base, tracesCosts.maxOrNull() ?: 0.0)
+        return PreviewBlockPreviewAdmission.decide(ageMs, recent, estimated)
     }
 
     /** Resultado da conclusão (T2) para o recibo `preview_final_completo`. */
@@ -207,7 +236,24 @@ class PreviewBlockOrchestrator(
                 // INT-3A §2.1 — variante B: bloco fechado esperando (fila ou
                 // porta pendente) impede a prévia; variante C nem chama o motor.
                 val blocoEsperando = previewOnlyWhenIdle && session.pendingCount() > 0
-                if (previewEnabled && !blocoEsperando && decisaoAtraso.preferPreview) {
+                var admissaoNegada: PreviewBlockPreviewAdmission.Decision? = null
+                if (previewEnabled && !blocoEsperando && previewAdmissionGuard) {
+                    val admissao = admissionDecision()
+                    if (!admissao.allow) {
+                        admissaoNegada = admissao
+                        val agora = clockMs()
+                        if (admissao.reason != lastAdmissionDeniedReason ||
+                            agora - lastAdmissionDeniedAtMs >= 1_000L
+                        ) {
+                            lastAdmissionDeniedReason = admissao.reason
+                            lastAdmissionDeniedAtMs = agora
+                            hooks.onPreviewAdmissionDenied(admissao)
+                        }
+                    } else {
+                        lastAdmissionDeniedReason = null
+                    }
+                }
+                if (previewEnabled && !blocoEsperando && admissaoNegada == null && decisaoAtraso.preferPreview) {
                     previaDaGuarda = preview.onTick()
                 }
                 if (previaDaGuarda == null && session.readyPendingCount() > 0) {
@@ -235,7 +281,7 @@ class PreviewBlockOrchestrator(
                     continue
                 }
 
-                val plan = if (!previewEnabled || blocoEsperando) null else
+                val plan = if (!previewEnabled || blocoEsperando || admissaoNegada != null) null else
                     previaDaGuarda ?: preview.onTick()
                 if (plan != null) {
                     hooks.onPreviewRequested(plan)

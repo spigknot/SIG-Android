@@ -118,6 +118,8 @@ class WhisperLiveController(
      * final não muda (a prévia nunca é texto final).
      */
     private val preemptPreviewOnBlockClose: Boolean = false,
+    /** INT-6C §3 — candidato E: barra prévia sem orçamento de tempo até o próximo corte. */
+    private val blockPreviewAdmissionGuard: Boolean = false,
     private val event: (String, Int, String) -> Unit = { _, _, _ -> },
     private val hooks: Hooks = Hooks(),
     private val blockReadFailure: (Int) -> Boolean = { false },
@@ -246,9 +248,26 @@ class WhisperLiveController(
         applyStop(sessao, nowMs)
     }
 
+    /**
+     * INT-6C §3 — registra a solicitação e a efetivação da interrupção nativa
+     * da prévia (o [preemptNative] é síncrono na chamada).
+     */
+    private fun preemptarPrevia(origem: String) {
+        val t0 = clockMs()
+        event("int6c_interrupcao_solicitada", -1, "\"origem\":\"$origem\",\"t_ms\":$t0")
+        runCatching { preemptNative?.invoke() }
+        val t1 = clockMs()
+        event("int6c_interrupcao_efetivada", -1, "\"origem\":\"$origem\",\"t_ms\":$t1,\"duracao_ms\":${t1 - t0}")
+    }
+
     private fun applyStop(sessao: LiveStreamSession, nowMs: Long) {
         val stopRes = sessao.requestStop(nowMs)
         stopClickAtMs = nowMs
+        event(
+            "int6c_toque", -1,
+            "\"t_ms\":$nowMs,\"capturadas\":${sessao.capturedSamples()}," +
+                "\"fim_amostra\":${stopRes.finalAudioEndSample}",
+        )
         if (previewBlocksMode) {
             stopEndSample = stopRes.finalAudioEndSample
             // INT-4 §3 (D) — Parar com prévia em voo: interrompe no nativo
@@ -256,7 +275,7 @@ class WhisperLiveController(
             if (preemptPreviewOnBlockClose) {
                 synchronized(previewLock) {
                     if (previewDecodeInFlight && previewPreempt.compareAndSet(false, true)) {
-                        runCatching { preemptNative?.invoke() }
+                        preemptarPrevia("parar")
                     }
                 }
             }
@@ -268,7 +287,7 @@ class WhisperLiveController(
                 schedulePreempt(260L) {
                     val s = session
                     if (s != null && s.shouldPreempt(clockMs()) && !s.isFinalApplied() && inFlightStartedAtMs <= 0L) {
-                        preemptNative.invoke()
+                        preemptarPrevia("parar_agendado")
                     }
                 }
             }
@@ -276,7 +295,7 @@ class WhisperLiveController(
             schedulePreempt(260L) {
                 val s = session
                 if (s != null && s.shouldPreempt(clockMs()) && !s.isFinalApplied()) {
-                    preemptNative.invoke()
+                    preemptarPrevia("parar_direto_agendado")
                 }
             }
         }
@@ -289,7 +308,7 @@ class WhisperLiveController(
         session?.cancel()
         // INT-2B §2.3 — o nativo não consulta a lambda de cancelamento: o
         // cancelamento explícito precisa chegar até ele (cancelamento por dono).
-        runCatching { preemptNative?.invoke() }
+        preemptarPrevia("cancelar")
     }
 
     /** INT-2A §2.11 — mesma sinalização, com o nome não bloqueante da interface. */
@@ -385,10 +404,25 @@ class WhisperLiveController(
                                 if (previewDecodeInFlight &&
                                     previewPreempt.compareAndSet(false, true)
                                 ) {
-                                    runCatching { preemptNative?.invoke() }
+                                    preemptarPrevia("bloco_fechado")
                                 }
                             }
                         }
+                    },
+                    // INT-6C §3 — trilha monotônica do fechamento e da porta.
+                    onBlockWindow = { w ->
+                        event(
+                            "int6c_bloco_fechado", w.index,
+                            "\"ws\":${w.wsSample / 16},\"we\":${w.weSample / 16}," +
+                                "\"close\":\"${w.close.name}\",\"has_speech\":${w.hasSpeech}",
+                        )
+                    },
+                    onGateEvent = { kind, ws, we, outcome, elapsedS ->
+                        event(
+                            "int6c_porta_$kind", -1,
+                            "\"ws\":${ws / 16},\"we\":${we / 16}," +
+                                "\"outcome\":\"$outcome\",\"elapsed_s\":$elapsedS",
+                        )
                     },
                 )
             }.getOrElse { t ->
@@ -457,6 +491,8 @@ class WhisperLiveController(
         captureThread = Thread {
             val buf = ByteArray(8192)
             var carried = -1
+            var bytesLidos = 0L
+            var ultimoEventoMs = clockMs()
             try {
                 while (captureActive.get() && shouldCapture() && !isScreenExit() && !cancelled && !externallyCancelled()) {
                     val n = try {
@@ -490,13 +526,23 @@ class WhisperLiveController(
                         val evenBytes = data.copyOf(even)
                         runCatching { sessao.writePcm16(evenBytes) }
                         previewBlocks?.onCapturePcm(evenBytes)
+                        bytesLidos += even
+                        if (clockMs() - ultimoEventoMs >= 250L) {
+                            ultimoEventoMs = clockMs()
+                            event("int6c_captura", -1, "\"amostras\":${bytesLidos / 2}")
+                        }
                     }
                 }
             } finally {
                 readerReason = readerReasonRef.get()
+                event(
+                    "int6c_captura_fim", -1,
+                    "\"amostras\":${bytesLidos / 2},\"motivo\":\"$readerReason\"",
+                )
                 runCatching { source.close() }
             }
         }.also { it.start() }
+        event("int6c_captura_inicio", -1, "\"t_ms\":${clockMs()}")
 
         try {
             if (previewBlocks != null) {
@@ -532,7 +578,8 @@ class WhisperLiveController(
                             "live_stream_pass_request", plan.passIndex,
                             "\"ws\":${plan.wsSample / 16},\"we\":${plan.weSample / 16}," +
                                 "\"reason\":\"${plan.reason.name}\",\"scheduled_ms\":${plan.scheduledMs}," +
-                                "\"pad_samples\":${plan.padSamples}"
+                                "\"pad_samples\":${plan.padSamples}," +
+                                "\"fila_aberta\":${pb.unresolvedCount()},\"fila_pendente\":${pb.pendingCount()}"
                         )
                     }
                     override fun onPreviewFailure(failure: LiveDecodeFailure) { registrarFalha(failure) }
@@ -563,9 +610,24 @@ class WhisperLiveController(
                             )
                         }
                     }
+                    override fun onPreviewAdmissionDenied(
+                        decision: br.gov.sp.pcsp.launcher.livestream.PreviewBlockPreviewAdmission.Decision,
+                    ) {
+                        event(
+                            "int6c_previa_barrada_admissao", -1,
+                            "\"motivo\":\"${decision.reason}\",\"idade_ms\":${decision.ageMs}," +
+                                "\"esperado_ms\":${decision.expectedBlockMs ?: -1}," +
+                                "\"restante_ms\":${decision.remainingMs ?: -1}," +
+                                "\"estimativa_ms\":${decision.estimatedPassMs ?: -1}",
+                        )
+                    }
                     override fun onBlockStart(rec: PreviewBlockRecord, from: Long, upTo: Long, estimateMs: Double) {
                         inFlightEstimateMs = estimateMs
                         inFlightStartedAtMs = clockMs()
+                        event(
+                            "int6c_bloco_inicio", rec.index,
+                            "\"from\":${from / 16},\"upTo\":${upTo / 16},\"estimativa_ms\":$estimateMs",
+                        )
                     }
                     override fun onBlockEnd() {
                         inFlightStartedAtMs = 0L
@@ -579,6 +641,7 @@ class WhisperLiveController(
                         gate: PreviewBlockGateOutcome?,
                         wallMs: Long,
                     ) {
+                        val agora = clockMs()
                         val gateLabel = when (gate) {
                             is PreviewBlockGateOutcome.Speech -> "Speech"
                             is PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
@@ -591,10 +654,12 @@ class WhisperLiveController(
                                 "\"bloco_ws\":${rec.wsSample / 16},\"bloco_we\":${rec.weSample / 16}," +
                                 "\"fatiado\":${upTo < rec.weSample}," +
                                 "\"close\":\"${rec.close.name}\",\"state\":\"${after.state.name}\"," +
-                                "\"attempts\":${after.attempts},\"decode_s\":${after.decodeS}," +
-                                "\"wall_ms\":$wallMs,\"route\":\"${decode.route ?: "-"}\"," +
+                            "\"attempts\":${after.attempts},\"decode_s\":${after.decodeS}," +
+                                "\"wall_ms\":$wallMs,\"inicio_ms\":${agora - wallMs},\"fim_ms\":$agora," +
+                                "\"route\":\"${decode.route ?: "-"}\"," +
                                 "\"gate\":\"$gateLabel\"," +
                                 "\"loop_abortado\":${after.loopAborted},\"truncado\":${after.truncado}," +
+                                "\"fila_aberta\":${pb.unresolvedCount()},\"fila_pendente\":${pb.pendingCount()}," +
                                 "\"error\":\"${jsonEscape(after.error ?: "")}\""
                         )
                         publishResolvedBlocks(pb)
@@ -606,20 +671,27 @@ class WhisperLiveController(
                         after: PreviewBlockRecord,
                         wallMs: Long,
                     ) {
+                        val agora = clockMs()
                         event(
                             "live_preview_block_conclusao", rec.index,
                             "\"ws\":${from / 16},\"we\":${to / 16}," +
                                 "\"state\":\"${after.state.name}\",\"decode_s\":${after.decodeS}," +
                                 "\"route\":\"${decode.route ?: "-"}\"," +
+                                "\"wall_ms\":$wallMs,\"inicio_ms\":${agora - wallMs},\"fim_ms\":$agora," +
+                                "\"fila_aberta\":${pb.unresolvedCount()},\"fila_pendente\":${pb.pendingCount()}," +
                                 "\"error\":\"${jsonEscape(after.error ?: "")}\""
                         )
                         publishResolvedBlocks(pb)
                     }
                     override fun onPublishBlocksText() {
-                        hooks.onDisplayText(previewEngine.composeDisplay(), false)
+                        val display = previewEngine.composeDisplay()
+                        event("int6c_texto_visivel", -1, "\"chars\":${display.fullText.length},\"conclusao\":false")
+                        hooks.onDisplayText(display, false)
                     }
                     override fun onPublishConclusionText() {
-                        hooks.onDisplayText(previewEngine.composeDisplay(inConclusion = true), true)
+                        val display = previewEngine.composeDisplay(inConclusion = true)
+                        event("int6c_texto_visivel", -1, "\"chars\":${display.fullText.length},\"conclusao\":true")
+                        hooks.onDisplayText(display, true)
                     }
                 }
                 val orchestrator = PreviewBlockOrchestrator(
@@ -627,6 +699,12 @@ class WhisperLiveController(
                     preview = previewEngine,
                     blockEngine = blockEngine,
                     previewDecoder = { plan, _ ->
+                        val tPrevia = clockMs()
+                        event(
+                            "int6c_previa_inicio", plan.passIndex,
+                            "\"ws\":${plan.wsSample / 16},\"we\":${plan.weSample / 16}," +
+                                "\"programada_ms\":${plan.scheduledMs}",
+                        )
                         // INT-4 §3 (D) — prévia descartável: se um bloco já
                         // fechou (ou o Parar chegou) antes de começar, não
                         // decodifica; em voo, o nativo é interrompido no evento.
@@ -642,6 +720,11 @@ class WhisperLiveController(
                             }
                         }
                         if (skip) {
+                            event(
+                                "int6c_previa_fim", plan.passIndex,
+                                "\"duracao_ms\":${clockMs() - tPrevia},\"skip\":true," +
+                                    "\"preempted\":true,\"failure\":false",
+                            )
                             PreviewPassDecode(
                                 decode = br.gov.sp.pcsp.launcher.livestream.LiveWindowDecode(),
                                 failure = null,
@@ -656,7 +739,19 @@ class WhisperLiveController(
                                 val falha = falhaDecode.getAndSet(null)
                                 val preempt = preemptado.getAndSet(false) ||
                                     previewPreempt.getAndSet(false)
+                                event(
+                                    "int6c_previa_fim", plan.passIndex,
+                                    "\"duracao_ms\":${clockMs() - tPrevia},\"skip\":false," +
+                                        "\"preempted\":$preempt,\"failure\":${falha != null}",
+                                )
                                 PreviewPassDecode(decode = decode, failure = falha, preempted = preempt)
+                            } catch (t: Throwable) {
+                                event(
+                                    "int6c_previa_fim", plan.passIndex,
+                                    "\"duracao_ms\":${clockMs() - tPrevia},\"skip\":false," +
+                                        "\"failure\":true,\"excecao\":\"${t.javaClass.simpleName}\"",
+                                )
+                                throw t
                             } finally {
                                 synchronized(previewLock) { previewDecodeInFlight = false }
                             }
@@ -674,6 +769,7 @@ class WhisperLiveController(
                     previewEnabled = blockPreviewEnabled,
                     previewOnlyWhenIdle = blockPreviewOnlyWhenIdle,
                     lagGuard = previewLagGuard,
+                    previewAdmissionGuard = blockPreviewAdmissionGuard,
                 )
                 previewOrchestrator = orchestrator
                 this.orchestrator = orchestrator
@@ -816,7 +912,9 @@ class WhisperLiveController(
                 finalText = textoFinal
                 if (previewBlocksConclusaoPendente) {
                     previewBlocksEngine?.let {
-                        hooks.onDisplayText(it.composeDisplay(inConclusion = true), true)
+                        val display = it.composeDisplay(inConclusion = true)
+                        event("int6c_texto_visivel", -1, "\"chars\":${display.fullText.length},\"conclusao\":true")
+                        hooks.onDisplayText(display, true)
                     }
                 } else {
                     publishBlocksTerminal(previewBlocks, textoFinal)
@@ -867,6 +965,11 @@ class WhisperLiveController(
             // publica blocos já resolvidos antes de T1 (ordem de áudio)
             previewBlocks?.let { publishResolvedBlocks(it) }
             hooks.onT1(t1Terminal)
+            event(
+                "int6c_t1", -1,
+                "\"terminal\":\"${terminal.wire}\",\"pendente\":$previewBlocksConclusaoPendente," +
+                    "\"texto_chars\":${textoFinal.length}",
+            )
             publishBlocksOrTerminalReceipts(
                 sessao, previewBlocks, terminal, textoFinal, previewBlocksConclusaoPendente,
                 receipt, pub, statusResumo, t1Terminal, terminalPrevioContrato,
@@ -878,11 +981,17 @@ class WhisperLiveController(
                 var interrupcao: String? = null
                 var conclusaoErro: String? = null
                 if (pb.conclusionPending()) {
+                    event("int6c_conclusao_inicio", -1, "\"pendente\":${pb.unresolvedCount()}")
                     val conclusion = previewOrchestrator?.runConclusion()
                         ?: PreviewBlockOrchestrator.ConclusionResult(0, null, null)
                     concluidos = conclusion.decodes
                     interrupcao = conclusion.interruption
                     conclusaoErro = conclusion.error
+                    event(
+                        "int6c_conclusao_fim", -1,
+                        "\"decodes\":$concluidos,\"interrompido\":\"${jsonEscape(interrupcao ?: "")}\"," +
+                            "\"erro\":\"${jsonEscape(conclusaoErro ?: "")}\"",
+                    )
                 }
                 if (pb.conclusionPending()) {
                     val motivo = interrupcao ?: conclusaoErro ?: "conclusão interrompida"
@@ -916,6 +1025,11 @@ class WhisperLiveController(
                 )
                 t2 = t2Terminal
                 hooks.onT2(t2Terminal)
+                event(
+                    "int6c_t2", -1,
+                    "\"terminal\":\"${terminalReal.wire}\",\"t2_ms\":$t2Ms," +
+                        "\"texto_chars\":${textoReal.length}",
+                )
                 return WhisperLiveResult(t1Terminal, t2Terminal, capturaMs)
             } else {
                 val t2Ms = if (stopClickAtMs > 0L) clockMs() - stopClickAtMs else 0L
@@ -946,6 +1060,7 @@ class WhisperLiveController(
     }
 
     private fun publishBlocksTerminal(pb: PreviewBlockSession, textoFinal: String) {
+        event("int6c_texto_final", -1, "\"chars\":${textoFinal.length}")
         hooks.onFinalText(textoFinal, false)
     }
 

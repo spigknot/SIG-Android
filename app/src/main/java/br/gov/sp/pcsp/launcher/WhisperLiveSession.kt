@@ -18,9 +18,13 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
-/** INT-6A §4.3 — serializa o log de eventos do controller na variante de aceite. */
-private val liveEventLogLock = Any()
+/**
+ * INT-6C §3 — contador de execuções para ISOLAR o log de eventos da variante
+ * de aceite (`eventos-live-<run>.jsonl`: um arquivo por sessão, sem append).
+ */
+private val liveEventRunSeq = AtomicLong(0L)
 
 /**
  * INT-2 §2.2 — fonte de áudio da sessão que a tela alimenta por `offer`.
@@ -468,6 +472,8 @@ internal data class WhisperLiveOpenPlan(
     val blockPreviewOnlyWhenIdle: Boolean = false,
     /** INT-4A §2.3 — variante D: no `whisper.cpp`, o fecho de bloco/Parar interrompe a prévia. */
     val preemptPreviewOnBlockClose: Boolean = false,
+    /** INT-6C §3 — candidato E: no `whisper.cpp`, não inicia prévia sem folga para o próximo corte. */
+    val blockPreviewAdmissionGuard: Boolean = false,
 )
 
 /**
@@ -645,6 +651,14 @@ object WhisperLiveSessions {
         var packageHandle: WhisperOrtPackageInstaller.Validated? = null
         var cppGeneration: Long? = null
         var scheduler: ScheduledExecutorService? = null
+        // INT-6C §3 — só a variante de aceite constrói o log JSONL; no APK
+        // normal `acceptanceLog` é nulo e o callback de eventos segue no-op.
+        val acceptanceLog: WhisperAcceptanceEventLog? = if (app.packageName.endsWith(".asracceptance")) {
+            val run = "int6c-" + System.currentTimeMillis() + "-" + liveEventRunSeq.incrementAndGet()
+            runCatching {
+                WhisperAcceptanceEventLog(File(app.filesDir, "eventos-live-$run.jsonl"), run)
+            }.getOrNull()
+        } else null
         try {
             val decoder: WhisperLiveDecoder = decoderOverride ?: when (ready.route) {
                 br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.WHISPER_CPP -> {
@@ -764,21 +778,12 @@ object WhisperLiveSessions {
                         blockPreviewEnabled = plan.blockPreviewEnabled,
                         blockPreviewOnlyWhenIdle = plan.blockPreviewOnlyWhenIdle,
                         preemptPreviewOnBlockClose = plan.preemptPreviewOnBlockClose,
-                        // INT-6A §4.3 — na variante de aceite os recibos do
-                        // controlador (T1/T2, conclusão por bloco, terminal)
-                        // viram JSONL no filesDir para a prova de aparelho; no
-                        // produto é no-op (mesmo custo de antes).
+                        blockPreviewAdmissionGuard = plan.blockPreviewAdmissionGuard,
+                        // INT-6C §3 — na variante de aceite os recibos do
+                        // controlador viram JSONL ESTRITO no filesDir, em
+                        // arquivo próprio desta execução; no produto é no-op.
                         event = { name, index, fields ->
-                            if (app.packageName.endsWith(".asracceptance")) {
-                                runCatching {
-                                    synchronized(liveEventLogLock) {
-                                        File(app.filesDir, "int6a-eventos-live.jsonl").appendText(
-                                            "{\"name\":\"$name\",\"index\":$index,\"fields\":$fields}\n",
-                                            Charsets.UTF_8,
-                                        )
-                                    }
-                                }
-                            }
+                            acceptanceLog?.append(name, index, fields)
                         },
                         hooks = hooks,
                         blockReadFailure = { false },
@@ -823,6 +828,7 @@ object WhisperLiveSessions {
                         }
                     }
                     scheduler?.shutdownNow()
+                    acceptanceLog?.close()
                 },
             )
             sessionRef = session
@@ -842,6 +848,7 @@ object WhisperLiveSessions {
                 }
                 runCatching { packageHandle?.close() }
                 scheduler?.shutdownNow()
+                acceptanceLog?.close()
             }
         }
     }

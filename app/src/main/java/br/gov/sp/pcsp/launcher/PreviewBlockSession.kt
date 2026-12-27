@@ -75,6 +75,14 @@ class PreviewBlockSession(
      * decode; a prévia descartável em voo é interrompida no nativo.
      */
     private val onBlockClosed: (() -> Unit)? = null,
+    /**
+     * INT-6C §3 — telemetria opcional (no-op no produto; a variante de aceite
+     * liga ao JSONL estrito): janela fechada pelo segmentador e início/fim da
+     * porta Silero, com tempos monotônicos no envelope do log.
+     */
+    private val onBlockWindow: (PreviewBlockWindow) -> Unit = {},
+    private val onGateEvent: (kind: String, ws: Long, we: Long, outcome: String, elapsedS: Double) -> Unit =
+        { _, _, _, _, _ -> },
 ) : Closeable {
 
     private val lock = java.lang.Object()
@@ -295,6 +303,7 @@ class PreviewBlockSession(
             }
             val closed = segmenter.feed(bytes, 0, length)
             for (b in closed) {
+                onBlockWindow(b)
                 val rec = track.addClosed(b)
                 // INT-6B §2 — bloco que o segmentador já marcou sem fala vira
                 // NO_SPEECH sem chamar o motor nem a porta do Silero.
@@ -540,6 +549,7 @@ class PreviewBlockSession(
                 parts = emptyList(),
             )
             track.markStopTailStart(track.blocks.size)
+            onBlockWindow(open)
             val rec = track.addClosed(open)
             lastStopPlan = plan
             return@synchronized plan
@@ -571,6 +581,7 @@ class PreviewBlockSession(
                 !segmenter.isProvablySilent(p.wsSample, p.weSample)
             }
             val w = PreviewBlockWindow(track.blocks.size, p.wsSample, p.weSample, close, hasSpeech = speech)
+            onBlockWindow(w)
             val rec = if (!speech) {
                 track.addClosed(w)
             } else if (p.decode) {
@@ -589,6 +600,7 @@ class PreviewBlockSession(
         openPreview = null
         val closed = segmenter.finish(endSample, PreviewBlockClose.EOF)
         for (b in closed) {
+            onBlockWindow(b)
             val rec = track.addClosed(b)
             if (b.hasSpeech) registerGateForBlock(rec.index, b.wsSample, b.weSample)
         }
@@ -819,6 +831,7 @@ class PreviewBlockSession(
             ),
         )
         gateFailures.add(PreviewDetectorFailure(key.ws, key.we, reason))
+        onGateEvent("fim", key.ws, key.we, "Failure", timeoutMs.coerceAtLeast(0L) / 1000.0)
         lock.notifyAll()
     }
 
@@ -873,6 +886,7 @@ class PreviewBlockSession(
             synchronized(lock) { lock.notifyAll() }
             return
         }
+        onGateEvent("inicio", key.ws, key.we, "", 0.0)
         val evaluation = try {
             evaluateGate(key)
         } catch (t: Throwable) {
@@ -883,6 +897,12 @@ class PreviewBlockSession(
                 0.0,
             )
         }
+        val gateOutcomeName = when (evaluation.outcome) {
+            is PreviewBlockGateOutcome.Speech -> "Speech"
+            is PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
+            is PreviewBlockGateOutcome.Failure -> "Failure"
+        }
+        onGateEvent("fim", key.ws, key.we, gateOutcomeName, evaluation.elapsedS)
         synchronized(lock) {
             synchronized(gateLock) { if (gateInFlight == key) gateInFlight = null }
             if (!gateClosed && !gateTimedOut.containsKey(key)) {
@@ -923,6 +943,7 @@ class PreviewBlockSession(
             !gateClosed && !stopped && !eof && track.endSampleLogical == task.blockStart
         }
         val evaluation = if (active) {
+            onGateEvent("sonda_inicio", task.ws, task.we, "", 0.0)
             try {
                 evaluatePcm(task.ws, task.we)
             } catch (t: Throwable) {
@@ -935,6 +956,14 @@ class PreviewBlockSession(
             }
         } else {
             null
+        }
+        if (evaluation != null) {
+            val probeOutcomeName = when (evaluation.outcome) {
+                is PreviewBlockGateOutcome.Speech -> "Speech"
+                is PreviewBlockGateOutcome.NoSpeech -> "NoSpeech"
+                is PreviewBlockGateOutcome.Failure -> "Failure"
+            }
+            onGateEvent("sonda_fim", task.ws, task.we, probeOutcomeName, evaluation.elapsedS)
         }
         synchronized(lock) {
             val relNow = (nowMs() - sessionStartMs).coerceAtLeast(0L)
