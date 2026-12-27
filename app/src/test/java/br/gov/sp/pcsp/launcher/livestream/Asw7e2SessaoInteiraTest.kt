@@ -485,8 +485,11 @@ class Asw7e2SessaoInteiraTest {
             assertEquals(JobTerminalState.SUCCESS, session.terminal(orch.endSample))
             val text = session.exportText(orch.endSample)
             assertTrue("fala aceita pelo timeout: $text", text.contains("b0"))
-            assertTrue("falha no recibo", session.detectorFailures().any { it.reason.contains("tempo esgotado") })
-            assertTrue("porta registrada como Failure", session.gateInfos().any { it.outcome == "Failure" })
+            // INT-6D §2 — o tempo esgotado da espera do Parar não é veredito de
+            // falha da porta: a avaliação real continua e um NoSpeech atrasado
+            // não altera o texto já aceito (a decodificação foi SUCCESS).
+            assertTrue("tempo esgotado da espera não vira Failure", session.detectorFailures().isEmpty())
+            assertTrue("porta sem Failure", session.gateInfos().none { it.outcome == "Failure" })
             assertNull("agenda livre", session.agenda.inFlight)
             val before = session.track.blocks.map { it.state to it.text }
             release.countDown()
@@ -606,6 +609,9 @@ class Asw7e2SessaoInteiraTest {
             assertNull(error.get())
             assertTrue("T1=$t1 ms ≤ 3 s", t1 <= 3_000.0)
             assertTrue("conclusão pendente com o bloco anterior", session.conclusionPending())
+            // INT-6D §2 — o timeout do Parar não é mais Failure da porta; só a
+            // consulta da conclusão (regra própria, inalterada) expira.
+            assertTrue("Parar sem Failure da porta", session.detectorFailures().isEmpty())
             val t2Start = System.nanoTime()
             val conclusion = orch.runConclusion()
             val t2 = (System.nanoTime() - t2Start) / 1_000_000.0
@@ -616,7 +622,7 @@ class Asw7e2SessaoInteiraTest {
             assertTrue("b0 presente: $text", text.contains("b0"))
             assertTrue("b1 presente: $text", text.contains("b1"))
             assertFalse("sem marcador", text.contains("[PARCIAL"))
-            assertTrue("falhas de timeout (Parar e conclusão)", session.detectorFailures().size >= 2)
+            assertEquals("só a consulta da conclusão expira (1 falha)", 1, session.detectorFailures().size)
             assertTrue(session.detectorFailures().all { it.reason.contains("tempo esgotado") })
             assertNull("agenda livre", session.agenda.inFlight)
             assertEquals("sem overlap", 0, session.agenda.overlapDetected)

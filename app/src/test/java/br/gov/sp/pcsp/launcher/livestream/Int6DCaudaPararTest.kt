@@ -242,11 +242,48 @@ class Int6DCaudaPararTest {
             orchestrator(s, engine, stopGateTimeoutMs = 100L).drainStopTail()
             assertEquals("tempo esgotado decodifica uma vez", 1, engine.calls.get())
             assertTrue("a espera limitada precede o motor", engine.inicioMs.get() - gate.inicioMs.get() >= 90L)
-            assertTrue(s.detectorFailures().any { it.reason.contains("tempo esgotado") })
+            // Tempo esgotado da espera NÃO é veredito de falha da porta: a
+            // avaliação real continua; só se a decodificação vier vazia é que
+            // a porta é consultada de novo (com o motor parado).
+            assertTrue(
+                "tempo esgotado da espera não pode virar Failure da porta: ${s.gateInfos().map { it.outcome }}",
+                s.gateInfos().none { it.outcome == "Failure" },
+            )
             val texto = s.exportText(total)
             assertTrue("a última palavra não pode sumir: $texto", texto.contains("última palavra"))
             assertEquals(JobTerminalState.SUCCESS, s.terminal(total))
             assertEquals(PreviewBlockState.SUCCESS, s.blocksSnapshot().last().state)
+        } finally {
+            runCatching { s.close() }
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test(timeout = 30_000)
+    fun tempoEsgotadoComDecodeVazioENovaConsultaNoSpeechEncerraSemParcial() {
+        val cache = tmp()
+        // A primeira espera estoura (50 ms); a porta real termina aos 70 ms e
+        // a nova consulta (com o motor parado) recebe NoSpeech.
+        val gate = RoteiroGate(listOf(PreviewBlockGateOutcome.NoSpeech to 70L))
+        val engine = RoteiroEngine(listOf(vazio()))
+        val s = session(cache, "int6d-c-timeout-nospeech", gate)
+        try {
+            val pcm = speechLike(20)
+            assertTrue(s.onCapturePcm(pcmBytes(pcm)))
+            val total = pcm.size.toLong()
+            assertNotNull(s.onStop(total, inFlightRemainingMs = 0.0))
+            orchestrator(s, engine, stopGateTimeoutMs = 50L).drainStopTail()
+            assertEquals("a cauda decodifica UMA vez (vazia)", 1, engine.calls.get())
+            assertEquals(1, gate.calls.get())
+            val cauda = s.blocksSnapshot().last()
+            assertEquals(PreviewBlockState.NO_SPEECH, cauda.state)
+            assertEquals("sem retentativa depois de NoSpeech confirmado", 1, cauda.attempts)
+            val texto = s.exportText(total)
+            assertFalse("sem parcial: $texto", texto.contains("[PARCIAL"))
+            assertTrue(
+                "tempo esgotado da espera segue sem Failure da porta",
+                s.gateInfos().none { it.outcome == "Failure" },
+            )
         } finally {
             runCatching { s.close() }
             cache.deleteRecursively()

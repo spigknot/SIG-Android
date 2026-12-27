@@ -533,7 +533,7 @@ class PreviewBlockOrchestrator(
         // durante a espera encerra sem decodificar. Fora do Parar (EOF e
         // conclusão) o chamador já veio de nextPending(waitForGate = true).
         val gate: PreviewBlockGateOutcome? = if (awaitGate) {
-            val awaited = session.awaitGateOutcome(rec.index, gateWaitMs, ::abortWait)
+            val awaited = session.awaitGateOutcomeBeforeMotor(rec.index, gateWaitMs, ::abortWait)
             if (awaited == null && abortWait()) {
                 session.agenda.endDecode()
                 return rec
@@ -572,7 +572,7 @@ class PreviewBlockOrchestrator(
         // Speech ou nova falha mantêm a regra da INT-6C.
         var gateFinal = gate
         var decodeFinal = decode
-        if (awaitGate && gate is PreviewBlockGateOutcome.Failure &&
+        if (awaitGate && (gate == null || gate is PreviewBlockGateOutcome.Failure) &&
             (decode.kind == PreviewBlockDecodeKind.NO_SPEECH ||
                 decode.kind == PreviewBlockDecodeKind.FAILED) &&
             !rec.speechRetried

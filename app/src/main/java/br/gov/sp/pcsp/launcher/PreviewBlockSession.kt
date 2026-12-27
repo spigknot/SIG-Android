@@ -471,6 +471,41 @@ class PreviewBlockSession(
         null
     }
 
+    /**
+     * INT-6D §2 — espera da porta ANTES do motor no Parar, com o limite que já
+     * existe, mas SEM transformar tempo esgotado em veredito de falha: a
+     * avaliação da porta continua na thread da porta e o chamador decodifica
+     * uma vez. `NoSpeech` confirmado dentro do limite continua sem decodificar.
+     * `null` = ainda sem veredito (tempo esgotado, sem porta ativa, cancelado
+     * ou saiu da tela); um veredito de falha já registrado é devolvido.
+     */
+    fun awaitGateOutcomeBeforeMotor(
+        index: Int,
+        timeoutMs: Long = STOP_GATE_TIMEOUT_MS,
+        abort: () -> Boolean = { false },
+    ): PreviewBlockGateOutcome? = synchronized(lock) {
+        if (!gateActive) return@synchronized null
+        val key = blockGate[index] ?: return@synchronized null
+        val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
+        while (true) {
+            gateTimedOut[key]?.let { return@synchronized it }
+            gateResults[key]?.let { return@synchronized it.outcome }
+            if (abort() || track.isCancelled) return@synchronized null
+            if (gateClosed) return@synchronized null
+            val remainingNs = deadlineNs - System.nanoTime()
+            if (remainingNs <= 0L) return@synchronized null
+            val sliceMs = (remainingNs / 1_000_000L).coerceIn(1L, 50L)
+            try {
+                lock.wait(sliceMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return@synchronized null
+            }
+        }
+        @Suppress("UNREACHABLE_CODE")
+        null
+    }
+
     /** ASW7E §2.1 — resultado já disponível da porta para o bloco (sem esperar). */
     fun gateOutcomeNow(index: Int): PreviewBlockGateOutcome? = synchronized(lock) {
         if (!gateActive) return@synchronized null
