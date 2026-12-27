@@ -83,14 +83,21 @@ object WhisperBenchmark {
                 cancel() || s != WhisperBenchmarkPlanner.Stop.NONE
             }
             onStage(threads, index + 1, total, "Carregando motor…")
-            val engine = runCatching { openEngine(threads, cancelPoint) }.getOrNull()
+            val aberto = runCatching { openEngine(threads, cancelPoint) }
+            val engine = aberto.getOrNull()
             if (engine == null) {
                 points += LocalAsrRecommendation.OfflinePoint(
                     key, model.offlineId, route.id, threads,
                     computeSeconds = 0.0, audioSeconds = audioSeconds,
                     valid = false, error = if (cancelled) "cancelado" else "motor indisponível",
                 )
-                continue
+                // INT-6C §4.2 — abertura nula OU exceção REGISTRA a falta e
+                // marca a rota incompleta (o store só preserva o completo se
+                // a nova entrada vier marcada como incompleta).
+                if (!cancelled) {
+                    incomplete = incomplete.ifBlank { "incompleto: falha na abertura do motor" }
+                }
+                break
             }
             try {
                 onStage(threads, index + 1, total, "Aquecimento")
@@ -175,7 +182,8 @@ object WhisperBenchmark {
                 cancel() || s != WhisperBenchmarkPlanner.Stop.NONE
             }
             onStage(threads, index + 1, total, "Abrindo o decodificador…")
-            val handle = runCatching { openBlock(threads, cancelPoint) }.getOrNull()
+            val aberto = runCatching { openBlock(threads, cancelPoint) }
+            val handle = aberto.getOrNull()
             if (handle == null) {
                 points += LocalAsrRecommendation.StreamPoint(
                     key, model.streamId, 20_000,
@@ -183,7 +191,11 @@ object WhisperBenchmark {
                     valid = false, error = if (cancelled) "cancelado" else "decodificador indisponível",
                     threads = threads, audioSeconds = 20.0,
                 )
-                continue
+                // INT-6C §4.2 — mesma marcação obrigatória da abertura offline.
+                if (!cancelled) {
+                    incomplete = incomplete.ifBlank { "incompleto: falha na abertura do decodificador" }
+                }
+                break
             }
             try {
                 onStage(threads, index + 1, total, "Aquecimento")
@@ -230,6 +242,22 @@ object WhisperBenchmark {
 
     private fun language(): String = "pt"
 
+    /**
+     * INT-6C §4.2 — aplica o override de threads do whisper.cpp e RESTAURA se
+     * a abertura lançar; em sucesso o override fica ativo até o close (o
+     * chamador o devolve ao valor anterior). Testável sem Android.
+     */
+    internal fun <T> comThreadsWhisperCpp(threads: Int, abrir: () -> T): T {
+        val antes = WhisperSessions.shared.threadsForJob
+        WhisperSessions.shared.threadsForJob = { threads }
+        return try {
+            abrir()
+        } catch (t: Throwable) {
+            WhisperSessions.shared.threadsForJob = antes
+            throw t
+        }
+    }
+
     /** Abre o motor de arquivo do produto na rota e threads pedidas. */
     fun openOfflineEngine(
         app: Context,
@@ -240,8 +268,13 @@ object WhisperBenchmark {
     ): OfflineEngine? {
         val cpp = route == PreviewBlockRoute.WHISPER_CPP
         val antes = if (cpp) WhisperSessions.shared.threadsForJob else null
-        if (cpp) WhisperSessions.shared.threadsForJob = { threads }
-        val opened = WhisperOfflineEngines.open(app, model.offlineId, route, language(), threads, cancel)
+        val opened = if (cpp) {
+            comThreadsWhisperCpp(threads) {
+                WhisperOfflineEngines.open(app, model.offlineId, route, language(), threads, cancel)
+            }
+        } else {
+            WhisperOfflineEngines.open(app, model.offlineId, route, language(), threads, cancel)
+        }
         if (opened !is WhisperOfflineEngines.Open.Ready) {
             if (cpp) WhisperSessions.shared.threadsForJob = antes
             return null
@@ -278,9 +311,14 @@ object WhisperBenchmark {
             }
             val antes = WhisperSessions.shared.threadsForJob
             WhisperSessions.shared.threadsForJob = { threads }
-            val decoder = WhisperCppLiveDecoder(
-                generation, language(), 5, 5, app.cacheDir, WhisperSessions.shared,
-            )
+            val decoder = try {
+                WhisperCppLiveDecoder(
+                    generation, language(), 5, 5, app.cacheDir, WhisperSessions.shared,
+                )
+            } catch (t: Throwable) {
+                WhisperSessions.shared.threadsForJob = antes
+                throw t
+            }
             return BlockHandle(
                 decode = { pcm, c ->
                     decoder.decodeBlock(pcm, 0, c)

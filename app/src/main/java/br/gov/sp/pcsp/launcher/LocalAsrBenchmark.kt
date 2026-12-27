@@ -475,7 +475,8 @@ data class BenchmarkChoice(
     /** Rota concreta do Whisper (quando for item de Whisper). */
     val whisperRoute: PreviewBlockRoute? = null,
     val whisper: Boolean = false,
-    val estimateSeconds: Long? = null,
+    /** INT-6C §4.1 — estimativa em MILISSEGUNDOS até a formatação (unidade explícita). */
+    val estimateMs: Long? = null,
 )
 
 object LocalAsrBenchmarkSelection {
@@ -494,21 +495,22 @@ object LocalAsrBenchmarkSelection {
         return decode(stored).filter { it in valid }.toSet()
     }
 
-    fun totalEstimateSeconds(items: List<BenchmarkChoice>, selected: Set<String>): Long? {
+    fun totalEstimateMs(items: List<BenchmarkChoice>, selected: Set<String>): Long? {
         val chosen = items.filter { it.id in selected }
         if (chosen.isEmpty()) return 0L
-        if (chosen.any { it.estimateSeconds == null }) return null
-        return chosen.sumOf { it.estimateSeconds ?: 0L }
+        if (chosen.any { it.estimateMs == null }) return null
+        return chosen.sumOf { it.estimateMs ?: 0L }
     }
 
-    fun estimateText(seconds: Long?): String = when {
-        seconds == null -> "tempo desconhecido"
-        seconds <= 0L -> "menos de 1 s"
-        else -> LocalAsrBenchmark.formatDuration(seconds * 1000L)
+    /** INT-6C §4.1 — recebe MILISSEGUNDOS e formata uma única vez. */
+    fun estimateText(millis: Long?): String = when {
+        millis == null -> "tempo desconhecido"
+        millis < 1_000L -> "menos de 1 s"
+        else -> LocalAsrBenchmark.formatDuration(millis)
     }
 
-    fun itemTitle(title: String, estimate: Long?): String =
-        "$title — ${estimateText(estimate)}"
+    fun itemTitle(title: String, estimateMs: Long?): String =
+        "$title — ${estimateText(estimateMs)}"
 }
 
 /**
@@ -549,7 +551,10 @@ object LocalAsrBenchmarkEstimate {
             .filter { it.valid && it.audioSeconds > 0.0 && it.computeSeconds > 0.0 }
         val media = media(pontos.map { it.computeSeconds }) ?: return null
         val audio = if (whisper) 0.0 else (pontos.map { it.audioSeconds }.average())
-        return kotlin.math.round(plannedPoints * (audio + media) * 1000.0).toLong()
+        // INT-6C §4.1 — no streaming Whisper cada ponto faz aquecimento +
+        // medida (runStreaming chama decode duas vezes); os dois contam.
+        val passadas = if (whisper) 2.0 else 1.0
+        return kotlin.math.round(plannedPoints * passadas * (audio + media) * 1000.0).toLong()
     }
 }
 

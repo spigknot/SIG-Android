@@ -1,6 +1,7 @@
 package br.gov.sp.pcsp.launcher
 
 import android.app.Activity
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
@@ -82,6 +83,16 @@ class Int6AAceiteAparelhoTest {
         throw AssertionError("$message (tempo esgotado)")
     }
 
+    /** INT-6C §5 (E3) — comando de shell pelo UiAutomation (lê logcat/dumpsys sem ADB). */
+    private fun shell(cmd: String): String {
+        val pfd = inst.uiAutomation.executeShellCommand(cmd)
+        return try {
+            java.io.FileInputStream(pfd.fileDescriptor).use { it.readBytes().toString(Charsets.UTF_8) }
+        } finally {
+            runCatching { pfd.close() }
+        }
+    }
+
     private fun awaitView(message: String, timeoutMs: Long, find: () -> UiObject2?): UiObject2 =
         awaitObject(message, timeoutMs, find)
 
@@ -98,11 +109,20 @@ class Int6AAceiteAparelhoTest {
     }
 
     private fun salvarEventosLive(nome: String) {
-        val f = File(app.filesDir, "int6a-eventos-live.jsonl")
-        if (!f.isFile) return
-        val linhas = runCatching { f.readLines() }.getOrDefault(emptyList())
-        File(textosDir, "eventos-live-$nome.jsonl").writeText(linhas.joinToString("\n"), Charsets.UTF_8)
-        f.delete()
+        // INT-6C §3 — o log é JSONL estrito e cada execução tem o seu próprio
+        // arquivo (`eventos-live-<run>.jsonl`): salva o(s) mais recente(s),
+        // sem misturar e sem apagar brutos antigos.
+        val arquivos = app.filesDir.listFiles { f ->
+            f.isFile && f.name.startsWith("eventos-live-") && f.name.endsWith(".jsonl")
+        }.orEmpty().toList()
+        if (arquivos.isEmpty()) return
+        val maisNovo = arquivos.maxOf { it.lastModified() }
+        val recentes = arquivos.filter { it.lastModified() >= maisNovo - 2_000L }.sortedBy { it.name }
+        recentes.forEachIndexed { i, f ->
+            val destino = if (recentes.size == 1) "eventos-live-$nome.jsonl" else "eventos-live-$nome-${i + 1}.jsonl"
+            File(textosDir, destino).writeText(f.readText(), Charsets.UTF_8)
+            runCatching { f.delete() }
+        }
     }
 
     private fun texto(nome: String, padrao: String = ""): String = args.getString(nome) ?: padrao
@@ -570,12 +590,111 @@ class Int6AAceiteAparelhoTest {
         registrar("VERMELHO_USADAS_THREADS", usadas.toString())
         registrar("VERMELHO_THERMAL_ANTES", thermalStatus().toString())
         val key = "${model.key}-${route.id}-${texto("audio", "n1a30")}-t$usadas-${texto("execucao", "1")}"
-        File(app.filesDir, "int6a-eventos-live.jsonl").delete()
         try {
             microfoneVermelho(model, route, audio, key)
         } finally {
             salvarEventosLive(key)
             if (threads != null) WhisperOrtRoute.setThreads(app, originalThreads)
+        }
+    }
+
+    /**
+     * INT-6C §5 (E3) — **Cancelar pelo PendingIntent publicado na notificação
+     * ativa** (não por `am startservice` reconstruído), com a tela comprovadamente
+     * apagada antes do disparo. Antes, uma geração antiga enviada à mão é
+     * ignorada e não cancela o trabalho novo.
+     *
+     * Este é o ÚNICO teste do bloco que instrumenta o cancelar; E1/E2 seguem sem
+     * instrumentation. Roda com o arquivo LONG-300S real.
+     */
+    @Test(timeout = 600_000)
+    fun cancelarPelaNotificacaoAtiva() {
+        val model = modelArg()
+        val route = routeArg()
+        val audio = wavLong
+        assertTrue("LONG-300S.wav ausente", audio.isFile && audio.length() > 9_000_000L)
+        ensureRouteReady(model, route)
+        val original = LocalAsrSettings.readStateRaw()
+        val originalSerial = LocalAsrSettings.batchSerial()
+        var activity: Activity? = null
+        try {
+            LocalAsrSettings.setBatchIds(listOf(model.offlineId))
+            LocalAsrSettings.setBatchSerial(true)
+            LocalAsrSettings.selectWhisperRoute(model, route.id)
+            commitSettingsSync()
+            val uri = FileProvider.getUriForFile(app, "$pkg.fileprovider", audio)
+            val intent = Intent(app, RemoteSttActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .putExtra(RemoteSttActivity.EXTRA_MODE, RemoteSttActivity.MODE_TRANSCRIPTION)
+                .setAction(Intent.ACTION_SEND)
+                .setType("audio/wav")
+                .putExtra(Intent.EXTRA_STREAM, uri)
+            activity = inst.startActivitySync(intent)
+            dismissNativePrompt()
+            awaitView("arquivo longo selecionado (E3)", 60_000) {
+                byRes("selected_file")?.takeIf { it.text == "1 arquivo selecionado" }
+            }
+            val baseLog = shell("logcat -d -s RemoteSttJob:I WhisperJob:I").lines().filter { it.isNotBlank() }.toHashSet()
+            awaitView("botão transcrever habilitado (E3)", 60_000) {
+                byRes("button_transcribe")?.takeIf { it.isEnabled }
+            }.click()
+            val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            fun notifJob() = nm.activeNotifications.firstOrNull {
+                it.id == WhisperJobService.NOTIFICATION_ID &&
+                    it.notification.actions?.any { a -> a.title?.toString() == "Cancelar" } == true
+            }
+            await("notificação ativa do job (E3)", 120_000) { notifJob() != null }
+            val logAteAdmissao = shell("logcat -d -s RemoteSttJob:I WhisperJob:I")
+            val gen = Regex("file_job_admitido gen=(\\d+)").find(logAteAdmissao)?.groupValues?.get(1)?.toLongOrNull()
+            registrar("E3_GERACAO_ARQUIVO", gen?.toString() ?: "?")
+            registrar("E3_NOTIFICACAO_ID", WhisperJobService.NOTIFICATION_ID.toString())
+            registrar("E3_ACAO_NOTIFICACAO", "Cancelar")
+
+            fun novasLinhas(): List<String> {
+                val atual = shell("logcat -d -s RemoteSttJob:I WhisperJob:I").lines().filter { it.isNotBlank() }
+                return atual.filter { it !in baseLog }
+            }
+
+            // Geração antiga sintética (só aqui): NÃO pode cancelar o trabalho novo.
+            val genAntiga = (gen ?: 2L) - 1L
+            val velho = Intent(app, WhisperJobService::class.java).apply {
+                action = WhisperJobService.ACTION_CANCEL
+                putExtra(WhisperJobService.EXTRA_GENERATION, genAntiga)
+            }
+            app.startService(velho)
+            SystemClock.sleep(1_800)
+            assertTrue("geração antiga não cancela o trabalho novo", notifJob() != null)
+            registrar("E3_GERACAO_ANTIGA_IGNORADA", genAntiga.toString())
+
+            // Tela apagada ANTES do disparo; lê a notificação ativa agora e
+            // dispara o PendingIntent ORIGINAL da ação Cancelar.
+            device.sleep()
+            await("tela apagada antes de disparar o Cancelar (E3)", 20_000) { !device.isScreenOn }
+            registrar("E3_TELA_APAGADA_ANTES", "true")
+            val sbn = notifJob() ?: error("notificação do job sumiu antes do Cancelar")
+            val acao = sbn.notification.actions.first { it.title?.toString() == "Cancelar" }
+            registrar("E3_NOTIF_ID_ATIVA", sbn.id.toString())
+            acao.actionIntent.send()
+            registrar("E3_PENDINGINTENT_DA_NOTIFICACAO_ENVIADO", "sim")
+            await("notificação some depois do Cancelar (E3)", 90_000) { notifJob() == null }
+            await("serviço WhisperJobService termina (E3)", 60_000) {
+                !shell("dumpsys activity services $pkg").contains("WhisperJobService")
+            }
+            val cancelado = Regex("(file_job_terminal|job_terminal).*terminal=CANCELLED|terminal=CANCELLED.*(file_job_terminal|job_terminal)")
+            await("terminal CANCELLED novo nos logs (E3)", 30_000) {
+                novasLinhas().any { cancelado.containsMatchIn(it) }
+            }
+            val novas = novasLinhas().filter { it.contains("CANCELLED") || it.contains("job_cancel") }
+            registrar("E3_TERMINAIS_NOVOS", novas.joinToString(" || ").take(1800))
+            // Não pode haver terminal novo de sucesso do mesmo job.
+            val sucesso = novasLinhas().filter { it.contains("terminal=SUCCESS") }
+            assertTrue("cancelamento não pode gerar resultado completo: $sucesso", sucesso.isEmpty())
+        } finally {
+            runCatching { device.wakeUp() }
+            activity?.let { runCatching { inst.runOnMainSync { it.finish() } } }
+            SystemClock.sleep(300)
+            LocalAsrSettings.setBatchIds(original.batchIds)
+            LocalAsrSettings.setBatchSerial(originalSerial)
         }
     }
 

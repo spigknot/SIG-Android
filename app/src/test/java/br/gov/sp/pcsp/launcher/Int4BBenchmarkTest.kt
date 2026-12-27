@@ -26,7 +26,7 @@ class Int4BBenchmarkTest {
 
     private fun item(id: String, estimate: Long? = null, whisper: Boolean = false) = BenchmarkChoice(
         id = id, modelId = id, routeId = id, title = id,
-        whisper = whisper, estimateSeconds = estimate,
+        whisper = whisper, estimateMs = estimate,
     )
 
     @Test
@@ -41,16 +41,30 @@ class Int4BBenchmarkTest {
 
     @Test
     fun totalSomaEstimativasEDizTempoDesconhecidoSemBase() {
-        val itens = listOf(item("a", 10), item("b", 25), item("c", null))
-        assertEquals(35L, LocalAsrBenchmarkSelection.totalEstimateSeconds(itens, setOf("a", "b")))
+        val itens = listOf(item("a", 10_000), item("b", 25_000), item("c", null))
+        assertEquals(35_000L, LocalAsrBenchmarkSelection.totalEstimateMs(itens, setOf("a", "b")))
         assertNull(
             "sem base para estimar um selecionado, o total é desconhecido",
-            LocalAsrBenchmarkSelection.totalEstimateSeconds(itens, setOf("a", "c")),
+            LocalAsrBenchmarkSelection.totalEstimateMs(itens, setOf("a", "c")),
         )
-        assertEquals(0L, LocalAsrBenchmarkSelection.totalEstimateSeconds(itens, emptySet()))
+        assertEquals(0L, LocalAsrBenchmarkSelection.totalEstimateMs(itens, emptySet()))
         assertEquals("tempo desconhecido", LocalAsrBenchmarkSelection.estimateText(null))
         assertTrue(LocalAsrBenchmarkSelection.itemTitle("Modelo", null).contains("tempo desconhecido"))
-        assertTrue(LocalAsrBenchmarkSelection.itemTitle("Modelo", 25).contains("25 s"))
+        assertTrue(LocalAsrBenchmarkSelection.itemTitle("Modelo", 25_000).contains("25 s"))
+    }
+
+    /** INT-6C §4.1 — a unidade é MILISSEGUNDOS até a formatação; 1,339 s não vira 22 min 19 s. */
+    @Test
+    fun estimativaEmMilissegundosFormataItemTotalMenosDeUmSegundoEMinutos() {
+        assertEquals("menos de 1 s", LocalAsrBenchmarkSelection.estimateText(999))
+        assertEquals("menos de 1 s", LocalAsrBenchmarkSelection.estimateText(0))
+        assertEquals("1 s", LocalAsrBenchmarkSelection.estimateText(1_339)) // 0,777 + 2×0,281
+        assertEquals("1 min 15 s", LocalAsrBenchmarkSelection.estimateText(75_000))
+        // soma antes de arredondar: 400 + 600 ms = 1,000 s (não 0+0)
+        val itens = listOf(item("a", 400), item("b", 600))
+        assertEquals(1_000L, LocalAsrBenchmarkSelection.totalEstimateMs(itens, setOf("a", "b")))
+        assertEquals("1 s", LocalAsrBenchmarkSelection.estimateText(1_000))
+        assertEquals("Modelo — 1 min 15 s", LocalAsrBenchmarkSelection.itemTitle("Modelo", 75_000))
     }
 
     @Test
@@ -103,6 +117,29 @@ class Int4BBenchmarkTest {
     private fun <T : Any> assertNotNullAndGet(value: T?): T {
         assertNotNull(value)
         return value!!
+    }
+
+    /** INT-6C §4.1 — no streaming Whisper o total conta aquecimento + medida em cada ponto. */
+    @Test
+    fun streamingWhisperContaAquecimentoEMedidaPorPonto() {
+        val routeId = WhisperBenchmarkIds.routeKey(WhisperLocalModel.BASE, PreviewBlockRoute.WHISPER_CPP)
+        val entries = listOf(
+            LocalAsrBenchmarkStore.StreamingEntry(
+                routeId = routeId, modelId = WhisperLocalModel.BASE.streamId, savedAtMs = 1L,
+                points = listOf(
+                    LocalAsrRecommendation.StreamPoint(
+                        routeId, WhisperLocalModel.BASE.streamId, 20_000,
+                        burstsMs = listOf(2_000.0), firstPreviewMs = null, finishMs = 2_000.0,
+                        valid = true, threads = 8, firstTextMs = 2_000.0, audioSeconds = 20.0,
+                    ),
+                ),
+            ),
+        )
+        // 3 pontos × (aquecimento 2 s + medida 2 s) = 12 s, em ms.
+        assertEquals(
+            12_000L,
+            LocalAsrBenchmarkEstimate.streaming(entries, routeId, 3, whisper = true),
+        )
     }
 
     // --------------------------------------------- §5.2 threads e limites

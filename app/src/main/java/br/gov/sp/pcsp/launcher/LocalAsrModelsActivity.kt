@@ -982,7 +982,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                     modelId = modelId,
                     routeId = modelId,
                     title = LocalAsrCatalog.titleFor(modelId),
-                    estimateSeconds = LocalAsrBenchmarkEstimate.streaming(
+                    estimateMs = LocalAsrBenchmarkEstimate.streaming(
                         streamingEntries, modelId, planned, whisper = false,
                     ),
                 )
@@ -1002,7 +1002,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                     modelId = modelId,
                     routeId = modelId,
                     title = LocalAsrCatalog.titleFor(modelId),
-                    estimateSeconds = LocalAsrBenchmarkEstimate.offline(
+                    estimateMs = LocalAsrBenchmarkEstimate.offline(
                         offlineEntries, modelId, planned, whisper = false,
                     ),
                 )
@@ -1030,7 +1030,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
                         title = "${model.title} — ${WhisperLocalRoutes.screenName(route)}",
                         whisperRoute = route,
                         whisper = true,
-                        estimateSeconds = estimate,
+                        estimateMs = estimate,
                     )
                 }
             }
@@ -1065,7 +1065,7 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         val checks = ArrayList<Pair<CheckBox, BenchmarkChoice>>()
         for (item in items) {
             val cb = CheckBox(this).apply {
-                text = LocalAsrBenchmarkSelection.itemTitle(item.title, item.estimateSeconds)
+                text = LocalAsrBenchmarkSelection.itemTitle(item.title, item.estimateMs)
                 textSize = 13f
                 setTextColor(0xFFEDFAFF.toInt())
                 isChecked = item.id in selected
@@ -1096,8 +1096,8 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             if (selected.isEmpty()) {
                 total.text = "Selecione pelo menos um item para testar."
             } else {
-                val seconds = LocalAsrBenchmarkSelection.totalEstimateSeconds(items, selected)
-                total.text = "Total estimado: ${LocalAsrBenchmarkSelection.estimateText(seconds)}"
+                val millis = LocalAsrBenchmarkSelection.totalEstimateMs(items, selected)
+                total.text = "Total estimado: ${LocalAsrBenchmarkSelection.estimateText(millis)}"
             }
             testar.isEnabled = selected.isNotEmpty()
         }
