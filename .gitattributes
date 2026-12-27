@@ -3,6 +3,10 @@
 gradlew text eol=lf
 *.bat text eol=crlf
 
+# INT-9 §4 — o teto de bytes do AGENTS.md é medido no working tree: LF em
+# qualquer máquina, mesmo com core.autocrlf=true no CI Windows.
+AGENTS.md text eol=lf
+
 # R115/T03 - fixtures binarios de teste pinados por SHA: nunca normalizar
 app/src/test/resources/ort/*.bin -text
 app/src/test/resources/ort/*.f32 -text
