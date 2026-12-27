@@ -1753,12 +1753,8 @@ class RemoteSttActivity : AppCompatActivity() {
                 localLiveLoading = false
                 val readySession = session
                 if (readySession == null) {
-                    liveTranscribing = false
-                    activeMicChannel = null
-                    resetLiveMicButtons()
-                    buttonLiveMicTest?.visibility = View.INVISIBLE
+                    applyLocalLiveOpenFailure(LocalLiveOpenFailure.Path.MOTOR_LOCAL_NAO_WHISPER)
                     status.text = "Falha ao carregar modelo local: ${loadError ?: "erro desconhecido"}"
-                    updateProviderOptionVisibility()
                     return@runOnUiThread
                 }
                 localLiveSession = readySession
@@ -1770,6 +1766,27 @@ class RemoteSttActivity : AppCompatActivity() {
                     .also { it.start() }
             }
         }
+    }
+
+    /**
+     * INT-9 §2 — aplicação única da regra [LocalLiveOpenFailure] aos três
+     * caminhos que mostram "Falha ao carregar modelo local" (rota do Whisper
+     * ausente, abertura do Whisper recusada e falha do motor local que não é
+     * Whisper): encerra a carga e a transcrição, põe a tarefa em ERROR (o
+     * indicador mostra "ERRO Transcrevendo", como nos outros caminhos de
+     * falha da tela) e destrava as caixas de texto. Texto de status, diálogo
+     * e fim do job continuam específicos de cada caminho.
+     */
+    private fun applyLocalLiveOpenFailure(path: LocalLiveOpenFailure.Path) {
+        val outcome = LocalLiveOpenFailure.afterFailure(path)
+        localLiveLoading = outcome.loading
+        liveTranscribing = outcome.transcribing
+        activeMicChannel = null
+        resetLiveMicButtons()
+        transcriptionTaskState = outcome.taskState
+        renderLiveProgress()
+        updateTextEditorsLock()
+        updateProviderOptionVisibility()
     }
 
     private fun openWhisperLiveSession(
@@ -1788,14 +1805,9 @@ class RemoteSttActivity : AppCompatActivity() {
                     terminarJobVivoWhisper("CANCELLED")
                     return@runOnUiThread
                 }
-                localLiveLoading = false
-                liveTranscribing = false
-                activeMicChannel = null
-                resetLiveMicButtons()
-                updateTextEditorsLock()
+                applyLocalLiveOpenFailure(LocalLiveOpenFailure.Path.ROTA_AUSENTE)
                 status.text = "Falha ao carregar modelo local: $reason"
                 showWhisperOpenError(reason, modelId)
-                updateProviderOptionVisibility()
                 terminarJobVivoWhisper("ERROR")
             }
             return
@@ -1821,13 +1833,9 @@ class RemoteSttActivity : AppCompatActivity() {
             localLiveLoading = false
             when (opened) {
                 is WhisperLiveSessions.Open.Refused -> {
-                    liveTranscribing = false
-                    activeMicChannel = null
-                    resetLiveMicButtons()
-                    updateTextEditorsLock()
+                    applyLocalLiveOpenFailure(LocalLiveOpenFailure.Path.ABERTURA_RECUSADA)
                     status.text = "Falha ao carregar modelo local: ${opened.reason}"
                     showWhisperOpenError(opened.reason, modelId)
-                    updateProviderOptionVisibility()
                     terminarJobVivoWhisper("ERROR")
                 }
                 is WhisperLiveSessions.Open.Ready -> {
@@ -9033,11 +9041,7 @@ class RemoteSttActivity : AppCompatActivity() {
             )
         }
         val text = entries.joinToString("\n") { (label, state, elapsedMs) ->
-            when (state) {
-                AssistantTaskState.DONE -> "$label${formatRequestElapsed(elapsedMs)}"
-                AssistantTaskState.ERROR -> "ERRO $label"
-                else -> label
-            }
+            AssistantTaskProgress.line(label, state, formatRequestElapsed(elapsedMs))
         }
         val spannable = SpannableString(text)
         var start = 0
@@ -9775,13 +9779,6 @@ class RemoteSttActivity : AppCompatActivity() {
         NONE,
         RECORD_FILE,
         LIVE_TEST
-    }
-
-    private enum class AssistantTaskState {
-        IDLE,
-        RUNNING,
-        DONE,
-        ERROR
     }
 
     private enum class ProgressPhase {

@@ -247,3 +247,60 @@ object WhisperRedLivePolicy {
         }
     }
 }
+
+/**
+ * INT-9 §2 — estado da tarefa de transcrição da tela (IDLE/RUNNING/DONE/ERROR).
+ * Era privado da Activity; mora aqui para a regra de falha ser testável sem
+ * Android. O render transforma ERROR em "ERRO Transcrevendo" na linha do
+ * indicador, como nos outros caminhos de falha da tela.
+ */
+enum class AssistantTaskState {
+    IDLE,
+    RUNNING,
+    DONE,
+    ERROR
+}
+
+/**
+ * INT-9 §2 — linha visível do indicador de tarefa (a mesma para todos os
+ * caminhos de falha). ERROR nunca aparece como "Transcrevendo" sozinho.
+ */
+object AssistantTaskProgress {
+    fun line(label: String, state: AssistantTaskState, elapsedText: String = ""): String =
+        when (state) {
+            AssistantTaskState.DONE -> "$label$elapsedText"
+            AssistantTaskState.ERROR -> "ERRO $label"
+            else -> label
+        }
+}
+
+/**
+ * INT-9 §2 — **regra única das três falhas ao abrir o modelo local no ao
+ * vivo**: rota do Whisper ausente, abertura do Whisper recusada e falha do
+ * motor local que não é Whisper. Em todas a tarefa termina em erro — o
+ * indicador nunca fica "Transcrevendo" ao lado do erro —, não há transcrição
+ * em andamento nem carga pendente, e as caixas de texto voltam a aceitar
+ * edição (a Activity destrava via `updateTextEditorsLock`). Quem chama só
+ * aplica [Outcome]; texto de status, diálogo e fim do job seguem específicos
+ * de cada caminho.
+ */
+object LocalLiveOpenFailure {
+    /** Os três caminhos que mostram "Falha ao carregar modelo local". */
+    enum class Path {
+        ROTA_AUSENTE,
+        ABERTURA_RECUSADA,
+        MOTOR_LOCAL_NAO_WHISPER,
+    }
+
+    /** Estado a aplicar na tela depois da falha (sempre o mesmo). */
+    data class Outcome(
+        val taskState: AssistantTaskState,
+        val transcribing: Boolean,
+        val loading: Boolean,
+    )
+
+    /** A regra: qualquer que seja o caminho, o desfecho é o mesmo. */
+    @Suppress("UNUSED_PARAMETER")
+    fun afterFailure(path: Path): Outcome =
+        Outcome(taskState = AssistantTaskState.ERROR, transcribing = false, loading = false)
+}
