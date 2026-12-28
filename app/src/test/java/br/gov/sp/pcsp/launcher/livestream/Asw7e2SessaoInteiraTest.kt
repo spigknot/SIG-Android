@@ -300,10 +300,12 @@ class Asw7e2SessaoInteiraTest {
                 session.blocksSnapshot().all { it.state == PreviewBlockState.SUCCESS }
             })
             assertEquals("blocos da geometria", geo.length(), session.blocksSnapshot().size)
+            // A thread da porta segue viva (sondas da prévia): copie sob o mesmo lock da lista.
+            val keys = synchronized(gate.keys) { gate.keys.toList() }
             assertEquals(
                 "uma avaliação da porta por bloco (fora as sondas da prévia)",
                 geo.length(),
-                gate.keys.count { byGeometry.containsKey(it) },
+                keys.count { byGeometry.containsKey(it) },
             )
             assertEquals("um decode por bloco com fala", geo.length(), engine.calls.get())
             assertTrue("agenda livre", !session.agenda.isDecoding())

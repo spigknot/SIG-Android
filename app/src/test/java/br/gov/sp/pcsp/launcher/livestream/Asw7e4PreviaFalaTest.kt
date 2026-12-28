@@ -396,7 +396,9 @@ class Asw7e4PreviaFalaTest {
                 session.gateInfos().any { it.wsSample == block0.wsSample && it.weSample == block0.weSample }
             }
             assertTrue("porta do bloco 0 avaliada", blockReady)
-            val positions = gate.keys.mapIndexed { i, k -> (i + 1) to k }
+            // A thread da porta ainda pode acrescentar sondas: copie sob o mesmo lock da lista.
+            val keys = synchronized(gate.keys) { gate.keys.toList() }
+            val positions = keys.mapIndexed { i, k -> (i + 1) to k }
             val blockPos = positions.firstOrNull { it.second == (block0.wsSample to block0.weSample) }?.first
             assertNotNull("bloco 0 passou pela porta", blockPos)
             val probeBlock1 = session.previewProbeInfos().filter { it.blockStartSample == block0.weSample }

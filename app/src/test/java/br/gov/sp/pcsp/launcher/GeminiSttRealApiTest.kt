@@ -113,7 +113,9 @@ class GeminiSttRealApiTest {
             assertTrue(socket.send(GeminiSttProtocol.endAudio()))
             assertTrue("Resultado final deve chegar.", finished.await(20, TimeUnit.SECONDS))
             check(failure.get() == null) { failure.get().orEmpty() }
-            assertTrue("Live deve retornar a última frase da fixture.", finals.joinToString(" ").lowercase(java.util.Locale.ROOT).contains("corretamente"))
+            // O callback do WebSocket continua vivo até socket.close: leia uma cópia sob o lock da lista.
+            val finalText = synchronized(finals) { finals.joinToString(" ") }
+            assertTrue("Live deve retornar a última frase da fixture.", finalText.lowercase(java.util.Locale.ROOT).contains("corretamente"))
             assertTrue("Live deve emitir rascunhos.", drafts.get() > 0)
         } finally {
             socket.close(1000, "Teste concluído")
