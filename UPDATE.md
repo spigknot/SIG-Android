@@ -2,240 +2,847 @@
 
 > Este documento é a FONTE DA VERDADE para gerar e publicar uma nova versão do SIG Android.
 > Siga EXATAMENTE esta ordem. Cada passo tem comandos literais, verificações e os
-> pitfalls já vividos. Se um passo falhar, NÃO pule — resolva conforme a seção
-> "Pitfalls e resolução".
+> pitfalls já vividos. Se um passo falhar, NÃO pule — pare, registre o comando e a
+> mensagem exata e resolva conforme a seção "Pitfalls e resolução".
+>
+> **Auditoria INT-15 (28/12/2026):** o fluxo foi reordenado e reescrito em PowerShell 7 —
+> a worktree de preparação nasce de `origin/main` ANTES do bump; a worktree de build
+> limpo é outra, criada depois do CI da `main`; o único `sig.apk` sai dela e é o mesmo
+> arquivo no emulador, no GitHub e na cópia opcional para `O:\` (depois da publicação).
+> Trechos marcados como **histórico** não fazem parte do fluxo atual.
 
 ---
 
 ## 0. Visão geral do fluxo
 
-```
-bump da versão (3 lugares) → worktree nova da main publicada → build (test+lint+assemble, --rerun em cada tarefa) → commit fixado em $commitVersao → branch release/<versão> → PR + CI verde → push direto na main + CI verde → teste no emulador → GitHub (sig.apk, tag no $commitVersao) → O:\ (opcional) → conferência SHA-256 e oferta de atualização no emulador
+```text
+fetch de origin/main e conferencia da base (esperada = $baseEsperada)
+ -> worktree de PREPARACAO (nova, de origin/main; local.properties, hook, limpa)
+ -> bump da versao (3 lugares: APP_VERSION, versionCode, versionName)
+ -> gate na preparacao: testDebugUnitTest --rerun + lintDebug --rerun + assembleDebug --rerun
+ -> commit da versao = $commitVersao -> branch release/<versao> -> PR + CI verde no mesmo SHA
+ -> reconferencia da base + push direto sem forca de $commitVersao para a main
+ -> PR integrado (fast-forward, sem merge commit/squash) + CI de push da main verde no mesmo SHA
+ -> worktree de BUILD LIMPO (outra worktree, em $commitVersao) -> clean :app:assembleDebug
+ -> conferencia do APK -> UMA copia sig.apk com caminho absoluto, a partir desse build limpo
+ -> teste no emulador (alvo explicito verificado como virtual) por cima do antigo, com preferencia
+ -> autorizacao explicita + tag ainda inexistente + main ainda no SHA aprovado
+    + hash do arquivo ainda igual ao testado
+ -> release GitHub (tag no $commitVersao, UNICO asset sig.apk)
+ -> conferir tag, versao mais recente (Latest), historico e asset unico
+ -> baixar de novo em destino separado e comparar SHA-256 com o arquivo testado (divergiu = erro)
+ -> O:\sig.apk (opcional, DEPOIS da publicacao verificada, mesmo $apkSig)
+ -> oferta de atualizacao no emulador: antigo do zero oferece; novo instalado por install -r nao oferece
 ```
 
 - **Distribuição do APK**: GitHub Releases (`spigknot/SIG-Android`), asset `sig.apk` — cada versão vira uma release nova e o histórico é preservado (NUNCA deletar releases anteriores). A mais recente fica marcada `Latest` e é a que o update checker oferece.
 - **Dependências nativas** (ffmpeg/whisper/silero/**onnxruntime do Granite**, baixadas na 1ª execução): Cloudflare R2, SEMPRE no bucket `sig-android` (`https://pub-6476622beda24c82875cb84f11f660ea.r2.dev/sig-android-dependencies-v2-<abi>.zip`). Os ZIPs são versionados separadamente e NÃO são regenerados a cada release somente do APK. **O APK NÃO embute o ONNX Runtime** (o `app/build.gradle` exclui `libonnxruntime*.so` via `packaging.jniLibs.excludes`) — o `NativeDependencyManager.activateIfInstalled` seta `onnxruntime.native.path` para o `libDir` do pacote, e o loader do ONNX carrega as duas libs de lá. O Google Drive está APOSENTADO para o app novo (APKs antigos ainda usam o Drive — não mexer nos arquivos de lá enquanto houver APKs antigos em campo).
-- **Credenciais R2**: usar um `release/r2_config.json` local e ignorado pelo Git (modelo em `release/r2_config.example.json`), com `endpoint`, `access_key_id`, `secret_access_key` da chave dedicada ao bucket `sig-android` E TAMBÉM `bucket: "sig-android"` + `public_base: "https://pub-6476622beda24c82875cb84f11f660ea.r2.dev"` (completar com esses campos — o SIG Android usa SOMENTE o bucket `sig-android`; NUNCA usar o `r2_config.json` do SIG Windows, que aponta para o bucket `sig` de outro projeto). Não gravar tokens `cfat...` no projeto.
+- **Credenciais R2**: usar um `release/r2_config.json` local e ignorado pelo Git (modelo em `release/r2_config.example.json`), com `endpoint`, `access_key_id`, `secret_access_key` da chave dedicada ao bucket `sig-android` E TAMBÉM `bucket: "sig-android"` + `public_base: "https://pub-6476622beda24c82875cb84f11f660ea.r2.dev"` (completar com esses campos — o SIG Android usa SOMENTE o bucket `sig-android`; NUNCA usar o `r2_config.json` do SIG Windows, que aponta para o bucket `sig` de outro projeto). Não gravar tokens `cfat...` no projeto, não imprimir credenciais em exemplos/logs e não passar token em linha de comando.
 - **Verificação de atualização**: o app consulta `releases/latest` do GitHub na abertura (silencioso) e compara com o `APP_VERSION` embutido — por isso o bump do `APP_VERSION` é OBRIGATÓRIO a cada versão.
 
 ## 0.1 Contexto essencial
 
-- **Repositório e worktree de lançamento**: `D:\Projetos\SIG` é o checkout de desenvolvimento/WIP e NÃO é usado para lançar. O lançamento parte de uma worktree NOVA da `main` publicada (`git fetch origin main`; `git worktree add --detach <pasta>\arvore origin/main`, com `local.properties` copiado do checkout existente). O terminal é bash/MSYS — caminhos `C:/...` viram glob no `gh`, use `cd` no diretório e caminhos relativos `./arquivo`.
-- **Branch**: `main` é a publicada. O commit da versão vai primeiro para a branch `release/<versão>` (`git push origin HEAD:refs/heads/release/<versão>`), com PR e CI verde; só então o MESMO commit avança a `main` por push direto sem `--force`, e o CI verde da `main` vem antes da release.
-- **Versão nova**: a versão atual está em TRÊS lugares (todos precisam subir juntos):
+- **Ambiente dos exemplos: PowerShell 7 (`pwsh`).** Todos os blocos de código estão em PowerShell 7, com caminhos absolutos e `throw` em toda verificação crítica (inclusive `$LASTEXITCODE` de executáveis e chamadas `gh`). Não há exemplos em bash/MSYS neste fluxo.
+- **Duas worktrees com papéis separados:**
+  - **Worktree de preparação** (`$prep`, ex. `E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\preparacao\arvore`): nova, criada a partir da `origin/main` **conferida**, recebe o bump, o gate de verificação e o commit. **O APK do primeiro gate não sai da preparação** — não vá para o emulador, GitHub ou `O:\`.
+  - **Worktree de build limpo** (`$build`, ex. `E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\build-limpo\arvore`): outra worktree, criada **depois** do CI verde da `main`, no commit exato `$commitVersao`. É dela que sai o APK, a única cópia `sig.apk`, o teste no emulador e a publicação.
+  - O checkout de trabalho `D:\Projetos\SIG` (WIP) **não** é usado para lançar; nunca use o `HEAD` de outra worktree no lugar de `$commitVersao`.
+- **Sessão e transporte de estado:** cada bloco pode ser colado em um processo `pwsh` 7 novo. No fim do §1 o estado é gravado em `$estadoArquivo` (JSON, dentro da pasta da rodada); os blocos seguintes começam carregando `$estadoArquivo` e revalidando os valores (base, commit, versão, hash). Não dependa de variável de um processo em outro: transporte e revalide explicitamente. Os caminhos `$rodada`/`$estadoArquivo` dos exemplos usam `LANCAMENTO-AAAAMMDD`; troque `AAAAMMDD` pela data local do lançamento (mesma data de `$dia`).
+- **Branch**: `main` é a publicada. O commit da versão vai primeiro para a branch `release/<versão>` (`git push origin HEAD:refs/heads/release/<versão>`), com PR e CI verde no mesmo SHA; só então o MESMO commit avança a `main` por push direto **sem `--force`** (`git push origin "${commitVersao}:refs/heads/main"`), e o CI verde da `main` nesse SHA vem antes do build limpo e da release. `git push origin main` NÃO é alternativa: use sempre o SHA fixado em `$commitVersao`.
+- **Versão nova**: a versão atual está em TRÊS lugares (todos precisam subir juntos, dentro da worktree de preparação):
   1. `app/src/main/java/br/gov/sp/pcsp/launcher/AppUpdateChecker.kt` → `const val APP_VERSION = "YYYYMMDD_NNN"`
   2. `app/build.gradle` → `versionCode` (incrementar em 1)
   3. `app/build.gradle` → `versionName` (incrementar em 1)
 - **Formato da versão**: `YYYYMMDD_NNN`. Se a última versão for do MESMO dia, é o número sequencial seguinte (ex.: `20260823_001` → `20260823_002`); se o dia MUDOU, reinicie em `_001` com a data de hoje (ex.: `20260911_001` → `20260914_001`) — nunca continue a numeração do dia anterior. O `APP_VERSION` usa underscore; a comparação do checker ignora `_`/`-` (tags antigas como `20260817-002` continuam válidas).
-- **APK de saída**: `app/build/outputs/apk/debug/app-debug.apk`.
-- **Destino O:\**: `O:\sig.apk` (MESMO nome sempre). O `O:\` é unidade de rede que às vezes está desmontada — se o `cp` falhar, IGNORAR (é o destino menos importante) e seguir com o GitHub.
+- **APK de saída**: o build limpo (§5) gera `app\build\outputs\apk\debug\app-debug.apk` na **worktree de build limpo**; dela sai **uma única cópia** `sig.apk` (caminho absoluto `$apkSig`, ex. `...\entrega\sig.apk`). O mesmo arquivo `$apkSig` é usado no emulador, no GitHub e na cópia opcional para `O:\sig.apk`.
+- **Destino O:\\**: `O:\sig.apk` (MESMO nome sempre), copiado do `$apkSig` **depois** da publicação verificada. Se `O:\` estiver desmontado ou a cópia falhar, registre que a cópia opcional não foi feita — isso **não invalida** a publicação já verificada no GitHub.
+- **Trabalho alheio**: se a worktree de preparação não estiver limpa (alteração rastreada inesperada, não rastreado, WIP de outra sessão), **pare e relate**. Não restaure, mova, esconda nem "arrume" trabalho alheio como etapa do lançamento (procedimentos antigos estão marcados como histórico nos pitfalls).
 
 ## 0.2 Regras obrigatórias (não negociáveis)
 
-1. **Build com o gate completo**: `./gradlew :app:testDebugUnitTest --rerun :app:lintDebug --rerun :app:assembleDebug --rerun` — os TRÊS juntos, com `--rerun` depois de CADA tarefa (assembleDebug sozinho prova só compilação; `--rerun` só no fim deixa teste/lint em UP-TO-DATE). Critério: `BUILD SUCCESSFUL`. NUNCA publicar com FAIL.
-2. **Bump em 3 lugares** (seção 2) — esquecer o `APP_VERSION` quebra o update checker (o app novo se ofereceria a própria versão como atualização).
-3. **APK no GitHub SEMPRE**: asset com o nome exato `sig.apk`, tag = `YYYYMMDD_NNN`. Histórico preservado — NUNCA deletar releases anteriores; a nova vira `Latest` automaticamente (não usar `--latest=false` nem marcar como pre-release, senão o update checker não a oferece).
-4. **APK no O:\** com o nome fixo `sig.apk`; falha de envio para O:\ → ignorar e seguir (menos importante).
-5. **Verificar o SHA-256 do asset publicado** contra o build local (lição: o GitHub já serviu APK velho — nunca confiar em data/aparência).
-6. **PR + CI verde antes da main, e CI verde da main antes da release**: o commit da versão vai primeiro para `release/<versão>`; só depois de o PR e o CI da `main` passarem no mesmo commit a release é criada.
-7. **NUNCA embutir chaves de API** no código/APK (campos nascem vazios; o usuário digita nas configurações). Não commitar `local.properties`, `release/r2_config.json` nem `app/src/main/assets` com segredos.
-8. **NUNCA `System.load` manual** das libs do pacote nativo (SIGSEGV) — o FFmpegKit carrega via `sig.native.library.dir`. `smart-exception-java 0.2.1` é OBRIGATÓRIO no build.gradle (vacina `FfmpegKitClasspathTest`).
-9. **Pacote nativo é condicional**: em release somente do APK, quando `NativeDependencyManager.kt` e o contrato dos ZIPs não mudaram, NÃO gerar, verificar localmente ou republicar ZIPs. Se houver mudança nativa, executar o fluxo de geração/aceitação antes de promover APK ou pacote.
-10. Não inventar resultados nem números: tudo que for reportado deve vir da saída real dos comandos.
-11. Se QUALQUER etapa executada falhar: PARE imediatamente e reporte o erro exato (mensagem + o comando que falhou), sem tentar contornar por conta própria fora deste documento.
-12. Ao terminar, revise e atualize este documento se algo divergiu (seção 9 — Manutenção do documento).
+1. **Preparação antes do bump:** a worktree de preparação é criada a partir de `origin/main` conferida **antes** de editar os três campos. Bump só na worktree de preparação.
+2. **Gate completo na preparação**: `.\gradlew.bat :app:testDebugUnitTest --rerun :app:lintDebug --rerun :app:assembleDebug --rerun --console=plain` — os TRÊS juntos, com `--rerun` depois de CADA tarefa (assembleDebug sozinho prova só compilação; `--rerun` só no fim deixa teste/lint em UP-TO-DATE). Critério: `BUILD SUCCESSFUL` e código de saída 0. NUNCA publicar com FAIL. O APK desse gate é só de verificação e fica na preparação.
+3. **Bump em 3 lugares** (§2) — esquecer o `APP_VERSION` quebra o update checker (o app novo se ofereceria a própria versão como atualização).
+4. **APK no GitHub SEMPRE**: asset com o nome exato `sig.apk`, tag = `YYYYMMDD_NNN`. Histórico preservado — NUNCA deletar releases anteriores nem mover/apagar tags; a nova vira `Latest` automaticamente (não usar `--draft`, `--prerelease` nem `--latest=false`, senão o update checker não a oferece).
+5. **APK no O:\\ (opcional, depois)**: copiar `$apkSig` para `O:\sig.apk` depois da publicação verificada; falha/ausência da unidade → registrar sem invalidar a publicação verificada; nunca usar outro arquivo.
+6. **Verificar o SHA-256 do asset publicado** contra o arquivo testado (`$shaTestado`): baixar de novo em destino separado e comparar; divergência tem de interromper com erro (`throw`), não apenas imprimir aviso (lição: o GitHub já serviu APK velho — nunca confiar em data/aparência).
+7. **PR + CI verde antes da main, e CI verde da main antes da release**: o commit da versão vai primeiro para `release/<versão>`; só depois de o PR e o CI de push da `main` passarem no mesmo commit a release é criada. Só o commit aprovado (`$commitVersao`) pode ir à `main`, por push direto sem força.
+8. **NUNCA embutir chaves de API** no código/APK (campos nascem vazios; o usuário digita nas configurações). Não commitar `local.properties`, `release/r2_config.json` nem `app/src/main/assets` com segredos. Não expor credenciais em exemplos, saídas ou logs.
+9. **NUNCA `System.load` manual** das libs do pacote nativo (SIGSEGV) — o FFmpegKit carrega via `sig.native.library.dir`. `smart-exception-java 0.2.1` é OBRIGATÓRIO no build.gradle (vacina `FfmpegKitClasspathTest`).
+10. **Pacote nativo é condicional**: em release somente do APK, quando `NativeDependencyManager.kt` e o contrato dos ZIPs não mudaram, NÃO gerar, verificar localmente ou republicar ZIPs. Se houver mudança nativa, executar o fluxo de geração/aceitação (§3.1) antes de promover APK ou pacote; nenhuma dessas regras autoriza publicar nativo sem necessidade. Em release somente do APK, `git diff $baseMain -- app/src/main/java/br/gov/sp/pcsp/launcher/NativeDependencyManager.kt` e o contrato dos ZIPs têm de ficar vazios.
+11. Não inventar resultados nem números: tudo que for reportado deve vir da saída real dos comandos.
+12. Se QUALQUER etapa executada falhar: PARE imediatamente e reporte o erro exato (mensagem + o comando que falhou), registrando o estado; não contorne por conta própria fora deste documento. Em caso de release com rascunho/upload interrompido, não publique às cegas (§6.2).
+13. Nunca use `--force`, `--no-verify`, merge commit, squash ou reescrita; o hook (`core.hooksPath = .githooks`) roda normal. Não realinhe nem mova branch local.
+14. Ao terminar, revise e atualize este documento se algo divergiu (seção 9 — Manutenção do documento).
 
-## 1. Pré-requisitos (antes de começar)
+## 1. Preparação — worktree de preparação (antes do bump)
 
-1. **`gh` autenticado** como `spigknot`: `gh auth status` (se falhar: `gh auth login`).
-2. **Java/Gradle OK**: o build usa o wrapper `./gradlew` (nada a instalar).
-3. **Worktree NOVA a partir da `main` publicada (não usar `D:\Projetos\SIG`)**: `git fetch origin main`; `git worktree add --detach <pasta>\arvore origin/main`; copiar `local.properties` do checkout existente (só `sdk.dir`); conferir `git status --short` vazio. Nunca `git reset`/`checkout --`/limpeza ampla; WIP alheio não entra no lançamento.
-4. **Credenciais R2 quando houver publicação nativa**: manter `release/r2_config.json` local com a chave dedicada ao bucket `sig-android`. Copiar somente `endpoint`, `access_key_id` e `secret_access_key`; o upload deve forçar `bucket = sig-android` e nunca reutilizar `bucket`/`public_base` de outro projeto. Uma release somente do APK não exige upload R2.
+Pré-requisitos: `gh auth status` autenticado como `spigknot` (escopos `repo` e `workflow`; se falhar: `gh auth login`); Java/Gradle OK (o build usa o wrapper `.\gradlew.bat`); notas da versão num arquivo absoluto existente (`$notas`); credenciais R2 locais somente quando houver publicação nativa (§3.1) — uma release somente do APK não exige upload R2.
 
-## 2. Bump da versão (3 lugares, SEMPRE juntos)
-
-Calcular a próxima versão: mesma data de hoje, número sequencial seguinte (ex.: `20260823_001` → `20260823_002`).
-
-```bash
-# 2.1 AppUpdateChecker.kt (a versão que o update checker compara)
-#     editar: const val APP_VERSION = "YYYYMMDD_NNN"
-# 2.2 build.gradle — versionCode += 1 (ex.: 27 -> 28)
-# 2.3 build.gradle — versionName (ex.: "1.464" -> "1.465")
-```
-
-Confirmar que a versão NOVA é a MESMA nos 3 lugares.
-
-Se esta for uma release somente do APK, confirmar que `NativeDependencyManager.kt`
-e o contrato dos ZIPs não foram alterados. Nesse caso, os pacotes existentes no
-R2 serão reutilizados; não gerar ZIPs locais.
-
-Quando o diff tocar arquivos publicados no R2 (pacote NPU, QAIRT ou nativo),
-verificar ANTES do bump: `HEAD` do objeto com o tamanho declarado, download com
-SHA-256 igual ao constante do código e, se o ZIP tiver `manifest.json`, bytes e
-SHA-256 de CADA arquivo listado. Divergência = parar e reportar; nunca publicar
-APK que referencia artefato divergente.
-
-## 3. Build (gate completo)
-
-Antes do build, **revisão semântica do mapa**: este fluxo altera recurso (tela,
-ferramenta, contrato ou dono de regra)? Então a linha da rota afetada em
-`MODULE-MAP.md#rotas-por-tarefa` precisa apontar para o arquivo e a prova ainda
-válidos. Se mudou, atualize a linha e rode, nesta ordem:
+Antes de começar, confira a `origin/main` no remoto (`git ls-remote origin refs/heads/main`) e compare com o SHA base esperado da rodada (`$baseEsperada`). Se a base mudou, pare e relate. O bloco abaixo faz `git fetch origin main`, confere `origin/main == $baseEsperada`, cria a worktree de preparação a partir dela, copia `local.properties`, confere o hook e exige a árvore limpa. Se `core.hooksPath` não for `.githooks`, ajuste o checkout existente (`git -C $repo config core.hooksPath .githooks`) e repita; nunca `--no-verify`.
 
 ```powershell
-pwsh -File scripts/check-code-map.ps1 -Sync   # espelha o bloco canônico no AGENTS.md
-pwsh -File scripts/check-code-map.ps1 -Quiet  # rotas + espelho, precisa sair 0
-pwsh -File scripts/check-module-map.ps1 -Quiet
+$ErrorActionPreference = 'Stop'
+
+# Caminhos absolutos da rodada (troque AAAAMMDD pela data local do lancamento).
+$rodada        = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD'
+$repo          = 'E:\SIG-whisper-testes\ASW4-PORTE\arvore'
+$prep          = Join-Path $rodada 'preparacao\arvore'
+$estadoArquivo = Join-Path $rodada 'estado-lancamento.json'
+$notas         = Join-Path $rodada 'notas\NOTAS-DA-VERSAO.md'
+$baseEsperada  = '144e56e726e4adbe70c686f75ff98b1c4d4e7f00'   # SHA da origin/main conferida para esta rodada; substitua pelo SHA conferido na sua
+
+if (-not (Test-Path -LiteralPath $notas -PathType Leaf)) { throw "Notas da versao ausentes: $notas" }
+if (-not (Test-Path -LiteralPath (Join-Path $repo '.git'))) { throw "Checkout existente nao encontrado: $repo" }
+
+git -C $repo fetch origin main
+if ($LASTEXITCODE -ne 0) { throw 'git fetch origin main falhou' }
+$baseMain = (git -C $repo rev-parse origin/main).Trim()
+if ($LASTEXITCODE -ne 0) { throw 'git rev-parse origin/main falhou' }
+if ($baseMain -ne $baseEsperada) { throw "origin/main mudou: $baseMain (esperado $baseEsperada). Pare." }
+
+if (Test-Path -LiteralPath $prep) { throw "Worktree de preparacao ja existe: $prep. Pare; nao reutilize nem apague." }
+New-Item -ItemType Directory -Path $rodada -Force | Out-Null
+git -C $repo worktree add --detach $prep $baseMain
+if ($LASTEXITCODE -ne 0) { throw 'git worktree add da preparacao falhou' }
+
+Set-Location -LiteralPath $prep
+Copy-Item -LiteralPath (Join-Path $repo 'local.properties') -Destination (Join-Path $prep 'local.properties') -Force
+$localProps = Join-Path $prep 'local.properties'
+if (-not (Select-String -LiteralPath $localProps -Pattern '^sdk\.dir=' -Quiet)) { throw 'local.properties sem sdk.dir' }
+
+$hooksPath = (git config --get core.hooksPath | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $hooksPath -ne '.githooks') { throw 'core.hooksPath nao e .githooks; ajuste o checkout existente e repita' }
+if (-not (Test-Path -LiteralPath (Join-Path $prep '.githooks\pre-commit') -PathType Leaf)) { throw '.githooks/pre-commit ausente' }
+if ((git rev-parse HEAD).Trim() -ne $baseMain) { throw 'HEAD da preparacao difere da base' }
+$alteracoes = @(git status --porcelain=v1)
+if ($LASTEXITCODE -ne 0) { throw 'git status falhou' }
+if ($alteracoes.Count -gt 0) { throw "Trabalho alheio ou sujeira na preparacao; pare e relate: $($alteracoes -join ' | ')" }
+
+$estado = [ordered]@{
+    rodada = $rodada; repo = $repo; prep = $prep; baseMain = $baseMain
+    notas = $notas; estadoArquivo = $estadoArquivo
+}
+$estado | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+"PREPARACAO OK: $prep (base $baseMain)"
 ```
 
-`-Sync` é o único comando que escreve no `AGENTS.md` (só o bloco entre
-`code-map:begin`/`code-map:end`, conteúdo curado ≤ 900 caracteres) e é idempotente;
-o gate nunca autoedita o mapa. Falha de rota (link quebrado, id fora do kebab-case,
-coluna a menos) ou de drift do espelho bloqueia o commit: corrija a origem, nunca o
-espelho à mão.
+## 2. Bump da versão (3 lugares, SEMPRE juntos) — na worktree de preparação
 
-Se a mudança afetar as instruções ou a busca, rode `pwsh -File scripts/check-context-budget.ps1 -Quiet`.
-O verificador limita o `AGENTS.md` a 5.000 bytes e confere o `.ignore`; ajuste o filtro, não apague evidências para passar. Isso não substitui nenhuma etapa de release.
-
-`check-module-map.ps1` enumera `git ls-files --cached --others --exclude-standard`:
-fonte WIP **não rastreada** também precisa de linha no mapa e KDoc — não espere o
-`git add` para descobrir isso, e não cite no mapa arquivo que ainda não existe.
-
-```bash
-cd "<worktree-de-lancamento>"
-./gradlew :app:testDebugUnitTest --rerun :app:lintDebug --rerun :app:assembleDebug --rerun --console=plain
-```
-
-- **Critério de sucesso**: `BUILD SUCCESSFUL` no final. NÃO é sucesso se houver qualquer `FAIL`/`e:` (erro de compilação Kotlin aparece como `e: file:///...kt:NNN`).
-- ⚠️ **Nunca encadear** `cp`/`commit` com um pipeline que engole o exit code (`... | grep | head` retorna 0 mesmo com build quebrado). Checar `BUILD SUCCESSFUL` na saída ANTES de prosseguir.
-- APK gerado: `app/build/outputs/apk/debug/app-debug.apk`.
-- Este fluxo é de release somente do APK. A geração e a aceitação dos ZIPs
-  nativos só entram se a etapa 2 detectar mudança em `NativeDependencyManager.kt`
-  ou no contrato do pacote nativo.
-
-### 3.1 Atualização focal do Whisper nativo
-
-Quando somente o Whisper muda, preservar por conteúdo todos os demais componentes
-do último pacote publicado, inclusive o SKEL Hexagon da ferramenta Texto. Após
-o build nativo NORMAL, gerar o pacote focal com a base autenticada pelo contrato
-ainda vigente (exemplo desta versão: v13 → v14):
+### 2.1 Calcular a versão do dia e registrar no estado
 
 ```powershell
-.\gradlew.bat :app:assembleDebug -PbuildNativeComponents=true -PsigWhisperDiag=false --console=plain
-.\scripts\build-android-native-dependencies.ps1 -Version 14 -WhisperOnlyBaseVersion 13 -OutputDirectory native-dependencies\build\v14-candidate
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$rodada = $estado.rodada; $repo = $estado.repo; $prep = $estado.prep; $baseMain = $estado.baseMain; $notas = $estado.notas
+Set-Location -LiteralPath $prep
+
+if ((git rev-parse HEAD).Trim() -ne $baseMain) { throw 'preparacao nao esta na base' }
+if (@(git status --porcelain=v1).Count -ne 0) { throw 'preparacao suja antes do bump' }
+if ($estado.versao) { throw "bump ja registrado em estado.versao=$($estado.versao); pare" }
+
+$dia = Get-Date -Format 'yyyyMMdd'
+$tags = @(gh release list --repo spigknot/SIG-Android --limit 100 --json tagName --jq '.[].tagName')
+if ($LASTEXITCODE -ne 0) { throw 'gh release list falhou' }
+$n = 1
+while ($tags -contains ('{0}_{1:000}' -f $dia, $n)) { $n++ }
+$versao = '{0}_{1:000}' -f $dia, $n
+
+$estado.versao = $versao
+$estado | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+"VERSAO A CRIAR: $versao (tags de release conferidas: $($tags.Count))"
 ```
 
-O modo focal autentica os ZIPs base pelo SHA do NativeDependencyManager, verifica
-cada arquivo do manifesto e substitui apenas lib/libsig_whisper.so por ABI, além
-do manifesto de versão. Não sobrescreve ZIP preparado nem reconstrói o llama.
-Atualizar COMPONENT_VERSION/URLs/SHA/tamanhos e o detalhamento por ABI a partir
-dos ZIPs finais; executar verify-native-dependencies para a nova versão e depois
-repetir o gate completo **sem** buildNativeComponents para o APK distribuído.
-Não publicar o APK intermediário que embute as bibliotecas do build nativo.
-Usar sempre números de versão novos e verificar que os objetos remotos ainda não
-existem antes do upload; conservar os pacotes publicados anteriores.
+Se o dia local virar antes do commit da versão, recalcule `$dia`/`$versao` e refaça o bump.
 
-## 4. APK no O:\ (opcional — falha pode ser ignorada)
+### 2.2 Editar os três campos (na worktree de preparação) e conferir
 
-```bash
-cd "<worktree-de-lancamento>"
-test -d /o/                  # conferir montagem sem pipeline que mascara erro
-cp app/build/outputs/apk/debug/app-debug.apk "/o/sig.apk" && echo "APK copiado"
-```
+Edite **somente** estes três campos, agora que a worktree de preparação já existe e está em `$baseMain`:
 
-- **Mesmo nome sempre** (`sig.apk`).
-- Se o `cp` falhar (unidade desmontada): **ignorar** e seguir para o commit — o destino importante é o GitHub.
-
-## 5. Commit na worktree, branch de versão, PR e main
+| Onde | Campo | Como |
+|---|---|---|
+| `app/src/main/java/br/gov/sp/pcsp/launcher/AppUpdateChecker.kt` | `APP_VERSION` | `const val APP_VERSION = "<$versao>"` — igual ao `$versao` calculado |
+| `app/build.gradle` | `versionCode` | valor da base **+ 1** |
+| `app/build.gradle` | `versionName` | último componente da base **+ 1** (ex.: `"1.522"` → `"1.523"`) |
 
 ```powershell
-cd "<worktree-de-lancamento>"
-git add -u                 # tracked; NAO usar -A (byproducts da raiz entram por engano — pitfall da tabela)
-# se a versao criar arquivos NOVOS, adicionar nominalmente (git add caminho/arquivo)
-git commit -m "Versao YYYYMMDD_NNN: <descrição curta>"
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$rodada = $estado.rodada; $repo = $estado.repo; $prep = $estado.prep; $baseMain = $estado.baseMain; $versao = $estado.versao
+Set-Location -LiteralPath $prep
+if (-not $versao) { throw 'estado sem versao; rode o calculo da versao antes' }
+
+$appVersionFile = Join-Path $prep 'app\src\main\java\br\gov\sp\pcsp\launcher\AppUpdateChecker.kt'
+$gradleFile = Join-Path $prep 'app\build.gradle'
+$textoApp = Get-Content -LiteralPath $appVersionFile -Raw
+if ($textoApp -notmatch 'const val APP_VERSION = "([^"]+)"') { throw 'APP_VERSION nao encontrado' }
+$appVersion = $Matches[1]
+$textoGradle = Get-Content -LiteralPath $gradleFile -Raw
+if ($textoGradle -notmatch '(?m)^\s*versionCode\s+(\d+)\s*$') { throw 'versionCode nao encontrado' }
+$versionCodeNovo = [int]$Matches[1]
+if ($textoGradle -notmatch '(?m)^\s*versionName\s+"([^"]+)"\s*$') { throw 'versionName nao encontrado' }
+$versionNameNovo = $Matches[1]
+if ($appVersion -ne $versao) { throw "APP_VERSION=$appVersion difere de $versao" }
+
+$textoBase = (git show "${baseMain}:app/build.gradle" | Out-String)
+if ($LASTEXITCODE -ne 0) { throw 'git show da base falhou' }
+if ($textoBase -notmatch '(?m)^\s*versionCode\s+(\d+)\s*$') { throw 'versionCode base nao encontrado' }
+$versionCodeBase = [int]$Matches[1]
+if ($textoBase -notmatch '(?m)^\s*versionName\s+"([^"]+)"\s*$') { throw 'versionName base nao encontrado' }
+$versionNameBase = $Matches[1]
+$partes = $versionNameBase.Split('.')
+$partes[-1] = [string]([int]$partes[-1] + 1)
+$versionNameEsperado = $partes -join '.'
+if ($versionCodeNovo -ne $versionCodeBase + 1) { throw "versionCode $versionCodeNovo deveria ser $($versionCodeBase + 1)" }
+if ($versionNameNovo -ne $versionNameEsperado) { throw "versionName $versionNameNovo deveria ser $versionNameEsperado" }
+
+$esperados = @('app/build.gradle', 'app/src/main/java/br/gov/sp/pcsp/launcher/AppUpdateChecker.kt')
+$alterados = @(git diff --name-only $baseMain -- | Sort-Object)
+if ($LASTEXITCODE -ne 0) { throw 'git diff falhou' }
+if (Compare-Object -ReferenceObject ($esperados | Sort-Object) -DifferenceObject $alterados) { throw "diff fora dos dois arquivos: $($alterados -join ', ')" }
+if (@(git status --porcelain=v1).Count -ne 2) { throw 'a preparacao tem alteracoes alem dos dois arquivos do bump; pare' }
+
+$estado.versionCode = $versionCodeNovo
+$estado.versionName = $versionNameNovo
+$estado | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+"BUMP OK: $versao | versionCode $versionCodeNovo | versionName $versionNameNovo"
+```
+
+## 3. Gate na worktree de preparação (o APK daqui é só de verificação)
+
+Antes do gate, **revisão semântica do mapa**: este fluxo altera recurso (tela, ferramenta, contrato ou dono de regra)? Então a linha da rota afetada em `MODULE-MAP.md#rotas-por-tarefa` precisa apontar para o arquivo e a prova ainda válidos. Se mudou, atualize a linha e rode os verificadores. `check-code-map.ps1 -Sync` é o único comando que escreve no `AGENTS.md` (só o bloco entre `code-map:begin`/`code-map:end`, ≤ 900 caracteres) e é idempotente; o gate nunca autoedita o mapa. Falha de rota ou drift do espelho bloqueia o commit: corrija a origem, nunca o espelho à mão. Se a mudança afetar instruções ou busca, o `check-context-budget.ps1` também precisa sair 0 (limite `AGENTS.md` ≤ 5.000 bytes e cobertura do `.ignore`).
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$rodada = $estado.rodada; $repo = $estado.repo; $prep = $estado.prep; $baseMain = $estado.baseMain; $versao = $estado.versao
+Set-Location -LiteralPath $prep
+if (-not $versao) { throw 'estado sem versao; conclua o bump antes' }
+
+& pwsh -NoProfile -File (Join-Path $prep 'scripts\check-code-map.ps1') -Quiet
+if ($LASTEXITCODE -ne 0) { throw 'check-code-map falhou' }
+& pwsh -NoProfile -File (Join-Path $prep 'scripts\check-module-map.ps1') -Quiet
+if ($LASTEXITCODE -ne 0) { throw 'check-module-map falhou' }
+& pwsh -NoProfile -File (Join-Path $prep 'scripts\check-context-budget.ps1') -Quiet
+if ($LASTEXITCODE -ne 0) { throw 'check-context-budget falhou' }
+
+# Gate completo NA WORKTREE DE PREPARACAO. O APK gerado aqui e so de verificacao:
+# NAO e copiado para O:\, NAO vai para o emulador e NAO e publicado.
+& (Join-Path $prep 'gradlew.bat') :app:testDebugUnitTest --rerun :app:lintDebug --rerun :app:assembleDebug --rerun --console=plain
+if ($LASTEXITCODE -ne 0) { throw "gate falhou (rc=$LASTEXITCODE). Pare e leia a saida." }
+
+$alteracoes = @(git status --porcelain=v1)
+if ($alteracoes.Count -ne 2) { throw "apos o gate, esperados so os dois arquivos do bump: $($alteracoes -join ' | ')" }
+'GATE OK na preparacao: BUILD SUCCESSFUL, rc=0; APK daqui NAO sera publicado'
+```
+
+- **Critério de sucesso**: `BUILD SUCCESSFUL` no final e código de saída 0. NÃO é sucesso se houver qualquer `FAIL`/`e:` (erro de compilação Kotlin aparece como `e: file:///...kt:NNN`).
+- ⚠️ **Nunca encadear** `cp`/`commit` com um pipeline que engole o exit code (`... | grep | head` retorna 0 mesmo com build quebrado). O bloco usa `$LASTEXITCODE` + `throw`; confira a saída antes de prosseguir.
+- O APK gerado em `$prep\app\build\outputs\apk\debug\app-debug.apk` é **apenas** da verificação do gate. O APK que será testado e publicado é outro: o do build limpo do §5, em outra worktree.
+- Este fluxo é de release somente do APK. A geração e a aceitação dos ZIPs nativos só entram se o §2 detectar mudança em `NativeDependencyManager.kt` ou no contrato do pacote nativo (§3.1).
+
+### 3.1 Atualização focal do Whisper nativo (somente se houver mudança nativa)
+
+Quando somente o Whisper muda, preservar por conteúdo todos os demais componentes do último pacote publicado, inclusive o SKEL Hexagon da ferramenta Texto. Após o build nativo NORMAL, gerar o pacote focal com a base autenticada pelo contrato ainda vigente (exemplo desta versão: v13 → v14):
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$rodada = $estado.rodada; $repo = $estado.repo; $prep = $estado.prep
+Set-Location -LiteralPath $prep
+& (Join-Path $prep 'gradlew.bat') :app:assembleDebug -PbuildNativeComponents=true -PsigWhisperDiag=false --console=plain
+if ($LASTEXITCODE -ne 0) { throw 'build nativo da preparacao falhou' }
+& (Join-Path $prep 'scripts\build-android-native-dependencies.ps1') -Version 14 -WhisperOnlyBaseVersion 13 -OutputDirectory (Join-Path $prep 'native-dependencies\build\v14-candidate')
+if ($LASTEXITCODE -ne 0) { throw 'geracao do pacote focal falhou' }
+```
+
+O modo focal autentica os ZIPs base pelo SHA do `NativeDependencyManager`, verifica cada arquivo do manifesto e substitui apenas `lib/libsig_whisper.so` por ABI, além do manifesto de versão. Não sobrescreve ZIP preparado nem reconstrói o llama. Atualizar `COMPONENT_VERSION`/URLs/SHA/tamanhos e o detalhamento por ABI a partir dos ZIPs finais; executar `verify-native-dependencies` para a nova versão e depois repetir o gate completo **sem** `buildNativeComponents` para o APK distribuído. Não publicar o APK intermediário que embute as bibliotecas do build nativo. Usar sempre números de versão novos e verificar que os objetos remotos ainda não existem antes do upload; conservar os pacotes publicados anteriores. Nesta auditoria (INT-15) nenhuma dessas etapas foi executada — são regras preservadas para quando houver mudança nativa.
+
+## 4. Commit, branch de versão, PR, CI e avanço da `main`
+
+### 4.1 Commit pelo hook, branch `release/<versão>`, PR e CI verde no SHA
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$rodada = $estado.rodada; $repo = $estado.repo; $prep = $estado.prep; $baseMain = $estado.baseMain; $versao = $estado.versao
+Set-Location -LiteralPath $prep
+if (-not $versao) { throw 'estado sem versao' }
+if ((git rev-parse HEAD).Trim() -ne $baseMain) { throw 'preparacao nao esta na base antes do commit' }
+
+$esperados = @('app/build.gradle', 'app/src/main/java/br/gov/sp/pcsp/launcher/AppUpdateChecker.kt')
+$foraDoEsperado = @(git status --porcelain=v1 | Where-Object { $_ -notmatch 'app/build\.gradle$|AppUpdateChecker\.kt$' })
+if ($foraDoEsperado.Count -gt 0) { throw "trabalho alheio na preparacao; pare: $($foraDoEsperado -join ' | ')" }
+$modificados = @(git diff --name-only -- $esperados | Sort-Object)
+if ($modificados.Count -ne 2) { throw "os dois arquivos do bump nao estao modificados: $($modificados -join ', ')" }
+
+git add -- app/build.gradle app/src/main/java/br/gov/sp/pcsp/launcher/AppUpdateChecker.kt
+if ($LASTEXITCODE -ne 0) { throw 'git add falhou' }
+$staged = @(git diff --cached --name-only | Sort-Object)
+if (Compare-Object -ReferenceObject ($esperados | Sort-Object) -DifferenceObject $staged) { throw "staged inesperado: $($staged -join ', ')" }
+
+git commit -m "Versao $versao - <descricao curta>"
+if ($LASTEXITCODE -ne 0) { throw 'git commit falhou (hook/gate); pare e leia a saida' }
 $commitVersao = (git rev-parse HEAD).Trim()
-git merge-base --is-ancestor origin/main $commitVersao
-git push origin HEAD:refs/heads/release/$versao
+if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD falhou' }
+if ($commitVersao -eq $baseMain) { throw 'o commit da versao nao avancou sobre a base' }
+if (@(git status --porcelain=v1).Count -ne 0) { throw 'arvore suja depois do commit; pare' }
+$qtdCommits = [int](git rev-list --count "$baseMain..$commitVersao")
+if ($LASTEXITCODE -ne 0 -or $qtdCommits -ne 1) { throw "esperado exatamente 1 commit novo; obtido $qtdCommits" }
+
+git push origin "HEAD:refs/heads/release/$versao"
+if ($LASTEXITCODE -ne 0) { throw 'push da branch release falhou' }
+
+gh pr create --repo spigknot/SIG-Android --base main --head "release/$versao" --title "Versao $versao" --body "Bump dos tres campos de versao para $versao."
+if ($LASTEXITCODE -ne 0) { throw 'gh pr create falhou' }
+
+$pr = (gh pr view "release/$versao" --repo spigknot/SIG-Android --json number,url,headRefOid,state) | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'gh pr view falhou' }
+if ($pr.headRefOid -ne $commitVersao) { throw "PR head $($pr.headRefOid) difere de $commitVersao" }
+
+gh pr checks "release/$versao" --repo spigknot/SIG-Android --watch --interval 15
+if ($LASTEXITCODE -ne 0) { throw 'checks do PR nao estao verdes; pare' }
+
+$checksSaida = gh pr checks "release/$versao" --repo spigknot/SIG-Android --json name,state,link
+if ($LASTEXITCODE -ne 0) { throw 'gh pr checks json falhou' }
+$checks = @($checksSaida | ConvertFrom-Json)
+$checkValidation = @($checks | Where-Object { $_.name -eq 'validation' }) | Select-Object -First 1
+if (-not $checkValidation -or $checkValidation.state -ne 'SUCCESS') { throw 'check validation do PR nao esta SUCCESS' }
+if ($checkValidation.link -notmatch 'actions/runs/(\d+)') { throw "link do check sem run id: $($checkValidation.link)" }
+$prRunId = [long]$Matches[1]
+
+$runPr = (gh run view $prRunId --repo spigknot/SIG-Android --json databaseId,headSha,status,conclusion,workflowName,url,event) | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'gh run view do PR falhou' }
+if ($runPr.headSha -ne $commitVersao -or $runPr.status -ne 'completed' -or $runPr.conclusion -ne 'success' -or $runPr.workflowName -ne 'SIG validation' -or $runPr.event -ne 'pull_request') { throw 'run do PR nao confere com o commit aprovado' }
+
+$estado.commitVersao = $commitVersao
+$estado.prNumero = $pr.number
+$estado.prUrl = $pr.url
+$estado.prRunId = $runPr.databaseId
+$estado.prRunUrl = $runPr.url
+$estado | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+"COMMIT/PR OK: $commitVersao | PR $($pr.number) | run PR $($runPr.databaseId) success"
 ```
 
-- **Commit da versão fixado em variável:** leia `$commitVersao = (git rev-parse HEAD).Trim()` **dentro da worktree de lançamento**, logo depois do commit; use esse valor nas conferências (como `merge-base --is-ancestor origin/main $commitVersao`), no push direto para a `main` (`git push origin "${commitVersao}:refs/heads/main"`), na comparação com `origin/main`/`headSha` do CI e no `--target` da release/tag. Nunca use `git -C <outro-checkout> ... HEAD` (o HEAD de `D:\Projetos\SIG` é outro).
-- **Branch de versão:** envie com `git push origin HEAD:refs/heads/release/$versao` (em worktree detached, `git push -u origin HEAD:release/...` falha com "not a full refname"; o `refs/heads/` completo evita isso) e abra o PR para `main`. Espere o workflow `SIG validation` verde com `headSha == $commitVersao`.
-- **Só então avance a `main`:** `git fetch origin main`; confirme que `origin/main` continua no commit esperado e é ancestral de `$commitVersao`; faça `git push origin "${commitVersao}:refs/heads/main"` (sem `--force`); espere o CI de `push` da `main` verde no MESMO `$commitVersao` antes de criar a tag/release. O PR aparece como `MERGED` por fast-forward (`mergeCommit.oid == $commitVersao`): sem merge commit, sem squash e sem `gh pr merge`.
-- **Build limpo e teste no emulador antes de publicar:** com a `main` verde, use o APK de um build limpo do commit exato (`./gradlew clean :app:assembleDebug --console=plain` numa worktree nova em `$commitVersao`). Num emulador (não em telefone pessoal), instale o APK antigo da release anterior, abra, altere uma preferência visível e faça `adb install -r` do APK novo. Confira a versão nova na tela e em `dumpsys package`, a preferência mantida, Configurações/Modelos locais/Ocorrência/Transcrição abrindo e o logcat sem crash/ANR. Só publique depois disso.
-- Não commitar: `local.properties`, chaves, `.gradle/`, `build/` (verificar `git status` antes do add se necessário).
-- **WIP alheio fora do índice** (ex.: Granite): o pre-commit bloqueia — seguir o fluxo do pitfall da tabela: backup dos arquivos + `git restore -- <tracked>` (e mover o untracked para fora) + commit + `cp` de volta, conferindo o hash antes/depois. **Sem `git stash` e sem `--no-verify`.** (Executado assim na `20260914_001`: `WIP_OK True`.)
-- ⚠️ Se houver trabalho legítimo FORA do índice (ex.: código Granite WIP que o
-  usuário pediu para não commitar), o pre-commit do harness
-  (`scripts/check-staged-snapshot.ps1`, contrato `sig-staged-snapshot/v1`)
-  bloqueia o commit — `git add` apenas os arquivos da versão e tire o arquivo
-  alheio do caminho **sem `git stash` e sem `--no-verify`**: backup do arquivo
-  (`git hash-object` antes/depois), `git restore -- <arquivo>`, commit (o gate
-  roda normal), `cp` do backup de volta. `git stash push -- <path>` NÃO limita
-  quando o pathspec é vazio e engole a árvore inteira (ver pitfall na tabela).
+- O PR tem **só a troca de versão**: `git diff --name-only $baseMain...$commitVersao` devolve apenas os dois arquivos do bump. Qualquer outro arquivo: pare.
+- O commit é feito **pelo hook** (`core.hooksPath = .githooks`, sem `--no-verify`). Se o hook bloquear, leia a saída e pare — não contorne.
+- `$commitVersao` é fixado **logo depois do commit, dentro da worktree de preparação**; é ele (não o `HEAD` de outra worktree, nem `origin/main`) que vai nas conferências, no push, na comparação com o CI e no `--target` da release.
+- Espere o workflow `SIG validation` verde com `headSha == $commitVersao` e `event == pull_request`. Só siga depois de `validation` em `SUCCESS`.
 
-## 6. GitHub Releases (asset `sig.apk` — SEMPRE renomear)
+### 4.2 Reconferir a base, push direto na `main` (sem força), PR integrado e CI da `main`
 
-Só criar depois do CI verde da `main` no `$commitVersao` e do teste no emulador.
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$rodada = $estado.rodada; $repo = $estado.repo; $prep = $estado.prep; $baseMain = $estado.baseMain
+$versao = $estado.versao; $commitVersao = $estado.commitVersao
+Set-Location -LiteralPath $prep
+if (-not $commitVersao) { throw 'estado sem commitVersao; conclua o PR/CI antes' }
+if ((git rev-parse HEAD).Trim() -ne $commitVersao) { throw 'preparacao nao esta no commit da versao' }
 
-```bash
-cd "<worktree-de-lancamento>/app/build/outputs/apk/debug"
-cp app-debug.apk sig.apk    # o nome do arquivo local vira o nome do asset
-gh release create YYYYMMDD_NNN sig.apk \
-  --repo spigknot/SIG-Android --title "SIG Android YYYYMMDD_NNN" --notes "<descrição>" \
-  --target "$commitVersao"
+git -C $repo fetch origin main
+if ($LASTEXITCODE -ne 0) { throw 'git fetch origin main falhou' }
+$mainAntes = (git -C $repo rev-parse origin/main).Trim()
+if ($mainAntes -ne $baseMain) { throw "origin/main mudou: $mainAntes (era $baseMain). Pare; reavalie a partir da nova base." }
+git -C $repo merge-base --is-ancestor $mainAntes $commitVersao
+if ($LASTEXITCODE -ne 0) { throw "origin/main $mainAntes nao e ancestral de $commitVersao" }
+
+git push origin "${commitVersao}:refs/heads/main"
+if ($LASTEXITCODE -ne 0) { throw 'push direto da main falhou (sem --force); pare e registre o estado' }
+
+git -C $repo fetch origin main
+if ($LASTEXITCODE -ne 0) { throw 'git fetch pos-push falhou' }
+$mainSha = (git -C $repo rev-parse origin/main).Trim()
+if ($mainSha -ne $commitVersao) { throw "origin/main=$mainSha difere do commit aprovado $commitVersao" }
+$pais = @(((git -C $repo rev-list --parents -n 1 $mainSha).Trim() -split '\s+'))
+if ($pais.Count -ne 2 -or $pais[0] -ne $commitVersao -or $pais[1] -ne $baseMain) { throw "commit da versao nao e o unico commit sobre a base: $($pais -join ' ')" }
+
+$prFinal = (gh pr view "release/$versao" --repo spigknot/SIG-Android --json number,state,url,mergeCommit,headRefOid) | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'gh pr view pos-main falhou' }
+if ($prFinal.state -ne 'MERGED') { throw "PR nao esta MERGED: $($prFinal.state)" }
+if ($prFinal.mergeCommit.oid -ne $commitVersao) { throw "mergeCommit $($prFinal.mergeCommit.oid) difere de $commitVersao (sem merge commit/squash)" }
+
+$runMain = $null
+$limite = (Get-Date).AddMinutes(45)
+while (-not $runMain) {
+    if ((Get-Date) -gt $limite) { throw 'timeout aguardando o CI de push da main' }
+    $runsMain = @(gh run list --repo spigknot/SIG-Android --branch main --event push --limit 20 --json databaseId,headSha,status,conclusion,workflowName,url | ConvertFrom-Json)
+    if ($LASTEXITCODE -ne 0) { throw 'gh run list da main falhou' }
+    $candidato = @($runsMain | Where-Object { $_.headSha -eq $commitVersao -and $_.workflowName -eq 'SIG validation' }) | Select-Object -First 1
+    if ($candidato -and $candidato.status -eq 'completed') {
+        if ($candidato.conclusion -ne 'success') { throw "CI de push da main $($candidato.conclusion) em $commitVersao; pare (nao crie release)" }
+        $runMain = $candidato
+    } else {
+        Start-Sleep -Seconds 30
+    }
+}
+
+$estado.mainSha = $mainSha
+$estado.mainRunId = $runMain.databaseId
+$estado.mainRunUrl = $runMain.url
+$estado | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+"MAIN OK: $mainSha | PR $($prFinal.url) MERGED (fast-forward) | run main $($runMain.databaseId) success"
 ```
 
-- **Tag fixada no commit conferido:** o `--target "$commitVersao"` amarra a tag ao mesmo commit que teve PR, CI da `main` e teste no emulador verdes — nunca use o `HEAD` de outro checkout.
-- **O nome do asset é o nome do arquivo local**: subir `app-debug.apk` cria um asset `app-debug.apk` (errado). SEMPRE renomear para `sig.apk` antes.
-- Se a release ficar em draft (upload interrompido): `gh release edit YYYYMMDD_NNN --repo spigknot/SIG-Android --draft=false`.
-- **Histórico preservado (desde 2026-09-07)**: NUNCA deletar releases anteriores — cada `gh release create` adiciona uma release nova e a mais recente vira `Latest` automaticamente. Não usar `gh release delete` no fluxo normal (só em caso excepcional, ex.: vazamento de chave, com aprovação explícita).
+- **Só então avance a `main`**: depois do CI verde do PR e de reconferir que `origin/main` continua em `$baseMain` e é ancestral de `$commitVersao`, faça `git push origin "${commitVersao}:refs/heads/main"` (sem `--force`). `git push origin main` não é alternativa. Sem merge commit, sem squash, sem `gh pr merge`: o PR passa a `MERGED` por fast-forward (`mergeCommit.oid == $commitVersao`).
+- Espere o **CI de push da `main`** verde no mesmo `$commitVersao`. Se estiver vermelho ou pendente, não compile o build limpo nem crie release; pare e relate.
 
-- ⚠️ Não encadear `create`/`upload` com `&&` após um passo que pode falhar — a cadeia corta no primeiro erro. Separar os passos ou usar `;`.
+## 5. Worktree de build limpo em `$commitVersao`, conferência do APK e única cópia `sig.apk`
 
-## 7. Verificação final (antes de declarar pronto)
+A worktree de build limpo é **outra** worktree (`$build`), separada da preparação (`$prep`). Só é criada depois do CI verde da `main`, no commit exato `$commitVersao`. O APK do primeiro gate **não** é usado aqui nem sai da preparação. Desta worktree sai **uma única cópia** `sig.apk` (`$apkSig`, caminho absoluto), que será o mesmo arquivo no emulador, no GitHub e na cópia opcional para `O:\`.
 
-1. `gh release list --repo spigknot/SIG-Android` → versão nova no topo, marcada `Latest`, com as anteriores preservadas abaixo.
-2. `gh release view YYYYMMDD_NNN --repo spigknot/SIG-Android --json assets` → asset `sig.apk` presente.
-3. **SHA-256 do asset publicado == build local** (obrigatório):
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$rodada = $estado.rodada; $repo = $estado.repo; $prep = $estado.prep; $baseMain = $estado.baseMain
+$versao = $estado.versao; $commitVersao = $estado.commitVersao; $mainSha = $estado.mainSha
+if (-not $commitVersao -or $mainSha -ne $commitVersao) { throw 'estado sem main aprovada; conclua o §4 antes' }
 
-```bash
-python -c "
-import urllib.request, hashlib
-url = 'https://github.com/spigknot/SIG-Android/releases/download/YYYYMMDD_NNN/sig.apk'
-remote = hashlib.sha256(urllib.request.urlopen(url).read()).hexdigest()
-local = hashlib.sha256(open('app/build/outputs/apk/debug/app-debug.apk','rb').read()).hexdigest()
-print('asset :', remote); print('local :', local); print('OK' if remote == local else 'DIVERGE!')
-"
+$build = Join-Path $rodada 'build-limpo\arvore'
+$entrega = Join-Path $rodada 'entrega'
+$apkLimpo = Join-Path $build 'app\build\outputs\apk\debug\app-debug.apk'
+$apkSig = Join-Path $entrega 'sig.apk'
+if ($build -eq $prep) { throw 'a worktree de build limpo tem de ser outra, separada da preparacao' }
+if (Test-Path -LiteralPath $build) { throw "Worktree de build limpo ja existe: $build. Pare; nao reutilize nem apague." }
+if (Test-Path -LiteralPath $apkSig) { throw "sig.apk ja existe: $apkSig" }
+
+git -C $repo fetch origin main
+if ($LASTEXITCODE -ne 0) { throw 'git fetch origin main falhou' }
+if ((git -C $repo rev-parse origin/main).Trim() -ne $commitVersao) { throw 'origin/main nao esta mais no commit aprovado; pare' }
+git -C $repo worktree add --detach $build $commitVersao
+if ($LASTEXITCODE -ne 0) { throw 'git worktree add do build limpo falhou' }
+Copy-Item -LiteralPath (Join-Path $repo 'local.properties') -Destination (Join-Path $build 'local.properties') -Force
+if (-not (Select-String -LiteralPath (Join-Path $build 'local.properties') -Pattern '^sdk\.dir=' -Quiet)) { throw 'local.properties sem sdk.dir' }
+Set-Location -LiteralPath $build
+if ((git rev-parse HEAD).Trim() -ne $commitVersao) { throw 'build limpo nao esta no commitVersao' }
+if (@(git status --porcelain=v1).Count -ne 0) { throw 'build limpo sujo; pare' }
+
+& (Join-Path $build 'gradlew.bat') clean :app:assembleDebug --console=plain
+if ($LASTEXITCODE -ne 0) { throw "build limpo falhou rc=$LASTEXITCODE" }
+if (-not (Test-Path -LiteralPath $apkLimpo -PathType Leaf)) { throw "APK do build limpo ausente: $apkLimpo" }
+
+New-Item -ItemType Directory -Path $entrega -Force | Out-Null
+Copy-Item -LiteralPath $apkLimpo -Destination $apkSig
+$shaLimpo = (Get-FileHash -LiteralPath $apkLimpo -Algorithm SHA256).Hash.ToLower()
+$shaTestado = (Get-FileHash -LiteralPath $apkSig -Algorithm SHA256).Hash.ToLower()
+if ($shaTestado -ne $shaLimpo) { throw 'a copia sig.apk difere do APK do build limpo' }
+
+$estado.build = $build; $estado.entrega = $entrega; $estado.apkSig = $apkSig; $estado.shaTestado = $shaTestado
+$estado | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+"APK LIMPO OK: $apkSig | SHA-256 $shaTestado | $versao"
 ```
 
-4. `git status` limpo (push feito).
-5. O `APP_VERSION` do APK novo == a tag da release (senão o update checker se ofereceria a própria versão).
-6. **Oferta de atualização conferida no emulador (depois de publicar):** desinstale o app, instale do zero o APK antigo (release anterior), abra e confira a oferta com a versão nova (`AppUpdateChecker: release_check outcome=update_available`); depois faça `adb install -r` do APK novo, abra e confira que ele NÃO oferece atualização (`outcome=no_update_not_newer`). Detecte a oferta pelo texto (ex.: "Uma nova versão do SIG está disponível (YYYYMMDD_NNN)"), não pelo rótulo do botão; logcat sem crash/ANR nas duas fases.
+Agora confira o `$apkSig`: versão e pacote (aapt), certificado (apksigner), ausência de classes de teste e presença da versão nova no DEX, e o SHA-256 já registrado em `$shaTestado`.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$versao = $estado.versao; $apkSig = $estado.apkSig; $shaTestado = $estado.shaTestado
+$versionCode = [string]$estado.versionCode; $versionName = [string]$estado.versionName
+
+$aapt = 'C:\Users\Gustavo\AppData\Local\Android\Sdk\build-tools\36.0.0\aapt.exe'
+$apksigner = 'C:\Users\Gustavo\AppData\Local\Android\Sdk\build-tools\36.0.0\apksigner.bat'
+$certificadoEsperado = '19d6bd8f6c8aff54db060026d58011308bd3123c71603daf38dab65e90678b08'
+
+$badging = (& $aapt dump badging $apkSig | Out-String)
+if ($LASTEXITCODE -ne 0) { throw 'aapt dump badging falhou' }
+if ($badging -notmatch "package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'") { throw 'aapt: pacote/versao nao encontrados' }
+$pacoteApk = $Matches[1]
+if ($pacoteApk -ne 'br.gov.sp.pcsp.launcher') { throw "pacote do APK difere: $pacoteApk" }
+if ($Matches[2] -ne $versionCode -or $Matches[3] -ne $versionName) { throw "versionCode/versionName do APK diferem do bump: $($Matches[2]) / $($Matches[3])" }
+
+$certSaida = (& $apksigner verify --print-certs $apkSig 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 0) { throw 'apksigner verify falhou' }
+if ($certSaida -notmatch ([regex]::Escape($certificadoEsperado))) { throw 'certificado do APK difere do esperado' }
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::OpenRead($apkSig)
+try {
+    $dexEntries = @($zip.Entries | Where-Object { $_.FullName -match '^classes\d*\.dex$' })
+    if ($dexEntries.Count -lt 1) { throw 'APK sem classes*.dex' }
+    $textoDex = ''
+    foreach ($entrada in $dexEntries) {
+        $ms = New-Object System.IO.MemoryStream
+        $fluxo = $entrada.Open()
+        try { $fluxo.CopyTo($ms) } finally { $fluxo.Dispose() }
+        $textoDex += [System.Text.Encoding]::ASCII.GetString($ms.ToArray())
+    }
+} finally { $zip.Dispose() }
+foreach ($marca in @('Lorg/junit/', 'Landroidx/test/')) {
+    if ($textoDex.Contains($marca)) { throw "classe de teste no APK: $marca" }
+}
+if (-not $textoDex.Contains($versao)) { throw "APP_VERSION $versao ausente do DEX" }
+
+$shaAgora = (Get-FileHash -LiteralPath $apkSig -Algorithm SHA256).Hash.ToLower()
+if ($shaAgora -ne $shaTestado) { throw "sig.apk mudou desde a copia: $shaAgora <> $shaTestado" }
+"APK CONFERIDO: $pacoteApk $versionCode $versionName | certificado OK | sem classes de teste | SHA-256 $shaTestado"
+```
+
+- **`sig.apk` é uma cópia única**: crie só `$apkSig = ...\entrega\sig.apk` a partir de `$apkLimpo`. Não faça novas cópias para o emulador, GitHub ou `O:\` — os três usam `$apkSig`.
+- Se `aapt`/`apksigner` não existirem nesse caminho, use os do `build-tools` instalado pelo SDK (mesmo executável); não troque a versão conferida nem o certificado esperado.
+- Zero classes de teste: `Lorg/junit/` e `Landroidx/test/` ausentes do DEX, e a versão nova presente. Qualquer divergência: pare.
+
+### 5.1 Teste no emulador ANTES de publicar (upgrade por cima, preferência mantida)
+
+**Alvo explícito e virtual:** o teste só roda no emulador Android do PC escolhido para a rodada (ex.: AVD `Pixel_9`, serial `emulator-5554`, headless com `-no-snapshot -no-boot-anim -no-audio -no-window -gpu swiftshader_indirect`). Antes de qualquer comando de teste, **selecione o serial explicitamente** (`-s $serial` em todo `adb`) e **prove que é virtual** com `adb -s $serial shell getprop ro.kernel.qemu == 1`. Nunca use `adb` sem `-s`; nunca consulte um telefone (PJA110/CPH2747 etc.) para descobrir se é emulador. Se o alvo não for emulador confirmado, pare.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$rodada = $estado.rodada; $versao = $estado.versao; $commitVersao = $estado.commitVersao
+$apkSig = $estado.apkSig; $shaTestado = $estado.shaTestado; $mainSha = $estado.mainSha
+if ($mainSha -ne $commitVersao) { throw 'a main ainda nao foi aprovada no commit da versao' }
+if (-not (Test-Path -LiteralPath $apkSig -PathType Leaf)) { throw "sig.apk ausente: $apkSig" }
+if ((Get-FileHash -LiteralPath $apkSig -Algorithm SHA256).Hash.ToLower() -ne $shaTestado) { throw 'sig.apk mudou desde o build limpo; pare' }
+
+$adb = 'C:\adb\adb.exe'
+$serial = 'emulator-5554'                 # alvo explicito: SEMPRE -s $serial
+$pkg = 'br.gov.sp.pcsp.launcher'
+$apkAntigoDir = Join-Path $rodada 'apk-anterior'
+$apkAntigo = Join-Path $apkAntigoDir 'sig.apk'
+
+$ultimas = @(gh release list --repo spigknot/SIG-Android --limit 1 --json tagName,isLatest | ConvertFrom-Json)
+if ($LASTEXITCODE -ne 0 -or $ultimas.Count -ne 1 -or -not $ultimas[0].isLatest) { throw 'nao foi possivel ler a release atual (anterior)' }
+$versaoAnterior = $ultimas[0].tagName
+if ($versaoAnterior -eq $versao) { throw 'a versao nova ja e a Latest; pare e revise' }
+if (Test-Path -LiteralPath $apkAntigoDir) { throw "pasta do APK anterior ja existe: $apkAntigoDir" }
+New-Item -ItemType Directory -Path $apkAntigoDir -Force | Out-Null
+gh release download $versaoAnterior --repo spigknot/SIG-Android --pattern sig.apk --dir $apkAntigoDir
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $apkAntigo -PathType Leaf)) { throw 'download do APK anterior falhou' }
+
+# Prova de alvo virtual ANTES de qualquer comando de teste (todo adb com -s).
+$estadoAlvo = (& $adb -s $serial get-state | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $estadoAlvo -ne 'device') { throw "alvo $serial nao esta pronto (estado=$estadoAlvo). Pare." }
+$qemu = (& $adb -s $serial shell getprop ro.kernel.qemu | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $qemu -ne '1') { throw "alvo $serial nao e emulador confirmado (ro.kernel.qemu=$qemu). Pare." }
+
+$estado.serial = $serial
+$estado.versaoAnterior = $versaoAnterior
+$estado.apkAntigo = $apkAntigo
+$estado | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+"EMULADOR SELECIONADO E VIRTUAL: $serial (ro.kernel.qemu=1) | versao anterior: $versaoAnterior"
+```
+
+**Passo A — instalar o antigo do zero, abrir, alterar uma preferência e fechar:**
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$serial = $estado.serial; $adb = 'C:\adb\adb.exe'; $pkg = 'br.gov.sp.pcsp.launcher'; $apkAntigo = $estado.apkAntigo
+$estadoAlvo = (& $adb -s $serial get-state | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $estadoAlvo -ne 'device') { throw "alvo $serial nao esta pronto (estado=$estadoAlvo)" }
+$qemu = (& $adb -s $serial shell getprop ro.kernel.qemu | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $qemu -ne '1') { throw "alvo $serial nao e emulador confirmado (ro.kernel.qemu=$qemu)" }
+
+& $adb -s $serial uninstall $pkg | Out-Null
+& $adb -s $serial install $apkAntigo
+if ($LASTEXITCODE -ne 0) { throw 'instalacao do APK antigo falhou' }
+& $adb -s $serial logcat -c
+& $adb -s $serial shell monkey -p $pkg -c android.intent.category.LAUNCHER 1 | Out-Null
+'AGORA (MANUAL, ainda com o APK ANTIGO): abra o app, confira a versao antiga; mude UMA preferencia visivel (ex.: Modelos locais -> CPU -> Threads: 1 -> + -> 2); feche o app.'
+```
+
+- No app antigo aberto: confira a versão antiga na tela, abra **Configurações** e altere uma preferência visível pela UI (ex.: cartão do modelo local → `Threads: 1` → `+` → `Threads: 2`, que grava `stt.qualcomm.cpu.threads=2`). Feche o app (`am force-stop` ou botão). Anote qual preferência foi alterada.
+
+**Passo B — subir o APK novo por cima com `install -r` (mantendo dados/preferências) e conferir:**
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$versao = $estado.versao; $apkSig = $estado.apkSig; $shaTestado = $estado.shaTestado
+$versionCode = [string]$estado.versionCode; $versionName = [string]$estado.versionName
+$serial = $estado.serial; $adb = 'C:\adb\adb.exe'; $pkg = 'br.gov.sp.pcsp.launcher'
+
+$estadoAlvo = (& $adb -s $serial get-state | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $estadoAlvo -ne 'device') { throw "alvo $serial nao esta pronto (estado=$estadoAlvo)" }
+$qemu = (& $adb -s $serial shell getprop ro.kernel.qemu | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $qemu -ne '1') { throw "alvo $serial nao e emulador confirmado (ro.kernel.qemu=$qemu)" }
+if ((Get-FileHash -LiteralPath $apkSig -Algorithm SHA256).Hash.ToLower() -ne $shaTestado) { throw 'sig.apk mudou desde o build limpo; pare' }
+
+& $adb -s $serial install -r $apkSig
+if ($LASTEXITCODE -ne 0) { throw 'install -r do APK novo falhou' }
+$pacoteDump = (& $adb -s $serial shell dumpsys package $pkg | Out-String)
+if ($LASTEXITCODE -ne 0) { throw 'dumpsys package falhou' }
+if ($pacoteDump -notmatch 'versionCode=(\d+)' -or $Matches[1] -ne $versionCode) { throw "versionCode instalado difere do esperado $versionCode" }
+if ($pacoteDump -notmatch 'versionName=([^\s]+)' -or $Matches[1] -ne $versionName) { throw "versionName instalado difere do esperado $versionName" }
+& $adb -s $serial shell monkey -p $pkg -c android.intent.category.LAUNCHER 1 | Out-Null
+'AGORA (MANUAL, com o APK NOVO): confira na tela a versao nova; a preferencia alterada continua; abra Configuracoes, Modelos locais, Ocorrencia e Transcricao; depois rode a checagem de logcat.'
+```
+
+- Confira na tela a versão nova (`$versao`) e em `dumpsys package` `versionCode=$versionCode` e `versionName=$versionName`.
+- Confira que a preferência alterada no antigo continua (ex.: `Threads: 2` em Modelos locais, ou o valor lido no `model_api_settings.xml`).
+- Abra Configurações, Modelos locais, Ocorrência e Transcrição. Depois de abrir, rode a checagem de logcat:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$serial = $estado.serial; $adb = 'C:\adb\adb.exe'
+$logcat = (& $adb -s $serial logcat -d | Out-String)
+if ($LASTEXITCODE -ne 0) { throw 'logcat falhou' }
+if ($logcat -match 'FATAL EXCEPTION|ANR in br\.gov\.sp\.pcsp\.launcher|Force finishing activity|Process: br\.gov\.sp\.pcsp\.launcher|has died') { throw 'logcat registrou crash/ANR do app; pare' }
+'LOGCAT SEM CRASH/ANR do app nas duas fases'
+```
+
+Não publique nada antes de este teste passar. Se algo falhar, pare: a release não sai.
+
+## 6. Release no GitHub (asset `sig.apk`) — só depois da autorização e das pré-condições
+
+### 6.1 Pré-condições (autorização explícita, tag inexistente, `main` ainda no SHA aprovado, hash ainda igual ao testado)
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$rodada = $estado.rodada; $repo = $estado.repo; $versao = $estado.versao; $commitVersao = $estado.commitVersao
+$mainSha = $estado.mainSha; $apkSig = $estado.apkSig; $shaTestado = $estado.shaTestado; $notas = $estado.notas
+
+# 1) Autorizacao explicita para publicar ESTA versao (informada pelo dono; nao presuma).
+$autorizacao = 'PREENCHER-AUTORIZACAO-EXPLICITA'     # informe: AUTORIZADO-AAAAMMDD_NNN
+if ($autorizacao -ne "AUTORIZADO-$versao") { throw "sem autorizacao explicita para publicar $versao; pare" }
+
+# 2) Tag ainda inexistente.
+$tag = @(git ls-remote --tags origin "refs/tags/$versao")
+if ($LASTEXITCODE -ne 0) { throw 'git ls-remote das tags falhou' }
+if ($tag.Count -gt 0) { throw "tag $versao ja existe; pare (nunca mova nem apague tag)" }
+
+# 3) main ainda no SHA aprovado.
+git -C $repo fetch origin main
+if ($LASTEXITCODE -ne 0) { throw 'git fetch origin main falhou' }
+$mainAgora = (git -C $repo rev-parse origin/main).Trim()
+if ($mainAgora -ne $commitVersao -or $mainAgora -ne $mainSha) { throw "origin/main mudou: $mainAgora (aprovado: $commitVersao)" }
+
+# 4) Hash do arquivo ainda igual ao testado no emulador.
+if (-not (Test-Path -LiteralPath $apkSig -PathType Leaf)) { throw "sig.apk ausente: $apkSig" }
+$shaAgora = (Get-FileHash -LiteralPath $apkSig -Algorithm SHA256).Hash.ToLower()
+if ($shaAgora -ne $shaTestado) { throw "sig.apk mudou desde o teste: $shaAgora <> $shaTestado" }
+if (-not (Test-Path -LiteralPath $notas -PathType Leaf)) { throw "notas da versao ausentes: $notas" }
+
+# 5) Historico que tem de continuar existindo depois.
+$listaAntes = @(gh release list --repo spigknot/SIG-Android --limit 100 --json tagName,isLatest | ConvertFrom-Json)
+if ($LASTEXITCODE -ne 0) { throw 'gh release list antes falhou' }
+$tagsAntes = @($listaAntes | ForEach-Object { $_.tagName })
+$versaoAnteriorAntes = @($listaAntes | Where-Object { $_.isLatest } | Select-Object -First 1).tagName
+if (-not $versaoAnteriorAntes) { throw 'nao foi possivel identificar a release atual (isLatest)' }
+
+$estado.tagsAntes = $tagsAntes
+$estado.autorizacao = $autorizacao
+$estado | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+"AUTORIZADO a publicar ${versao}: tag inexistente, main=$mainAgora, sha=$shaAgora, latest=$versaoAnteriorAntes"
+```
+
+### 6.2 Criar a release (tag no `$commitVersao`, único asset `sig.apk`)
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$repo = $estado.repo; $versao = $estado.versao; $commitVersao = $estado.commitVersao; $apkSig = $estado.apkSig; $shaTestado = $estado.shaTestado; $notas = $estado.notas
+
+# Revalidacao imediata antes do create: autorizacao, tag ainda ausente, main ainda no SHA aprovado, hash do arquivo.
+if ($estado.autorizacao -ne "AUTORIZADO-$versao") { throw 'pre-condicoes do §6.1 nao cumpridas (autorizacao)' }
+$tagAgora = @(git ls-remote --tags origin "refs/tags/$versao")
+if ($LASTEXITCODE -ne 0) { throw 'git ls-remote das tags falhou' }
+if ($tagAgora.Count -gt 0) { throw "tag $versao apareceu antes do create; pare" }
+git -C $repo fetch origin main
+if ($LASTEXITCODE -ne 0) { throw 'git fetch origin main falhou' }
+if ((git -C $repo rev-parse origin/main).Trim() -ne $commitVersao) { throw 'origin/main mudou antes do create; pare' }
+if ((Get-FileHash -LiteralPath $apkSig -Algorithm SHA256).Hash.ToLower() -ne $shaTestado) { throw 'sig.apk mudou antes do create; pare' }
+if (-not (Test-Path -LiteralPath $notas -PathType Leaf)) { throw "notas ausentes: $notas" }
+
+gh release create $versao $apkSig --repo spigknot/SIG-Android --title "SIG Android $versao" --notes-file $notas --target $commitVersao
+if ($LASTEXITCODE -ne 0) { throw 'gh release create falhou; registre o estado e pare (nao publique rascunho as cegas)' }
+"RELEASE CRIADA: $versao — rode a conferencia do §6.3 antes de anunciar"
+```
+
+- `--target $commitVersao` amarra a tag ao mesmo commit que teve PR, CI da `main` e teste no emulador verdes — nunca use o `HEAD` de outro checkout.
+- **O nome do asset é o nome do arquivo local**: por isso o upload é `$apkSig` (`sig.apk`), a única cópia do build limpo. Subir `app-debug.apk` criaria um asset com nome errado.
+- **Rascunho/upload interrompido não se publica às cegas:** se `gh release create` falhar ou a release ficar em draft, **pare e registre o estado exato** (não rode `gh release edit --draft=false` automaticamente nem apague a release). Confira depois, com o dono, o estado da tag/asset antes de qualquer decisão; o fluxo normal não continua sozinho a partir de um rascunho.
+- **Histórico preservado (desde 2026-09-07)**: NUNCA deletar releases anteriores nem mover/apagar tags — cada `gh release create` adiciona uma release nova e a mais recente vira `Latest` automaticamente. Não usar `gh release delete` no fluxo normal (só em caso excepcional, ex.: vazamento de chave, com aprovação explícita).
+
+### 6.3 Conferência obrigatória depois de publicar: tag, versão mais recente, histórico, asset único e download reconferido
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$rodada = $estado.rodada; $versao = $estado.versao; $commitVersao = $estado.commitVersao
+$shaTestado = $estado.shaTestado; $tagsAntes = @($estado.tagsAntes)
+$verificacaoDir = Join-Path $rodada 'verificacao-download'
+$baixado = Join-Path $verificacaoDir 'sig.apk'
+
+$release = (gh release view $versao --repo spigknot/SIG-Android --json tagName,name,isDraft,isPrerelease,publishedAt,targetCommitish,url,assets) | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0) { throw 'gh release view falhou' }
+if ($release.tagName -ne $versao -or $release.isDraft -or $release.isPrerelease) { throw 'release nao esta publicada como final' }
+$assets = @($release.assets)
+if ($assets.Count -ne 1 -or $assets[0].name -ne 'sig.apk') { throw "a release tem de ter o unico asset sig.apk; achei: $(($assets | ForEach-Object { $_.name }) -join ', ')" }
+
+$lista = @(gh release list --repo spigknot/SIG-Android --limit 100 --json tagName,isLatest,isDraft,isPrerelease | ConvertFrom-Json)
+if ($LASTEXITCODE -ne 0) { throw 'gh release list falhou' }
+$latest = @($lista | Where-Object { $_.isLatest })
+if ($latest.Count -ne 1 -or $latest[0].tagName -ne $versao -or $latest[0].isDraft -or $latest[0].isPrerelease) { throw 'a nova versao nao e a Latest publicada' }
+$tagsDepois = @($lista | ForEach-Object { $_.tagName })
+$sumiram = @($tagsAntes | Where-Object { $tagsDepois -notcontains $_ })
+if ($sumiram.Count -gt 0) { throw "releases anteriores sumiram: $($sumiram -join ', ')" }
+if ($tagsDepois.Count -ne ($tagsAntes.Count + 1)) { throw "historico inesperado: antes $($tagsAntes.Count), depois $($tagsDepois.Count)" }
+
+$refsMain = @(git ls-remote origin refs/heads/main)
+if ($LASTEXITCODE -ne 0 -or $refsMain.Count -ne 1) { throw 'git ls-remote da main falhou' }
+$mainRemoto = ($refsMain[0] -split '\s+')[0]
+if ($mainRemoto -ne $commitVersao) { throw "main remota $mainRemoto difere de $commitVersao" }
+
+$refsTag = @(git ls-remote origin "refs/tags/$versao" "refs/tags/$versao^{}")
+if ($LASTEXITCODE -ne 0) { throw 'git ls-remote da tag falhou' }
+if ($refsTag.Count -lt 1) { throw "tag $versao nao esta no remoto" }
+$tagLinha = @($refsTag | Where-Object { $_ -match '\^\{\}$' }) | Select-Object -First 1
+if (-not $tagLinha) { $tagLinha = @($refsTag)[0] }
+$tagSha = ($tagLinha -split '\s+')[0]
+if ($tagSha -ne $commitVersao) { throw "tag $versao aponta para $tagSha (esperado $commitVersao)" }
+
+if (Test-Path -LiteralPath $baixado) { throw "download de verificacao ja existe: $baixado; use destino novo" }
+New-Item -ItemType Directory -Path $verificacaoDir -Force | Out-Null
+gh release download $versao --repo spigknot/SIG-Android --pattern sig.apk --dir $verificacaoDir
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $baixado -PathType Leaf)) { throw 'download de verificacao falhou' }
+$shaBaixado = (Get-FileHash -LiteralPath $baixado -Algorithm SHA256).Hash.ToLower()
+if ($shaBaixado -ne $shaTestado) { throw "SHA-256 DIVERGENTE: baixado=$shaBaixado testado=$shaTestado. Pare; nao anuncie." }
+
+$estado.shaBaixado = $shaBaixado
+$estado.releaseUrl = $release.url
+$estado | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+"RELEASE VERIFICADA: $($release.url) | asset unico sig.apk | baixado=$shaBaixado = testado (OK)"
+```
+
+- Não depende do diretório corrente: todos os caminhos do bloco são absolutos (`$rodada`/`$estadoArquivo` em `$estado`, `$verificacaoDir`, `$baixado`). O download é feito **em destino separado** (`verificacao-download\sig.apk`), nunca sobre o arquivo testado.
+- **Digest divergente interrompe com erro** (`throw`, processo com código de saída ≠ 0); não basta imprimir `DIVERGE!`. Confira também `git ls-remote` (main e tag no mesmo `$commitVersao`), `isLatest=true` **em `gh release list`** (o `gh release view --json` não aceita `isLatest`), histórico (`$tagsAntes` + a nova) e o único asset `sig.apk`.
+
+### 6.4 Cópia opcional para `O:\sig.apk` — somente depois da publicação verificada
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$apkSig = $estado.apkSig; $shaTestado = $estado.shaTestado; $versao = $estado.versao
+if (-not $estado.shaBaixado -or $estado.shaBaixado -ne $shaTestado) { throw 'publicacao ainda nao verificada (§6.3); nao copie para O:' }
+
+$copiou = $false
+if (Test-Path -LiteralPath 'O:\') {
+    try {
+        Copy-Item -LiteralPath $apkSig -Destination 'O:\sig.apk' -Force -ErrorAction Stop
+        $copiou = $true
+    } catch {
+        "O:\ falhou na copia (opcional; registre, nao invalida a publicacao GitHub verificada): $($_.Exception.Message)"
+    }
+} else {
+    'O:\ indisponivel (copia opcional; registre, nao invalida a publicacao GitHub verificada).'
+}
+if ($copiou) {
+    $shaO = (Get-FileHash -LiteralPath 'O:\sig.apk' -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower()
+    if ($shaO -ne $shaTestado) { throw "O:\sig.apk divergente do arquivo testado: $shaO" }
+    "O:\sig.apk OK: $shaO (mesmo arquivo testado e publicado)"
+}
+```
+
+- O `O:\sig.apk` é opcional e **depois** da release verificada; usa `$apkSig`, o mesmo arquivo. Unidade desmontada ou falha de cópia → registre na entrega sem invalidar a publicação já verificada. Se a cópia ocorrer e o hash divergir, pare e relate.
+
+## 7. Verificação final e oferta de atualização no emulador (depois de publicar)
+
+1. `gh release list --repo spigknot/SIG-Android --limit 5 --json tagName,isLatest,isDraft,isPrerelease` → versão nova no topo, `isLatest=true`, as anteriores preservadas abaixo.
+2. `gh release view $versao --repo spigknot/SIG-Android --json assets` → único asset `sig.apk`; `shaBaixado == $shaTestado` (feito no §6.3).
+3. `git ls-remote origin refs/heads/main refs/tags/$versao` → mesmo SHA (`$commitVersao`) para a `main`, a tag e o commit aprovado; o `APP_VERSION` do APK novo == a tag.
+4. `git status` limpo no build limpo; o worktree de preparação continua no `$commitVersao`.
+5. **Oferta de atualização conferida no emulador (depois de publicar) — antes/depois:** com o **antigo do zero** (pacote desinstalado antes) o app oferece a versão nova ao abrir; com o **novo instalado por `install -r`** (não pelo botão da oferta) ele NÃO oferece atualização depois de alguns segundos. Detecte a oferta **pelo texto** (ex.: `Uma nova versão do SIG está disponível (<versão>)`), não pelo rótulo do botão; a oferta é só um aviso — **não clique em ATUALIZAR nem confunda oferta com instalação pelo botão**. Use `AGORA NÃO`/voltar e feche o app. Logcat esperado: `AppUpdateChecker: release_check outcome=update_available` na fase antiga e `outcome=no_update_not_newer` na fase nova, sem crash/ANR nas duas fases.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$rodada = $estado.rodada; $versao = $estado.versao; $apkSig = $estado.apkSig; $shaTestado = $estado.shaTestado
+$serial = $estado.serial; $adb = 'C:\adb\adb.exe'; $pkg = 'br.gov.sp.pcsp.launcher'
+$apkAntigo = Join-Path (Join-Path $rodada 'apk-anterior') 'sig.apk'
+
+# Revalidar o alvo virtual antes de qualquer comando de teste (SEMPRE -s $serial).
+$estadoAlvo = (& $adb -s $serial get-state | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $estadoAlvo -ne 'device') { throw "alvo $serial nao esta pronto (estado=$estadoAlvo)" }
+$qemu = (& $adb -s $serial shell getprop ro.kernel.qemu | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $qemu -ne '1') { throw "alvo $serial nao e emulador confirmado (ro.kernel.qemu=$qemu)" }
+if ((Get-FileHash -LiteralPath $apkSig -Algorithm SHA256).Hash.ToLower() -ne $shaTestado) { throw 'sig.apk mudou apos a publicacao' }
+
+# (A) Antes: o antigo instalado do zero deve oferecer a versao nova.
+& $adb -s $serial uninstall $pkg | Out-Null
+& $adb -s $serial install $apkAntigo
+if ($LASTEXITCODE -ne 0) { throw 'instalacao do APK antigo falhou' }
+& $adb -s $serial logcat -c
+& $adb -s $serial shell monkey -p $pkg -c android.intent.category.LAUNCHER 1 | Out-Null
+'AGORA (MANUAL): aguarde a tela abrir e confira a OFERTA pelo TEXTO: "Uma nova versao do SIG esta disponivel (' + $versao + ')". NAO clique em ATUALIZAR: a oferta nao e instalacao pelo botao. Use AGORA NAO / voltar e feche o app.'
+```
+
+Feche o app antigo (sem instalar pelo botão). Instale o novo **por cima**, com `install -r`, usando o mesmo `$apkSig`, e confira que não há oferta:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$versao = $estado.versao; $apkSig = $estado.apkSig; $shaTestado = $estado.shaTestado
+$serial = $estado.serial; $adb = 'C:\adb\adb.exe'; $pkg = 'br.gov.sp.pcsp.launcher'
+$versionCode = [string]$estado.versionCode; $versionName = [string]$estado.versionName
+
+$estadoAlvo = (& $adb -s $serial get-state | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $estadoAlvo -ne 'device') { throw "alvo $serial nao esta pronto (estado=$estadoAlvo)" }
+$qemu = (& $adb -s $serial shell getprop ro.kernel.qemu | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $qemu -ne '1') { throw "alvo $serial nao e emulador confirmado (ro.kernel.qemu=$qemu)" }
+if ((Get-FileHash -LiteralPath $apkSig -Algorithm SHA256).Hash.ToLower() -ne $shaTestado) { throw 'sig.apk mudou apos a publicacao' }
+
+& $adb -s $serial install -r $apkSig
+if ($LASTEXITCODE -ne 0) { throw 'install -r do APK novo falhou' }
+$pacoteDump = (& $adb -s $serial shell dumpsys package $pkg | Out-String)
+if ($pacoteDump -notmatch 'versionCode=(\d+)' -or $Matches[1] -ne $versionCode) { throw "versionCode instalado difere do esperado $versionCode" }
+if ($pacoteDump -notmatch 'versionName=([^\s]+)' -or $Matches[1] -ne $versionName) { throw "versionName instalado difere do esperado $versionName" }
+& $adb -s $serial shell monkey -p $pkg -c android.intent.category.LAUNCHER 1 | Out-Null
+Start-Sleep -Seconds 12
+$logcat = (& $adb -s $serial logcat -d | Out-String)
+if ($LASTEXITCODE -ne 0) { throw 'logcat falhou' }
+if ($logcat -notmatch 'release_check outcome=update_available') { throw 'logcat sem update_available na fase antiga' }
+if ($logcat -notmatch 'release_check outcome=no_update_not_newer') { throw 'logcat sem no_update_not_newer na fase nova' }
+if ($logcat -match 'FATAL EXCEPTION|ANR in br\.gov\.sp\.pcsp\.launcher|Force finishing activity|Process: br\.gov\.sp\.pcsp\.launcher|has died') { throw 'logcat registrou crash/ANR do app' }
+'OFERTA CONFERIDA: antigo oferece a nova; novo (install -r) nao oferece; sem crash/ANR'
+```
+
+- Complemente com a tela: após abrir o novo, aguarde ~12 s e confirme que nenhum nó/texto de oferta (`Uma nova versão do SIG está disponível`) aparece na tela; na fase antiga, confirme que ele aparece. Nada de clicar em `ATUALIZAR` — o teste não instala pelo botão.
 
 ## 8. Entrega (relatório final obrigatório)
 
 Ao concluir, reportar APENAS valores reais das saídas dos comandos:
 
-1. A versão publicada (`YYYYMMDD_NNN`).
-2. O resultado do build (`BUILD SUCCESSFUL` + testes/lint OK).
-3. O link da release do GitHub.
-4. O hash do commit (`git rev-parse HEAD`).
-5. O SHA-256 do asset vs local (`OK` ou `DIVERGE!`).
-6. Se o APK foi copiado para O:\ ou se foi ignorado (falha da unidade).
+1. A versão publicada (`YYYYMMDD_NNN`) e o commit `$commitVersao`.
+2. O resultado do gate na preparação (`BUILD SUCCESSFUL` + testes/lint OK) e do build limpo (`BUILD SUCCESSFUL`).
+3. O link da release do GitHub e o número/link do PR.
+4. O CI do PR e o CI de push da `main` (run/SHA/conclusion) no mesmo `$commitVersao`.
+5. O SHA-256 do arquivo testado vs o baixado de novo (`OK`; qualquer divergência é erro, não `DIVERGE!`).
+6. Se o APK foi copiado para `O:\sig.apk` ou se a cópia foi registrada como não feita (unidade indisponível/falha).
+7. O resultado do teste de atualização por cima (versão nova na tela/dumpsys, preferência mantida, telas abrindo, logcat sem crash) e do teste de oferta (antigo oferece; novo não oferece; sem instalar pelo botão).
 
 Se QUALQUER etapa falhar: PARE imediatamente e reporte o erro exato (mensagem + o comando que falhou), sem tentar contornar por conta própria fora deste documento.
 
 ## 9. Manutenção do documento (obrigatório)
 
-Ao terminar, revise este `UPDATE.md`: se QUALQUER passo divergir do que foi
-documentado, ou se você encontrou um pitfall novo (erro, atalho, detalhe de
-ambiente), ATUALIZE este documento para refletir a realidade e inclua o
-pitfall na tabela de resolução — no mesmo commit da versão. Este documento é
-a fonte da verdade e deve evoluir com a prática.
+Ao terminar, revise este `UPDATE.md`: se QUALQUER passo divergir do que foi documentado, ou se você encontrou um pitfall novo (erro, atalho, detalhe de ambiente), ATUALIZE este documento para refletir a realidade e inclua o pitfall na tabela de resolução — no mesmo commit da versão (ou em commit de documentação aprovado). Este documento é a fonte da verdade e deve evoluir com a prática.
 
 ---
 
 ## Pitfalls e resolução (já vividos — não repetir)
+
+> As linhas marcadas **HISTÓRICO** registram práticas antigas; **não** fazem parte do fluxo atual. No fluxo atual, trabalho alheio ou sujeira na worktree de preparação = **parar e relatar**; nunca restaurar, mover ou esconder WIP como etapa do lançamento.
 
 | Sintoma | Causa | Resolução |
 |---|---|---|
@@ -245,52 +852,56 @@ a fonte da verdade e deve evoluir com a prática.
 | Build nativo falha no embed_kernel.py com UnicodeDecodeError/charmap/cp1252 | Python no Windows usou a codificação local para kernels UTF-8 | Abrir entrada e saída explicitamente com encoding="utf-8" no gerador; saída newline="\n". Repetir build NORMAL e gates antes da publicação; não remover kernels nem mudar a pausa OpenCL para contornar o erro. |
 | `'return' is prohibited here` no Kotlin | `return` não-local dentro de lambda de `use { }` | usar `return@use` (retorno local ao lambda) |
 | `Thread { }` não executa | faltou o `.start()` (build passa, bloco nunca roda) | `Thread { ... }.start()` sempre |
-| Asset na release com nome errado (`app-debug.apk`) | `gh release upload` usa o NOME DO ARQUIVO LOCAL | renomear para `sig.apk` antes do upload |
-| APK da release "antigo" (usuário baixou versão velha) | upload substituiu? não — criou asset novo; ou subiu build velho | verificar SEMPRE o SHA-256 do asset vs build local (seção 7.3) |
-| Passo com `&&` não executa o seguinte | cadeia corta no primeiro erro | separar passos ou usar `;` |
-| Build "passou" mas commit saiu quebrado | pipeline `... | grep | head` engole o exit code | checar `BUILD SUCCESSFUL` na saída ANTES do cp/commit (seção 3) |
-| App se oferece a própria versão como atualização | `APP_VERSION` do `AppUpdateChecker.kt` não foi bumpado | bump nos 3 lugares (seção 2) |
+| Asset na release com nome errado (`app-debug.apk`) | `gh release upload` usa o NOME DO ARQUIVO LOCAL | subir sempre `$apkSig` (`sig.apk`), a única cópia do build limpo (§5) |
+| APK da release "antigo" (usuário baixou versão velha) | upload substituiu? não — criou asset novo; ou subiu build velho | conferir SEMPRE o SHA-256 do asset baixado de novo vs `$shaTestado` (§6.3); divergência = `throw` |
+| APK publicado não é o testado (ou veio do primeiro gate) | usou o `app-debug.apk` da preparação, outra cópia renomeada ou arquivo de outro diretório | somente `$apkSig`, único, criado do build limpo (§5); emulador, GitHub e O:\ usam o MESMO `$apkSig`; hash reconferido antes de publicar (§6.1) |
+| Release criada sem autorização, com tag já existente ou com `main` fora do SHA aprovado | pulou as pré-condições | §6.1 exige `$autorizacao` explícita, tag inexistente, `main == $commitVersao == $mainSha` e hash igual ao testado; falhou = pare |
+| Release em rascunho após upload interrompido | fluxo antigo mandava `gh release edit --draft=false` às cegas | **não publique às cegas**: registre o estado exato e pare (§6.2); não apague a release; só o dono decide o próximo passo conferindo tag/assets |
+| Passo seguinte não executava em exemplos antigos com `&&`/`;` | cadeia larga cortava ou ignorava o erro | histórico (exemplos bash); o fluxo atual é PowerShell 7 com `if ($LASTEXITCODE -ne 0) { throw ... }` depois de cada executável crítico |
+| Build "passou" mas commit saiu quebrado | pipeline `... | grep | head` engole o exit code | checar `BUILD SUCCESSFUL` e `$LASTEXITCODE` na saída ANTES de cp/commit (o bloco §3 já lança `throw`) |
+| App se oferece a própria versão como atualização | `APP_VERSION` do `AppUpdateChecker.kt` não foi bumpado | bump nos 3 lugares (§2) |
 | Ferramentas ffmpeg falham no aparelho | pacote nativo ausente/corrompido; ou `smart-exception-java` removido do build.gradle (NoClassDefFoundError em runtime, build passa) | manter `com.arthenica:smart-exception-java:0.2.1`; ver logcat `SigNative`; o download nativo vem do R2 na 1ª exec |
 | `AccessDenied` no bucket R2 `sig-android` | credencial de outro projeto ou escopo incorreto | usar a chave dedicada ao bucket `sig-android`; as credenciais do SIG Windows e do SIG Android são diferentes |
 | Upload aparece no bucket errado | configuração compartilhada trouxe `bucket`/`public_base` de outro projeto | usar somente as credenciais S3 e forçar `bucket = sig-android` e a URL `pub-6476622beda24c82875cb84f11f660ea.r2.dev` |
 | `RequestTimeTooSkewed` no R2 | relógio do Windows dessincronizado (w32time parado; >15 min de diferença) | `powershell -c "Start-Service w32time; w32tm /resync"` (elevação); conferir `date -u` vs `curl -sI https://api.cloudflare.com \| grep -i ^date:` |
 | ZIPs de dependências locais ausentes ou com SHA diferente | a release é somente do APK, ou há reconstruções locais; os ZIPs nativos são versionados separadamente | em release somente do APK, reutilizar os ZIPs já publicados no R2; se o pacote nativo mudou, gerar e aceitar os arquivos que batem com `NativeDependencyManager.kt` antes de publicar |
-| `O:\` desmontada no cp | unidade de rede indisponível | ignorar (destino menos importante); seguir com commit/GitHub |
-| `ls -la /o/sig.apk` mostra tamanho MENOR que o local (ex.: 8.020.385 × local igual, ou valor velho) e dá susto | cache de diretório do SMB — o `ls` pode ler tamanho desatualizado mesmo com a cópia íntegra | conferir SEMPRE por conteúdo: `md5sum /o/sig.apk` vs `md5sum` do APK local (iguais = cópia certa); nunca julgar pela coluna de tamanho |
-| `git add -A` puxa logs/byproducts da raiz (`*.log`, `.args`, dumps) | sessões deixam artefatos untracked na raiz | `git add -u` + arquivos novos do WIP nominalmente; conferir `git status` antes |
+| `O:\` desmontada durante a cópia | unidade de rede indisponível | registrar como cópia opcional não feita; a publicação GitHub verificada continua válida (§6.4). Não falha a release |
+| `ls -la /o/sig.apk` mostra tamanho MENOR que o local (ex.: 8.020.385 × local igual, ou valor velho) e dá susto | cache de diretório do SMB — o `ls` pode ler tamanho desatualizado mesmo com a cópia íntegra | conferir SEMPRE por conteúdo: SHA-256 (`Get-FileHash`) do arquivo em `O:\sig.apk` contra `$shaTestado` (§6.4); nunca julgar pela coluna de tamanho |
+| `git add -A` puxa logs/byproducts da raiz (`*.log`, `.args`, dumps) | sessões deixam artefatos untracked na raiz | `git add` nominal dos dois arquivos do bump (§4.1); conferir `git status` antes |
 | Build falha com `Gradle build daemon has been stopped ... garbage collector is thrashing` | daemon reaproveitado estourou o heap (512 MiB) em builds seguidos; falha de ambiente, não de código | `./gradlew --stop` e rodar o mesmo gate de novo; só vale como retry se o gate já passou verde antes |
 | Gate interrompido com `Gradle build daemon has been stopped: stop command received`, inclusive com `--no-daemon` | uma ordem de parada alcançou o daemon de uso único no registro compartilhado; `--no-daemon` sozinho ainda pode criar uma JVM auxiliar | após autorização para retomar, usar `GRADLE_USER_HOME` privado no scratch, tanto no gate quanto no commit/hook, e `GRADLE_OPTS=-Dorg.gradle.daemon=false`; repetir os três gates com `--no-daemon`. Para reutilizar downloads no Windows, junctions somente de `caches` e `wrapper` para o cache existente; NUNCA compartilhar a pasta `daemon` nem copiar credenciais/configuração de usuário. Não parar processos de outras sessões, não usar resultados parciais; exigir exit 0 e `BUILD SUCCESSFUL` |
 | `SmartInsertNativeTest` falha com `invalid block size: 1` no FLAC usando FFmpeg 9.0.1 do PATH do Hermes | o executável host injetado tem comportamento diferente do FFmpeg 8.0.1 já distribuído no SIG Windows; a mesma invocação/fixtures falha no 9.0.1 e passa no 8.0.1 | conferir `ffmpeg -version` e `ffprobe -version`, registrar a comparação sem alterar o app, e usar `D:/Projetos/SIG Windows/dist` no início do PATH tanto no gate quanto no processo de commit/hook. Reexecutar TODOS os testes/lint/assemble; não desativar testes nem ocultar a falha. Isso fixa apenas o ambiente de teste host, não troca os binários Android/nativos publicados |
 | `D:/Projetos/SIG Windows/dist` no PATH não faz o `ffmpeg` NATIVO resolver 8.0.1 | o MSYS quebra a entrada na conversão para processos nativos (`D:/` vira `D` + resto; `cmd /c "echo %PATH%"` mostra o lixo) | copiar `ffmpeg.exe`+`ffprobe.exe` 8.0.1 para dir SEM espaços e prefixar em forma POSIX (`export PATH=/c/.../ff801:$PATH`); conferir com `cmd /c "ffmpeg -version"` (8.0.1) antes do gate; usar o mesmo PATH no commit/hook |
-| Commit bloqueado: "commit bloqueado: N arquivo(s) tracked fora do índice" | pre-commit do harness (`check-staged-snapshot.ps1`) exige working tree == índice para inputs de build; trabalho legítimo fora do índice (ex.: Granite WIP não commitado) dispara o bloqueio | `git add` apenas os arquivos da versão e tirar o arquivo alheio do caminho com **backup + `git restore -- <arquivo>` + commit + `cp` de volta** (conferir `git hash-object` antes/depois). NUNCA `--no-verify` (pula o gate) e NUNCA `git stash push` com pathspec vazio — ele engole a árvore inteira |
-| `git stash push -- <path>` levou TODA a árvore (e o commit morreu por timeout) | pathspec vazio/errado no stash não limita o escopo; timeout de shell mata o hook no meio e deixa stash + índice sujos | recuperar com `git show 'stash@{0}:<arquivo>'` conferindo o hash contra o backup, `cp` de volta, `git restore --staged <arquivo>` e `git stash drop`; daí em diante usar o fluxo backup + `git restore` (acima) |
-| `cp /o/sig.apk` falha com "No such file or directory" (release 20261005_001) | O: = SMB do celular (`\\100.108.27.64\Celular`) caiu — o tailnet/adaptador desmonta a unidade sem aviso (pitfall #57) | IGNORAR (UPDATE.md §4 — destino menos importante); seguir com commit/GitHub. O APK local em `app/build/outputs/apk/debug/sig.apk` é a fonte. `ls /o/` ANTES do `cp` para conferir montagem |
-| `assembleDebug` "UP-TO-DATE" após commit que só mudou docs/relatório | o APK já reflete o código (build anterior ao commit de doc-only) — Gradle não reempacota sem mudança de fonte | Se precisar provar que o APK == HEAD, fazer `./gradlew clean :app:assembleDebug` (rebuild completo, ~1min); o APK de saída tem o mesmo SHA quando só docs mudaram |
+| Commit bloqueado: "commit bloqueado: N arquivo(s) tracked fora do índice" | pre-commit do harness (`check-staged-snapshot.ps1`) exige working tree == índice para inputs de build | **HISTÓRICO**: o procedimento antigo era `git add` só dos arquivos da versão + backup + `git restore -- <arquivo>` + commit + copiar de volta. **FLUXO ATUAL**: a worktree de preparação nasce limpa; se houver trabalho alheio/arquivo fora do índice ou sujeira, **pare e relate** (§1/§4.1). NUNCA `--no-verify` |
+| `git stash push -- <path>` levou TODA a árvore (e o commit morreu por timeout) | pathspec vazio/errado no stash não limita o escopo; timeout de shell mata o hook no meio e deixa stash + índice sujos | **HISTÓRICO**: a recuperação envolvia `git show 'stash@{0}:<arquivo>'`, `git restore --staged`, `git stash drop`; o fluxo atual não usa stash — trabalho alheio = pare e relate |
+| `cp /o/sig.apk` falha (ex.: release 20261005_001) | `O:\` = SMB do celular (`\\100.108.27.64\Celular`) caiu — tailnet/adaptador desmonta a unidade sem aviso | registrar cópia opcional não feita; a publicação GitHub verificada continua válida (§6.4). Não rodar `cp` antes da publicação (o fluxo atual copia só depois, a partir de `$apkSig`, §6.4) |
+| `assembleDebug` "UP-TO-DATE" após commit que só mudou docs/relatório | o APK já reflete o código (build anterior ao commit de doc-only) — Gradle não reempacota sem mudança de fonte | o fluxo atual publica APK do **build limpo** em worktree separada (`clean :app:assembleDebug`, §5); para provar que um APK corresponde ao commit, usar sempre o build limpo |
 | Dependência nativa baixando do Drive | `NativeDependencyManager.kt` com URL antiga | usar `https://pub-6476622beda24c82875cb84f11f660ea.r2.dev/sig-android-dependencies-v2-<abi>.zip` |
 | HEAD/GET no `pub-*.r2.dev` devolve 403 só para o script de verificação | Cloudflare recusa o UA padrão `Python-urllib/3.x`; `curl` e o app passam | enviar `User-Agent` de navegador (ou usar `curl`); conferir `Content-Length` por HEAD, baixar e comparar SHA-256, e validar `manifest.json` (bytes+SHA por arquivo) quando o ZIP tiver um |
-| Transcrição no emulador morre em segundos com `UnknownHostException: Unable to resolve host "servidor"` | o nome `servidor` só existe no arquivo hosts do PC (`100.70.207.12`); o emulador tem resolução própria e não enxerga esse arquivo (e não dá para editar `/system/etc/hosts`: build de produção) | subir o emulador com `-dns-server 100.100.100.100` (o MagicDNS responde o nome curto E o FQDN) e conferir com `adb shell ping -c 2 -W 3 servidor` antes de testar o APK |
+| Transcrição no emulador morre em segundos com `UnknownHostException: Unable to resolve host "servidor"` | o nome `servidor` só existe no arquivo hosts do PC (`100.70.207.12`); o emulador tem resolução própria e não enxerga esse arquivo (e não dá para editar `/system/etc/hosts`: build de produção) | subir o emulador com `-dns-server 100.100.100.100` (o MagicDNS responde o nome curto E o FQDN) e conferir com `adb -s $serial shell ping -c 2 -W 3 servidor` antes de testar o APK |
 | `EPERM` ao salvar TXT do Whisper/Ocorrência ou ao enviar texto para gerenciador de arquivos | Android com armazenamento segmentado: a pasta pública `SIG` não está autorizada e `ACTION_SEND` recebeu somente `EXTRA_TEXT` | usar o diretório externo privado como fallback e compartilhar um `.txt` real por `FileProvider`/`EXTRA_STREAM`; exportar para a pasta escolhida via SAF |
 | Commit saiu com a MENSAGEM de outra mudança (conteúdo correto) | script de commit reaproveitado de uma mudança anterior sem reescrever a mensagem | escrever a mensagem `Versao YYYYMMDD_NNN: ...` NOVO padrão no script a cada uso — corrigir depois exige force push (proibido) |
-| Versão gerada de madrugada com a data do DIA ANTERIOR (ex.: `20260924_004` publicada 01:29 local do dia 25) | a regra usa a data LOCAL (`America/Sao_Paulo`), mas o carimbo do GitHub Releases é UTC — de madrugada os dois divergem (04:29 UTC = 01:29 local) | conferir `date +%F` (local) antes do bump: se o dia local mudou, reiniciar em `_001` com a data de HOJE — nunca continuar a numeração do dia anterior |
-| `git push` trava vários minutos sem imprimir nada e `origin/main` não muda | o credential helper (GCM) fica esperando prompt de credencial invisível nesta sessão não interativa; o `git-credential-helper-sel.exe` fica pendurado | `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never git -c credential.helper= -c http.extraheader="Authorization: Basic $(printf 'x-access-token:%s' "$(gh auth token)" | base64 -w0)" push origin main` — sem prompt, sem gravar token no config |
-| `gh release create --notes-file /tmp/...` falha com "arquivo não encontrado" | o `gh` é binário NATIVO e não entende caminho MSYS (`/tmp/...`); o bash resolve o mesmo caminho | passar o caminho Windows explícito: `--notes-file "C:/Users/<user>/AppData/Local/hermes/cache/scratch/notas.md"` |
-| `rg` devolve "IO error / Arquivo não encontrado" em arquivo que o `ls` mostra | `rg` é nativo: caminho MSYS (`/tmp/x.log`) não é traduzido | usar `grep` (do git-bash) ou o caminho Windows `C:/Users/...` |
-| `taskkill //F //IM git.exe` → "Argumento/opção inválido" | o MSYS converte `//F` em `/F` e o taskkill não entende | usar `taskkill /F /IM git.exe /T` com o caminho do Windows, ou encerrar pelo `process(action="kill")` |
-| Tela com WIP de outra sessão no mesmo repo: o pre-commit exige árvore limpa, mas o WIP alheio mistura no mesmo arquivo | o gate exige working tree == índice para os inputs de build; a release também exige o gate | backup dos arquivos alheios (`git hash-object` antes/depois) + `git restore -- <arquivos>`; **desfazer o commit errado** não é opção (force push proibido) — então isolar ANTES de commitar. Arquivos não rastreados de build input precisam **sair** do caminho (`mv` para fora do repo). Se um arquivo tiver o trabalho de duas sessões (ex.: manifesto com duas mudanças), o commit precisa da **seleção manual** do trecho (`patch`), não do arquivo inteiro |
-| Mudança de outra sessão no CONTRATO do pacote nativo (`COMPONENT_VERSION`) misturada com o WIP | a seção 2 exige gerar/verificar os ZIPs antes de promover o APK | decidir com o dono ANTES de commitar; se a release for "somente o APK", reverter o arquivo do contrato para o valor publicado e conferir que `NativeDependencyManager.kt` está sem diff no commit |
-| `build-android-native-dependencies.ps1` RE-LINKA o `libsig_llama.so` a cada execução (e o link sai UNSTRIPPED, ~96 MB) | o script roda `cmake -S -B` (reconfigure) + `cmake --build` incondicionalmente; o link refaz o `.so` sem strip e usa essa versão no ZIP | se a release exige libs strippadas: stripar DEPOIS de rodar o script e RECONSTRUIR o ZIP substituindo a entry `lib/libsig_llama.so` + atualizar o `manifest.json` interno (script Python em `docs/opencl-hymt2/`, ver PILOTO/STATUS) — o verify compara com o `NativeDependencyManager.kt`, então os tamanhos/SHA do manifest precisam ser os FINAIS |
+| Versão gerada de madrugada com a data do DIA ANTERIOR (ex.: `20260924_004` publicada 01:29 local do dia 25) | a regra usa a data LOCAL (`America/Sao_Paulo`), mas o carimbo do GitHub Releases é UTC — de madrugada os dois divergem (04:29 UTC = 01:29 local) | conferir `Get-Date -Format 'yyyyMMdd'` (local) antes do bump: se o dia local mudou, reiniciar em `_001` com a data de HOJE — nunca continuar a numeração do dia anterior |
+| `git push` trava vários minutos sem imprimir nada e `origin/main` não muda | o credential helper (GCM) fica esperando prompt de credencial invisível nesta sessão não interativa | garantir `gh auth status` = `spigknot` e o credential helper do ambiente; **não** passe token em linha de comando, URL, exemplo ou log. Se o prompt invisível travar, interrompa, ajuste o credential helper (ex.: `gh auth setup-git`) e repita; nunca imprima credenciais |
+| `gh release create --notes-file /tmp/...` falha com "arquivo não encontrado" | HISTÓRICO (bash/MSYS): o `gh` é binário NATIVO e não entende caminho MSYS (`/tmp/...`) | o fluxo atual usa PowerShell 7 e `$notas` com caminho absoluto do Windows (`E:\...`), conferido por `Test-Path` |
+| `rg` devolve "IO error / Arquivo não encontrado" em arquivo que o `ls` mostra | HISTÓRICO: `rg` é nativo e caminho MSYS (`/tmp/x.log`) não é traduzido | no fluxo atual use caminhos absolutos do Windows e `Select-String`/`Get-Content` em PowerShell 7 |
+| `taskkill //F //IM git.exe` → "Argumento/opção inválido" | HISTÓRICO (MSYS converte `//F` em `/F`) | no PowerShell 7 use `Stop-Process` pelo Id do processo; não matar processos de outras sessões |
+| Tela com WIP de outra sessão no mesmo repo: o pre-commit exige árvore limpa, mas o WIP alheio mistura no mesmo arquivo | **HISTÓRICO**: prática antiga de backup+restore/mv do WIP alheio para conseguir commitar | **FLUXO ATUAL**: a worktree de preparação nasce nova e limpa a partir de `origin/main` (§1); se aparecer trabalho alheio (rastreado ou não) ou sujeira, **pare e relate**; não faça stash/restore/movimentação como etapa do lançamento |
+| Mudança de outra sessão no CONTRATO do pacote nativo (`COMPONENT_VERSION`) misturada com o WIP | **HISTÓRICO**: decidir com o dono; reversão manual do contrato | **FLUXO ATUAL**: worktree de preparação limpa e sem diff no contrato para release somente-APK (§0.2/§1); achou mudança alheia no contrato → **pare**, não reverta por conta própria |
+| `build-android-native-dependencies.ps1` RE-LINKA o `libsig_llama.so` a cada execução (e o link sai UNSTRIPPED, ~96 MB) | o script roda `cmake -S -B` (reconfigure) + `cmake --build` incondicionalmente; o link refaz o `.so` sem strip e usa essa versão no ZIP | se a release exige libs strippadas: stripar DEPOIS de rodar o script e RECONSTRUIR o ZIP substituindo a entry `lib/libsig_llama.so` + atualizar o `manifest.json` interno — o verify compara com o `NativeDependencyManager.kt`, então os tamanhos/SHA do manifest precisam ser os FINAIS |
 | ZIP do pacote sai ~14 MB maior que o necessário (o script usa `CompressionLevel::Fastest`) | `CreateFromDirectory` do .NET com Fastest comprime mal libs de código | re-zipar com deflate nível 6 (Python `zipfile compresslevel=6`) mantendo as MESMAS entries/ordem — v11: 58,5 MB (Fastest) → 43,9 MB (nível 6) no arm64, menor até que o v10 |
 | Build/release morre no meio com exit `1073807364` e log sem `BUILD SUCCESSFUL`/`BUILD_RC` | Windows Update reiniciou o PC no meio do gate (event 1074 `MoUsoCoreWorker.exe`/`MoNotificationUx.exe`, motivo "planejado"; 6006 logo antes do boot) — não é falha do Gradle | conferir os eventos 1074/6006/6008/41 antes de acusar o build; refazer o gate completo (o APK parcial em `outputs` pode ter mtime do build morto); pausar as atualizações do Windows pelas Configurações durante janelas de release |
-| APK em `app/build/outputs` com mtime POSTERIOR ao log do último gate verde (origem não rastreada — outra sessão/rebuild) | nunca publicar APK cuja origem não é o gate verde | conferir mtime+contexto do APK contra o log do gate; se não corresponder, refazer o gate completo e publicar só o APK resultante |
-| `LiveStreamReferenceSuiteTest` falha em worktree nova com `core.autocrlf=false`: `ComparisonFailure` esperado `ceb614b5…` (36.320 B, CRLF), observado `185b6f80…` (34.930 B, LF) em `app/src/test/resources/asw0b/resultados-asw0b.json` | o teste confere o SHA-256 dos BYTES do recurso e o selo só vale em CRLF; sem regra no `.gitattributes` o checkout depende do `core.autocrlf` | fixar SÓ esse arquivo com `app/src/test/resources/asw0b/resultados-asw0b.json text eol=crlf` no `.gitattributes` (selo, conteúdo e teste intocados); provar em dois checkouts novos, `core.autocrlf` true e false: mesmos bytes/selo `ceb614b5…` e classe verde. Não converter à mão nem depender do `git add` local |
-| CI da `main` falha em `Asw7e4PreviaFalaTest > sondaNaoPassaNaFrenteDeBlocoFechado` com `ConcurrentModificationException` em `gate.keys.mapIndexed` (o PR e o gate local podem passar antes) | `gate.keys` é `Collections.synchronizedList`; o teste itera a lista sem segurar o lock enquanto a thread da porta ainda acrescenta sondas | ler uma cópia dentro de `synchronized(gate.keys) { gate.keys.toList() }` antes de iterar — mesma correção em `Asw7e2SessaoInteiraTest` (thread da porta viva) e em `GeminiSttRealApiTest` (callback WebSocket vivo até `socket.close`); nos demais usos de `synchronizedList` auditados a leitura ocorre depois de `join`/latch ou com a porta já drenada. Não mudar asserção/espera nem ignorar o teste: demo determinística do padrão antigo (CME) e 50 execuções seguidas verdes com a cópia |
+| APK em `app/build/outputs` com mtime POSTERIOR ao log do último gate verde (origem não rastreada — outra sessão/rebuild) | nunca publicar APK cuja origem não é o gate verde | o fluxo atual publica somente o APK do build limpo em worktree separada no `$commitVersao` (§5); nunca copie um `outputs` de outra worktree para publicar |
+| `LiveStreamReferenceSuiteTest` falha em worktree nova com `core.autocrlf=false`: `ComparisonFailure` esperado `ceb614b5…` (36.320 B, CRLF), observado `185b6f80…` (34.930 B, LF) em `app/src/test/resources/asw0b/resultados-asw0b.json` | o teste confere o SHA-256 dos BYTES do recurso e o selo só vale em CRLF; sem regra no `.gitattributes` o checkout depende do `core.autocrlf` | **corrigido na INT-14**: `.gitattributes` fixa `app/src/test/resources/asw0b/resultados-asw0b.json text eol=crlf`; selo/conteúdo/teste intocados, sem conversão manual. Se reaparecer, pare e confira o atributo |
+| CI da `main` falha em `Asw7e4PreviaFalaTest > sondaNaoPassaNaFrenteDeBlocoFechado` com `ConcurrentModificationException` em `gate.keys.mapIndexed` (o PR e o gate local podem passar antes) | `gate.keys` é `Collections.synchronizedList`; o teste iterava a lista sem segurar o lock enquanto a thread da porta ainda acrescenta sondas | **corrigido na INT-14**: cópia sob lock `synchronized(gate.keys) { gate.keys.toList() }` em `Asw7e4PreviaFalaTest`, `Asw7e2SessaoInteiraTest` e `GeminiSttRealApiTest`. Se reaparecer, pare e relate (não é para contornar com rerun silencioso nem mudar asserção/espera) |
 
 ---
 
 ## Contexto da transição (histórico)
 
 - `20260817-002`: última versão com numeração antiga (`YYYYMMDD-NNN` com hífen) e dependências no Google Drive.
-- `20260823_001`: primeira com a numeração do Windows (`YYYYMMDD_NNN`), dependências nativas no Cloudflare R2 (bucket `sig-android`), verificação de atualização via GitHub (`AppUpdateChecker`), e publicação "commit + push + APK no GitHub + O:\" como regra permanente.
+- `20260823_001`: primeira com a numeração do Windows (`YYYYMMDD_NNN`), dependências nativas no Cloudflare R2 (bucket `sig-android`), verificação de atualização via GitHub (`AppUpdateChecker`), e publicação "commit + push + APK no GitHub + O:\\" como regra permanente.
 - O Drive mantém os ZIPs de dependências por um tempo (APKs antigos ainda apontam para lá); quando não houver mais APKs antigos em campo, os arquivos do Drive podem ser removidos.
 - Um APK antigo (sem o update checker) só atualiza manualmente; um APK novo (com o checker) avisa na abertura quando `releases/latest` for maior que o `APP_VERSION` dele.
 - `20260907`: fim da regra "só a versão atual" — releases passam a ser cumulativas (histórico preservado, nunca deletar a anterior; a nova vira `Latest` automaticamente).
+- Procedimentos antigos citados na tabela (backup/restore/stash de WIP, `cp` para `O:\` antes da publicação, `--draft=false` automático, token de gh em linha de comando) são **histórico** e não fazem parte do fluxo atual.
