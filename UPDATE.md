@@ -10,7 +10,7 @@
 ## 0. Visão geral do fluxo
 
 ```
-bump da versão (3 lugares) → build (test+lint+assemble) → APK no O:\ → commit+push → GitHub (sig.apk, histórico preservado) → verificação SHA-256
+bump da versão (3 lugares) → worktree nova da main publicada → build (test+lint+assemble, --rerun em cada tarefa) → commit fixado em $commitVersao → branch release/<versão> → PR + CI verde → push direto na main + CI verde → teste no emulador → GitHub (sig.apk, tag no $commitVersao) → O:\ (opcional) → conferência SHA-256 e oferta de atualização no emulador
 ```
 
 - **Distribuição do APK**: GitHub Releases (`spigknot/SIG-Android`), asset `sig.apk` — cada versão vira uma release nova e o histórico é preservado (NUNCA deletar releases anteriores). A mais recente fica marcada `Latest` e é a que o update checker oferece.
@@ -20,8 +20,8 @@ bump da versão (3 lugares) → build (test+lint+assemble) → APK no O:\ → co
 
 ## 0.1 Contexto essencial
 
-- **Repositório**: `D:\Projetos\SIG` (Windows; o terminal é bash/MSYS — caminhos `C:/...` viram glob no `gh`, use `cd` no diretório e caminhos relativos `./arquivo`).
-- **Branch**: `main` (commit + push direto na main).
+- **Repositório e worktree de lançamento**: `D:\Projetos\SIG` é o checkout de desenvolvimento/WIP e NÃO é usado para lançar. O lançamento parte de uma worktree NOVA da `main` publicada (`git fetch origin main`; `git worktree add --detach <pasta>\arvore origin/main`, com `local.properties` copiado do checkout existente). O terminal é bash/MSYS — caminhos `C:/...` viram glob no `gh`, use `cd` no diretório e caminhos relativos `./arquivo`.
+- **Branch**: `main` é a publicada. O commit da versão vai primeiro para a branch `release/<versão>` (`git push origin HEAD:refs/heads/release/<versão>`), com PR e CI verde; só então o MESMO commit avança a `main` por push direto sem `--force`, e o CI verde da `main` vem antes da release.
 - **Versão nova**: a versão atual está em TRÊS lugares (todos precisam subir juntos):
   1. `app/src/main/java/br/gov/sp/pcsp/launcher/AppUpdateChecker.kt` → `const val APP_VERSION = "YYYYMMDD_NNN"`
   2. `app/build.gradle` → `versionCode` (incrementar em 1)
@@ -32,12 +32,12 @@ bump da versão (3 lugares) → build (test+lint+assemble) → APK no O:\ → co
 
 ## 0.2 Regras obrigatórias (não negociáveis)
 
-1. **Build com o gate completo**: `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug` — os TRÊS juntos (assembleDebug sozinho prova só compilação). Critério: `BUILD SUCCESSFUL`. NUNCA publicar com FAIL.
+1. **Build com o gate completo**: `./gradlew :app:testDebugUnitTest --rerun :app:lintDebug --rerun :app:assembleDebug --rerun` — os TRÊS juntos, com `--rerun` depois de CADA tarefa (assembleDebug sozinho prova só compilação; `--rerun` só no fim deixa teste/lint em UP-TO-DATE). Critério: `BUILD SUCCESSFUL`. NUNCA publicar com FAIL.
 2. **Bump em 3 lugares** (seção 2) — esquecer o `APP_VERSION` quebra o update checker (o app novo se ofereceria a própria versão como atualização).
 3. **APK no GitHub SEMPRE**: asset com o nome exato `sig.apk`, tag = `YYYYMMDD_NNN`. Histórico preservado — NUNCA deletar releases anteriores; a nova vira `Latest` automaticamente (não usar `--latest=false` nem marcar como pre-release, senão o update checker não a oferece).
 4. **APK no O:\** com o nome fixo `sig.apk`; falha de envio para O:\ → ignorar e seguir (menos importante).
 5. **Verificar o SHA-256 do asset publicado** contra o build local (lição: o GitHub já serviu APK velho — nunca confiar em data/aparência).
-6. **Commit + push na main ANTES de criar a release** do GitHub.
+6. **PR + CI verde antes da main, e CI verde da main antes da release**: o commit da versão vai primeiro para `release/<versão>`; só depois de o PR e o CI da `main` passarem no mesmo commit a release é criada.
 7. **NUNCA embutir chaves de API** no código/APK (campos nascem vazios; o usuário digita nas configurações). Não commitar `local.properties`, `release/r2_config.json` nem `app/src/main/assets` com segredos.
 8. **NUNCA `System.load` manual** das libs do pacote nativo (SIGSEGV) — o FFmpegKit carrega via `sig.native.library.dir`. `smart-exception-java 0.2.1` é OBRIGATÓRIO no build.gradle (vacina `FfmpegKitClasspathTest`).
 9. **Pacote nativo é condicional**: em release somente do APK, quando `NativeDependencyManager.kt` e o contrato dos ZIPs não mudaram, NÃO gerar, verificar localmente ou republicar ZIPs. Se houver mudança nativa, executar o fluxo de geração/aceitação antes de promover APK ou pacote.
@@ -49,7 +49,7 @@ bump da versão (3 lugares) → build (test+lint+assemble) → APK no O:\ → co
 
 1. **`gh` autenticado** como `spigknot`: `gh auth status` (se falhar: `gh auth login`).
 2. **Java/Gradle OK**: o build usa o wrapper `./gradlew` (nada a instalar).
-3. **Repositório limpo para começar**: `git status --short` — se houver mudanças não commitadas legítimas, editar em cima delas; nunca `git reset`/`checkout --`/limpeza ampla.
+3. **Worktree NOVA a partir da `main` publicada (não usar `D:\Projetos\SIG`)**: `git fetch origin main`; `git worktree add --detach <pasta>\arvore origin/main`; copiar `local.properties` do checkout existente (só `sdk.dir`); conferir `git status --short` vazio. Nunca `git reset`/`checkout --`/limpeza ampla; WIP alheio não entra no lançamento.
 4. **Credenciais R2 quando houver publicação nativa**: manter `release/r2_config.json` local com a chave dedicada ao bucket `sig-android`. Copiar somente `endpoint`, `access_key_id` e `secret_access_key`; o upload deve forçar `bucket = sig-android` e nunca reutilizar `bucket`/`public_base` de outro projeto. Uma release somente do APK não exige upload R2.
 
 ## 2. Bump da versão (3 lugares, SEMPRE juntos)
@@ -102,8 +102,8 @@ fonte WIP **não rastreada** também precisa de linha no mapa e KDoc — não es
 `git add` para descobrir isso, e não cite no mapa arquivo que ainda não existe.
 
 ```bash
-cd "D:/Projetos/SIG"
-./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --console=plain
+cd "<worktree-de-lancamento>"
+./gradlew :app:testDebugUnitTest --rerun :app:lintDebug --rerun :app:assembleDebug --rerun --console=plain
 ```
 
 - **Critério de sucesso**: `BUILD SUCCESSFUL` no final. NÃO é sucesso se houver qualquer `FAIL`/`e:` (erro de compilação Kotlin aparece como `e: file:///...kt:NNN`).
@@ -138,7 +138,7 @@ existem antes do upload; conservar os pacotes publicados anteriores.
 ## 4. APK no O:\ (opcional — falha pode ser ignorada)
 
 ```bash
-cd "D:/Projetos/SIG"
+cd "<worktree-de-lancamento>"
 test -d /o/                  # conferir montagem sem pipeline que mascara erro
 cp app/build/outputs/apk/debug/app-debug.apk "/o/sig.apk" && echo "APK copiado"
 ```
@@ -146,16 +146,22 @@ cp app/build/outputs/apk/debug/app-debug.apk "/o/sig.apk" && echo "APK copiado"
 - **Mesmo nome sempre** (`sig.apk`).
 - Se o `cp` falhar (unidade desmontada): **ignorar** e seguir para o commit — o destino importante é o GitHub.
 
-## 5. Commit e push (na main)
+## 5. Commit na worktree, branch de versão, PR e main
 
-```bash
-cd "D:/Projetos/SIG"
+```powershell
+cd "<worktree-de-lancamento>"
 git add -u                 # tracked; NAO usar -A (byproducts da raiz entram por engano — pitfall da tabela)
 # se a versao criar arquivos NOVOS, adicionar nominalmente (git add caminho/arquivo)
 git commit -m "Versao YYYYMMDD_NNN: <descrição curta>"
-git push origin main
+$commitVersao = (git rev-parse HEAD).Trim()
+git merge-base --is-ancestor origin/main $commitVersao
+git push origin HEAD:refs/heads/release/$versao
 ```
 
+- **Commit da versão fixado em variável:** leia `$commitVersao = (git rev-parse HEAD).Trim()` **dentro da worktree de lançamento**, logo depois do commit; use esse valor nas conferências (como `merge-base --is-ancestor origin/main $commitVersao`), no push direto para a `main` (`git push origin "${commitVersao}:refs/heads/main"`), na comparação com `origin/main`/`headSha` do CI e no `--target` da release/tag. Nunca use `git -C <outro-checkout> ... HEAD` (o HEAD de `D:\Projetos\SIG` é outro).
+- **Branch de versão:** envie com `git push origin HEAD:refs/heads/release/$versao` (em worktree detached, `git push -u origin HEAD:release/...` falha com "not a full refname"; o `refs/heads/` completo evita isso) e abra o PR para `main`. Espere o workflow `SIG validation` verde com `headSha == $commitVersao`.
+- **Só então avance a `main`:** `git fetch origin main`; confirme que `origin/main` continua no commit esperado e é ancestral de `$commitVersao`; faça `git push origin "${commitVersao}:refs/heads/main"` (sem `--force`); espere o CI de `push` da `main` verde no MESMO `$commitVersao` antes de criar a tag/release. O PR aparece como `MERGED` por fast-forward (`mergeCommit.oid == $commitVersao`): sem merge commit, sem squash e sem `gh pr merge`.
+- **Build limpo e teste no emulador antes de publicar:** com a `main` verde, use o APK de um build limpo do commit exato (`./gradlew clean :app:assembleDebug --console=plain` numa worktree nova em `$commitVersao`). Num emulador (não em telefone pessoal), instale o APK antigo da release anterior, abra, altere uma preferência visível e faça `adb install -r` do APK novo. Confira a versão nova na tela e em `dumpsys package`, a preferência mantida, Configurações/Modelos locais/Ocorrência/Transcrição abrindo e o logcat sem crash/ANR. Só publique depois disso.
 - Não commitar: `local.properties`, chaves, `.gradle/`, `build/` (verificar `git status` antes do add se necessário).
 - **WIP alheio fora do índice** (ex.: Granite): o pre-commit bloqueia — seguir o fluxo do pitfall da tabela: backup dos arquivos + `git restore -- <tracked>` (e mover o untracked para fora) + commit + `cp` de volta, conferindo o hash antes/depois. **Sem `git stash` e sem `--no-verify`.** (Executado assim na `20260914_001`: `WIP_OK True`.)
 - ⚠️ Se houver trabalho legítimo FORA do índice (ex.: código Granite WIP que o
@@ -169,13 +175,17 @@ git push origin main
 
 ## 6. GitHub Releases (asset `sig.apk` — SEMPRE renomear)
 
+Só criar depois do CI verde da `main` no `$commitVersao` e do teste no emulador.
+
 ```bash
-cd "D:/Projetos/SIG/app/build/outputs/apk/debug"
+cd "<worktree-de-lancamento>/app/build/outputs/apk/debug"
 cp app-debug.apk sig.apk    # o nome do arquivo local vira o nome do asset
 gh release create YYYYMMDD_NNN sig.apk \
-  --repo spigknot/SIG-Android --title "SIG Android YYYYMMDD_NNN" --notes "<descrição>"
+  --repo spigknot/SIG-Android --title "SIG Android YYYYMMDD_NNN" --notes "<descrição>" \
+  --target "$commitVersao"
 ```
 
+- **Tag fixada no commit conferido:** o `--target "$commitVersao"` amarra a tag ao mesmo commit que teve PR, CI da `main` e teste no emulador verdes — nunca use o `HEAD` de outro checkout.
 - **O nome do asset é o nome do arquivo local**: subir `app-debug.apk` cria um asset `app-debug.apk` (errado). SEMPRE renomear para `sig.apk` antes.
 - Se a release ficar em draft (upload interrompido): `gh release edit YYYYMMDD_NNN --repo spigknot/SIG-Android --draft=false`.
 - **Histórico preservado (desde 2026-09-07)**: NUNCA deletar releases anteriores — cada `gh release create` adiciona uma release nova e a mais recente vira `Latest` automaticamente. Não usar `gh release delete` no fluxo normal (só em caso excepcional, ex.: vazamento de chave, com aprovação explícita).
@@ -200,6 +210,7 @@ print('asset :', remote); print('local :', local); print('OK' if remote == local
 
 4. `git status` limpo (push feito).
 5. O `APP_VERSION` do APK novo == a tag da release (senão o update checker se ofereceria a própria versão).
+6. **Oferta de atualização conferida no emulador (depois de publicar):** desinstale o app, instale do zero o APK antigo (release anterior), abra e confira a oferta com a versão nova (`AppUpdateChecker: release_check outcome=update_available`); depois faça `adb install -r` do APK novo, abra e confira que ele NÃO oferece atualização (`outcome=no_update_not_newer`). Detecte a oferta pelo texto (ex.: "Uma nova versão do SIG está disponível (YYYYMMDD_NNN)"), não pelo rótulo do botão; logcat sem crash/ANR nas duas fases.
 
 ## 8. Entrega (relatório final obrigatório)
 
@@ -271,6 +282,8 @@ a fonte da verdade e deve evoluir com a prática.
 | ZIP do pacote sai ~14 MB maior que o necessário (o script usa `CompressionLevel::Fastest`) | `CreateFromDirectory` do .NET com Fastest comprime mal libs de código | re-zipar com deflate nível 6 (Python `zipfile compresslevel=6`) mantendo as MESMAS entries/ordem — v11: 58,5 MB (Fastest) → 43,9 MB (nível 6) no arm64, menor até que o v10 |
 | Build/release morre no meio com exit `1073807364` e log sem `BUILD SUCCESSFUL`/`BUILD_RC` | Windows Update reiniciou o PC no meio do gate (event 1074 `MoUsoCoreWorker.exe`/`MoNotificationUx.exe`, motivo "planejado"; 6006 logo antes do boot) — não é falha do Gradle | conferir os eventos 1074/6006/6008/41 antes de acusar o build; refazer o gate completo (o APK parcial em `outputs` pode ter mtime do build morto); pausar as atualizações do Windows pelas Configurações durante janelas de release |
 | APK em `app/build/outputs` com mtime POSTERIOR ao log do último gate verde (origem não rastreada — outra sessão/rebuild) | nunca publicar APK cuja origem não é o gate verde | conferir mtime+contexto do APK contra o log do gate; se não corresponder, refazer o gate completo e publicar só o APK resultante |
+| `LiveStreamReferenceSuiteTest` falha em worktree nova com `core.autocrlf=false`: `ComparisonFailure` esperado `ceb614b5…` (36.320 B, CRLF), observado `185b6f80…` (34.930 B, LF) em `app/src/test/resources/asw0b/resultados-asw0b.json` | o teste confere o SHA-256 dos BYTES do recurso e o selo só vale em CRLF; sem regra no `.gitattributes` o checkout depende do `core.autocrlf` | fixar SÓ esse arquivo com `app/src/test/resources/asw0b/resultados-asw0b.json text eol=crlf` no `.gitattributes` (selo, conteúdo e teste intocados); provar em dois checkouts novos, `core.autocrlf` true e false: mesmos bytes/selo `ceb614b5…` e classe verde. Não converter à mão nem depender do `git add` local |
+| CI da `main` falha em `Asw7e4PreviaFalaTest > sondaNaoPassaNaFrenteDeBlocoFechado` com `ConcurrentModificationException` em `gate.keys.mapIndexed` (o PR e o gate local podem passar antes) | `gate.keys` é `Collections.synchronizedList`; o teste itera a lista sem segurar o lock enquanto a thread da porta ainda acrescenta sondas | ler uma cópia dentro de `synchronized(gate.keys) { gate.keys.toList() }` antes de iterar — mesma correção em `Asw7e2SessaoInteiraTest` (thread da porta viva) e em `GeminiSttRealApiTest` (callback WebSocket vivo até `socket.close`); nos demais usos de `synchronizedList` auditados a leitura ocorre depois de `join`/latch ou com a porta já drenada. Não mudar asserção/espera nem ignorar o teste: demo determinística do padrão antigo (CME) e 50 execuções seguidas verdes com a cópia |
 
 ---
 
