@@ -23,3 +23,6 @@ docs/especialista/whisper/npu/evidencias-*/** -text
 
 # Goldens HTML/JSON do lote STT: texto com LF (teste normaliza EOL na comparacao)
 app/src/test/resources/stt-html/** text eol=lf
+
+# INT-14 §3 — resultado selado por SHA-256 dos bytes: fixe CRLF no checkout.
+app/src/test/resources/asw0b/resultados-asw0b.json text eol=crlf
