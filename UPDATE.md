@@ -35,13 +35,20 @@
 > ausente, pendente, falha, revisar ou de outra base. A linha histórica da INT-17 foi
 > corrigida: na INT-16 só `pacotes: []` passava; `pacotes` ausente já falhava.
 
+> **Auditoria INT-19 (28/12/2026):** a retomada depois do aceite nativo ganhou a classe
+> `nativo-coberto`. Fonte/script de build nativo já coberto por pacote aceito da base candidata
+> deixa de ser `preparacao-nativa`, mas só com o registro independente `aceite-nativo.json`
+> conferido contra o inventário, a base e o contrato (§1.1). Ela grava `pendente` sem autorizar
+> geração; §§1.2–1.3 e §2.1 continuam obrigatórios. Fonte nova ou cobertura não comprovada
+> continua em `revisar` + `preparacaoNativa=true` (§3.1, autorização separada).
+
 ---
 
 ## 0. Visão geral do fluxo
 
 ```text
 fetch de origin/main e conferencia da base (esperada = $baseEsperada)
- -> §1.1 detectar mudancas desde o commit real da tag publicada e classificar por ggml/R2, ONNX/HF (revisao fixada), NPU/QAIRT e pacote nativo por ABI; gravar pendencia invalidando aceite anterior (ou sem-mudanca, ou revisar)
+ -> §1.1 detectar mudancas desde o commit real da tag publicada e classificar por ggml/R2, ONNX/HF (revisao fixada), NPU/QAIRT, pacote nativo por ABI e fonte/script nativo ja coberto por pacote aceito da base candidata (nativo-coberto + aceite-nativo.json); gravar pendencia invalidando aceite anterior (ou sem-mudanca, ou revisar)
     -> §1.2, so com classificacao pendente: coletar a prova remota de cada objeto esperado (HEAD/tamanho, download/SHA-256, manifesto real do ZIP)
     -> §1.3 validar o recibo contra o inventario esperado conferido na base (identidade/bytes/SHA/membros); so entao gravar aceita
     -> §2.1 so libera com classificacao sem-mudanca ou aceita da base candidata; ausente/pendente/falha/revisar/outra base = PARAR
@@ -100,7 +107,7 @@ fetch de origin/main e conferencia da base (esperada = $baseEsperada)
 7. **PR + CI verde antes da main, e CI verde da main antes da release**: o commit da versão vai primeiro para `release/<versão>`; só depois de o PR e o CI de push da `main` passarem no mesmo commit a release é criada. Só o commit aprovado (`$commitVersao`) pode ir à `main`, por push direto sem força.
 8. **NUNCA embutir chaves de API** no código/APK (campos nascem vazios; o usuário digita nas configurações). Não commitar `local.properties`, `release/r2_config.json` nem `app/src/main/assets` com segredos. Não expor credenciais em exemplos, saídas ou logs.
 9. **NUNCA `System.load` manual** das libs do pacote nativo (SIGSEGV) — o FFmpegKit carrega via `sig.native.library.dir`. `smart-exception-java 0.2.1` é OBRIGATÓRIO no build.gradle (vacina `FfmpegKitClasspathTest`).
-10. **Pacote externo é condicional e classificado contra o commit real da última release publicada.** Antes do bump, o §1.1 detecta mudanças desde a tag publicada e classifica cada mudança relevante por família — `ggml-r2` (arquivos ggml avulsos), `onnx-hf` (revisão HF fixada), `npu-qairt` (ZIPs NPU/QAIRT) e `nativo-abi` (ZIP do pacote nativo por ABI) — usando o inventário esperado preparado e revisado a partir dos contratos da base candidata. `preparacao-nativa` é só para fonte/script de build nativo que exija pacote novo: registra `revisar` + `preparacaoNativa=true` e encaminha ao §3.1 apenas com autorização explícita e separada; `revisar` é impacto não delimitado, sem prova. Os dados exigem prova remota exata de cada objeto (identidade, bytes, SHA-256; ZIP também contra o manifesto real e membros) antes do bump; cobertura exata, sem faltante, duplicata ou objeto alheio. `sem-mudanca` não exige prova nem download. O §1.3 só aceita o recibo contra o inventário e o §2.1 só permite bump com `sem-mudanca` ou `aceita` da base candidata. Este roteiro não gera, não aceita e não envia pacote; o PR somente de versão contém só os arquivos do bump.
+10. **Pacote externo é condicional e classificado contra o commit real da última release publicada.** Antes do bump, o §1.1 detecta mudanças desde a tag publicada e classifica cada mudança relevante por família — `ggml-r2` (arquivos ggml avulsos), `onnx-hf` (revisão HF fixada), `npu-qairt` (ZIPs NPU/QAIRT) e `nativo-abi` (ZIP do pacote nativo por ABI) — usando o inventário esperado preparado e revisado a partir dos contratos da base candidata. `preparacao-nativa` é só para fonte/script de build nativo que exija pacote novo: registra `revisar` + `preparacaoNativa=true` e encaminha ao §3.1 apenas com autorização explícita e separada; `revisar` é impacto não delimitado, sem prova. `nativo-coberto` é a retomada do §1.1: fonte/script nativo já coberto pelo pacote aceito da base candidata, comprovado pelo registro independente `aceite-nativo.json`; grava `pendente` sem autorizar nova geração e não dispensa §§1.2–1.3. Os dados exigem prova remota exata de cada objeto (identidade, bytes, SHA-256; ZIP também contra o manifesto real e membros) antes do bump; cobertura exata, sem faltante, duplicata ou objeto alheio. `sem-mudanca` não exige prova nem download. O §1.3 só aceita o recibo contra o inventário e o §2.1 só permite bump com `sem-mudanca` ou `aceita` da base candidata. Este roteiro não gera, não aceita e não envia pacote; o PR somente de versão contém só os arquivos do bump.
 11. Não inventar resultados nem números: tudo que for reportado deve vir da saída real dos comandos.
 12. Se QUALQUER etapa executada falhar: PARE imediatamente e reporte o erro exato (mensagem + o comando que falhou), registrando o estado; não contorne por conta própria fora deste documento. Em caso de release com rascunho/upload interrompido, não publique às cegas (§6.2).
 13. Nunca use `--force`, `--no-verify`, merge commit, squash ou reescrita; o hook (`core.hooksPath = .githooks`) roda normal. Não realinhe nem mova branch local.
@@ -168,6 +175,8 @@ A classificação **não** se decide pelo diff do bump (`$baseMain..HEAD`, que s
 
 A ordem é obrigatória: **§1.1 detecta e classifica** (grava `pendente` e invalida qualquer aceite anterior, ou grava `sem-mudanca`, ou para em `revisar`); **§1.2** só então coleta a prova remota; **§1.3** valida o recibo e só então grava `aceita`. O **§2.1** recusa classificação ausente, `pendente`, `falha`, `revisar` ou de outra base. Sem mudança relevante não há download nem prova.
 
+**Retomada após o aceite nativo.** Mudança em fonte/script de build nativo (`$caminhosPreparacaoNativa`) não é classe de dado: não se resolve apagando caminho do diff, trocando a tag de referência ou baixando a versão do contrato. Para a retomada, o inventário declarado à mão marca cada fonte/script já coberto pelo pacote aceito da base candidata como `nativo-coberto` (com `objetos: []`) e `$rodada\aceite-nativo.json` traz o registro independente desse aceite. O §1.1 confere mecanicamente: (i) o registro é da mesma base e aponta o SHA-256 do próprio `inventario-esperado.json` desta rodada; (ii) `origemEvidencia` foi preenchida, e o mérito/autenticidade dessa evidência (quem aceitou, quando e com qual recibo) é revisão humana; (iii) `contratoVersao` é igual ao `COMPONENT_VERSION` lido do `NativeDependencyManager.kt` da base; (iv) os `pacotes` do registro cobrem exatamente as ABIs declaradas por `PackageSpec` no contrato da base e batem, por ABI, com a URL, os bytes e o SHA-256 dos objetos `nativo-abi` do inventário (que também precisam existir literalmente no contrato); (v) `fontes` cobre exatamente as mudanças `nativo-coberto`, e cada `sha256` é o SHA-256 dos bytes UTF-8 do conteúdo textual de `git show "<base>:<caminho>"` com linhas unidas por LF e sem a quebra final. Ausente, divergente ou com sobra = `revisar` + `preparacaoNativa=true`. Válido, grava `pendente` com `retomadaNativa=true` e `aceiteNativoSha256`, sem autorizar nem disparar geração; §§1.2–1.3 continuam obrigatórios e só o aceite deles libera o §2.1. `autorizacaoNativa` é removida em toda nova detecção; o §3.1 segue exigindo `preparacaoNativa=true` + autorização explícita e separada. Qualquer falha posterior invalida o aceite anterior.
+
 ### Inventário esperado (preparado e revisado à mão, independente do recibo)
 
 Quando houver mudança relevante, crie em `$rodada\inventario-esperado.json` a tabela **esperada** — preparada por revisão humana a partir dos contratos da **base candidata**, com referência ao arquivo/símbolo, à base e à tag anterior. Ela **não** é derivada do recibo e não é produzida por parser de Kotlin. O §1.1 confere que o inventário cobre exatamente os caminhos relevantes e que cada `contrato.trecho` existe literalmente no arquivo da base; a ligação símbolo → objeto e a delimitação do impacto são **conferência humana** (declarada em `revisaoHumana`). O validador não parseia Kotlin nem descobre objetos sozinho.
@@ -179,6 +188,7 @@ Quando houver mudança relevante, crie em `$rodada\inventario-esperado.json` a t
 | `npu-qairt` | cada ZIP de pacote NPU/QAIRT referenciado pelo contrato (por família/modelo/versão) | origem + `caminho` do ZIP | bytes/SHA do ZIP + membros contra o `manifest.json` real | **não** |
 | `nativo-abi` | cada ZIP do pacote nativo por ABI (`arm64-v8a`, `x86_64`) já publicado e referenciado pelo contrato | origem + `caminho` do ZIP + `abi` | bytes/SHA do ZIP + membros contra o `manifest.json` real | **não** (contrato de pacote já publicado) |
 | `preparacao-nativa` | mudança em fonte/script de build nativo que exige **novo** pacote (ex.: `app/src/main/cpp/…`, `scripts/build-android-native-dependencies.ps1`, `scripts/build-whisper-native-update.py`) | caminho da mudança; **não** lista objetos de prova | não há prova de pacote publicado que cubra fonte nova: §1.1 grava `revisar` + `preparacaoNativa=true` e bloqueia | **sim, só §3.1** (autorização explícita e separada) |
+| `nativo-coberto` | fonte/script de build nativo já coberto por pacote aceito da base candidata (exige `$rodada\aceite-nativo.json`; não é classe de dado) | `caminho` em `$caminhosPreparacaoNativa`; `objetos: []` | registro independente do aceite (base, SHA do inventário, origem da evidência, versão do contrato, conteúdo dos fontes e ZIPs das ABIs), conferido no §1.1; ausente ou divergente = `revisar` + `preparacaoNativa=true` | **não** gera; §1.1 grava `pendente` e §§1.2–1.3 continuam obrigatórios |
 | `revisar` | impacto não delimitável, contrato ambíguo ou pacote novo de NPU/QAIRT ainda não aceito | — | **pare para revisão humana**; não aceite pacote genérico nem invente objeto | não automaticamente |
 
 - **Cobertura exata:** cada `mudancas[].caminho` é um dos caminhos relevantes (os mesmos padrões de `$caminhosExternos` do bloco); para cada `caminho`, declare `classe` e `objetos` (ids do inventário) que a mudança pode alterar naquele contrato. Monte o inventário comparando o contrato da base candidata com o da tag anterior (`git diff $commitAnterior $baseMain -- <arquivo>`): o que mudou de endereço, revisão, bytes ou SHA-256 precisa estar em `objetos`. Liste todos os objetos afetados — na dúvida sobre o impacto, use `classe: "revisar"` e pare. Objeto esperado sem mudança relacionada, mudança sem objeto, classe divergente, id duplicado ou objeto fora da lista = revisão (não aceite).
@@ -208,6 +218,24 @@ Forma do inventário (placeholders entre `< >`; **não** use valores fictícios 
 
 Para `onnx-hf` acrescente `"revisao": "<40 hex>"` ao objeto; para `nativo-abi`, `"abi": "arm64-v8a"` ou `"x86_64"`. Para `preparacao-nativa` ou `revisar`, `objetos: []` na mudança e nenhum objeto correspondente.
 
+Forma do registro independente da retomada (`$rodada\aceite-nativo.json`; `fontes` tem uma entrada por mudança `nativo-coberto`, `pacotes` uma por ABI exigida no contrato):
+
+```json
+{
+  "base": "<$baseMain>",
+  "inventarioSha256": "<64 hex do inventario-esperado.json desta rodada>",
+  "origemEvidencia": "<relatorio/recibo/URL/data/quem aceitou o pacote nativo da base; evidencia independente, nao autorizacao de geracao>",
+  "contratoVersao": "<COMPONENT_VERSION literal do NativeDependencyManager.kt na base>",
+  "fontes": [
+    { "caminho": "app/src/main/cpp/<arquivo>.h", "sha256": "<SHA-256 do conteudo da fonte na base: linhas unidas por LF, sem quebra final>" }
+  ],
+  "pacotes": [
+    { "abi": "arm64-v8a", "url": "https://.../<pacote>-arm64-v8a.zip", "bytes": 1234, "sha256": "<64 hex do ZIP>" },
+    { "abi": "x86_64", "url": "https://.../<pacote>-x86_64.zip", "bytes": 1234, "sha256": "<64 hex do ZIP>" }
+  ]
+}
+```
+
 ### Bloco do §1.1 — detectar, invalidar o aceite anterior e classificar
 
 ```powershell
@@ -221,6 +249,7 @@ if (-not $rodada -or -not $repo -or $baseMain -notmatch '^[0-9a-f]{40}$') { thro
 $estado.pacotes = [ordered]@{
     classificacao = 'pendente'; base = $baseMain; releaseAnterior = $null; commitAnterior = $null
     arquivos = @(); objetos = @(); preparacaoNativa = $false; provaOk = $false; motivo = 'deteccao em andamento'
+    retomadaNativa = $false; aceiteNativoSha256 = $null
 }
 # Autorizacao nativa e por rodada/base: uma nova deteccao exige autorizacao nova, a parte.
 if ($estado.ContainsKey('autorizacaoNativa')) { $estado.Remove('autorizacaoNativa') }
@@ -296,7 +325,7 @@ try {
     if ($inventario.base -ne $baseMain -or $inventario.releaseAnterior -ne $commitAnterior) { throw 'inventario esperado nao corresponde a base/tag anteriores' }
     if (-not ([string]$inventario.revisaoHumana).Trim()) { throw 'inventario sem revisaoHumana declarada' }
     $classesDados = @('ggml-r2', 'onnx-hf', 'npu-qairt', 'nativo-abi')
-    $classesMudanca = @('ggml-r2', 'onnx-hf', 'npu-qairt', 'nativo-abi', 'preparacao-nativa', 'revisar')
+    $classesMudanca = @('ggml-r2', 'onnx-hf', 'npu-qairt', 'nativo-abi', 'nativo-coberto', 'preparacao-nativa', 'revisar')
     $mudInv = @($inventario.mudancas | Where-Object { $null -ne $_ })
     $objInv = @($inventario.objetos | Where-Object { $null -ne $_ })
     $chavesMud = @($mudInv | ForEach-Object { [string]$_.caminho })
@@ -347,6 +376,11 @@ try {
                 foreach ($padrao in $caminhosPreparacaoNativa) { if ($caminhoMud -match $padrao) { $bateNativo = $true; break } }
                 if (-not $bateNativo) { throw "preparacao-nativa sem fonte de build nativo correspondente: $caminhoMud" }
             }
+            if ($classeMud -eq 'nativo-coberto') {
+                $bateNativo = $false
+                foreach ($padrao in $caminhosPreparacaoNativa) { if ($caminhoMud -match $padrao) { $bateNativo = $true; break } }
+                if (-not $bateNativo) { throw "nativo-coberto sem fonte de build nativo correspondente: $caminhoMud" }
+            }
         }
     }
     foreach ($o in $objInv) {
@@ -367,6 +401,83 @@ try {
         if (-not $norm.Contains([string]$o.sha256)) { throw "sha256 do inventario nao aparece no contrato da base: $($o.id)" }
         if ([string]$o.classe -eq 'onnx-hf' -and -not $norm.Contains([string]$o.revisao)) { throw "revisao do inventario nao aparece no contrato da base: $($o.id)" }
         if ([string]$o.classe -eq 'ggml-r2' -and -not $norm.Contains([string]$o.caminho)) { throw "nome ggml do inventario nao aparece no contrato da base: $($o.id)" }
+    }
+
+    # Retomada nativa: fonte ja coberta por pacote aceito. O registro e independente do recibo
+    # de §1.2/§1.3 e so leva §1.1 a pendente; nao autoriza nem dispara geracao.
+    $mudCobertas = @($mudInv | Where-Object { [string]$_.classe -eq 'nativo-coberto' })
+    $aceiteNativoSha = $null
+    if ($mudCobertas.Count -gt 0) {
+        try {
+            $aceiteNativoArquivo = Join-Path $rodada 'aceite-nativo.json'
+            if (-not (Test-Path -LiteralPath $aceiteNativoArquivo -PathType Leaf)) { throw 'aceite nativo ausente: aceite-nativo.json; fonte sem cobertura comprovada segue preparacao nativa' }
+            $aceiteNativoSha = (Get-FileHash -LiteralPath $aceiteNativoArquivo -Algorithm SHA256).Hash.ToLowerInvariant()
+            $aceiteNativo = Get-Content -LiteralPath $aceiteNativoArquivo -Raw | ConvertFrom-Json -AsHashtable
+            if ($null -eq $aceiteNativo) { throw 'aceite nativo invalido: JSON vazio' }
+            if (-not ([string]$aceiteNativo.base).Trim() -or -not ([string]$aceiteNativo.inventarioSha256).Trim() -or -not ([string]$aceiteNativo.contratoVersao).Trim() -or $null -eq $aceiteNativo.fontes -or $null -eq $aceiteNativo.pacotes) { throw 'aceite nativo sem campos obrigatorios (base/inventarioSha256/origemEvidencia/contratoVersao/fontes/pacotes)' }
+            if ([string]$aceiteNativo.base -ne $baseMain) { throw 'aceite nativo e de outra base' }
+            if ([string]$aceiteNativo.inventarioSha256 -ne $inventarioSha) { throw 'aceite nativo nao corresponde ao inventario desta rodada' }
+            if (-not ([string]$aceiteNativo.origemEvidencia).Trim()) { throw 'aceite nativo sem origemEvidencia da evidencia' }
+            if (-not ($arquivosDaBase -contains 'app/src/main/java/br/gov/sp/pcsp/launcher/NativeDependencyManager.kt')) { throw 'retomada nativa exige NativeDependencyManager.kt alterado desde a tag publicada' }
+
+            $contratoNativoArquivo = 'app/src/main/java/br/gov/sp/pcsp/launcher/NativeDependencyManager.kt'
+            $textoContratoNativo = (@(git -C $repo show "${baseMain}:$contratoNativoArquivo") -join "`n")
+            if ($LASTEXITCODE -ne 0 -or -not $textoContratoNativo.Trim()) { throw "contrato nativo ausente na base: $contratoNativoArquivo" }
+            $mVersaoNativa = [regex]::Match($textoContratoNativo, 'COMPONENT_VERSION\s*=\s*"([^"]+)"')
+            if (-not $mVersaoNativa.Success) { throw 'COMPONENT_VERSION ausente no contrato nativo da base' }
+            $versaoContratoBase = $mVersaoNativa.Groups[1].Value
+            if ([string]$aceiteNativo.contratoVersao -ne $versaoContratoBase) { throw "aceite nativo nao corresponde a versao do contrato da base ($versaoContratoBase)" }
+
+            $abisContrato = New-Object System.Collections.Generic.List[string]
+            foreach ($mAba in [regex]::Matches($textoContratoNativo, '"([A-Za-z0-9_-]+)"\s+to\s+PackageSpec\s*\(')) {
+                $abiAchada = $mAba.Groups[1].Value
+                if (-not $abisContrato.Contains($abiAchada)) { $abisContrato.Add($abiAchada) }
+            }
+            if ($abisContrato.Count -eq 0) { throw 'contrato nativo nao declara ABIs (PackageSpec) na base' }
+            $objsNativosInv = @($objInv | Where-Object { [string]$_.classe -eq 'nativo-abi' })
+            if ($objsNativosInv.Count -eq 0) { throw 'retomada nativa exige objetos nativo-abi no inventario (ZIPs das ABIs)' }
+            $abisObjetosInv = @($objsNativosInv | ForEach-Object { [string]$_.abi })
+            if (@($abisObjetosInv | Sort-Object -Unique).Count -ne $abisObjetosInv.Count) { throw 'inventario com mais de um objeto nativo-abi para a mesma ABI' }
+            if (Compare-Object -ReferenceObject @($abisContrato | Sort-Object) -DifferenceObject @($abisObjetosInv | Sort-Object)) { throw 'objetos nativo-abi do inventario nao cobrem exatamente as ABIs exigidas pelo contrato da base' }
+            foreach ($objNativo in $objsNativosInv) {
+                if (-not $textoContratoNativo.Contains("$($objNativo.origem)/$($objNativo.caminho)")) { throw "url do objeto nativo-abi nao aparece no contrato da base: $($objNativo.id)" }
+            }
+
+            $pacotesAceite = @($aceiteNativo.pacotes | Where-Object { $null -ne $_ })
+            $abisVistasAceite = @{}
+            foreach ($pacoteAceite in $pacotesAceite) {
+                $abiAceite = [string]$pacoteAceite.abi
+                if (-not $abiAceite.Trim() -or $abisVistasAceite.ContainsKey($abiAceite)) { throw "aceite nativo com ABI vazia ou duplicada: $abiAceite" }
+                $abisVistasAceite[$abiAceite] = $true
+                $objsDaAbi = @($objsNativosInv | Where-Object { [string]$_.abi -eq $abiAceite })
+                if ($objsDaAbi.Count -ne 1) { throw "aceite nativo cita ABI nao exigida pelo inventario/contrato: $abiAceite" }
+                $objDaAbi = $objsDaAbi[0]
+                if ([string]$pacoteAceite.url -ne "$($objDaAbi.origem)/$($objDaAbi.caminho)") { throw "URL do ZIP do aceite nativo diverge do contrato para $abiAceite" }
+                if ($null -eq $pacoteAceite.bytes -or $pacoteAceite.bytes -is [string] -or -not ($pacoteAceite.bytes -is [long] -or $pacoteAceite.bytes -is [int]) -or [long]$pacoteAceite.bytes -ne [long]$objDaAbi.bytes) { throw "bytes do ZIP do aceite nativo divergem do contrato para $abiAceite" }
+                if ([string]$pacoteAceite.sha256 -ne [string]$objDaAbi.sha256) { throw "sha256 do ZIP do aceite nativo diverge do contrato para $abiAceite" }
+            }
+            foreach ($abiExigida in $abisContrato) { if (-not $abisVistasAceite.ContainsKey($abiExigida)) { throw "aceite nativo sem ZIP da ABI exigida: $abiExigida" } }
+
+            $fontesAceite = @($aceiteNativo.fontes | Where-Object { $null -ne $_ })
+            $chavesFontesAceite = @($fontesAceite | ForEach-Object { [string]$_.caminho })
+            $caminhosCobertos = @($mudCobertas | ForEach-Object { [string]$_.caminho } | Sort-Object)
+            if ($chavesFontesAceite.Count -ne $caminhosCobertos.Count -or (Compare-Object -ReferenceObject @($chavesFontesAceite | Sort-Object -Unique) -DifferenceObject $caminhosCobertos)) { throw 'aceite nativo nao cobre exatamente as mudancas nativo-coberto do inventario' }
+            if (@($chavesFontesAceite | Sort-Object -Unique).Count -ne $chavesFontesAceite.Count) { throw 'aceite nativo com fonte duplicada' }
+            foreach ($fonteAceite in $fontesAceite) {
+                $caminhoFonte = [string]$fonteAceite.caminho
+                $linhasFonte = @(git -C $repo show "${baseMain}:$caminhoFonte")
+                if ($LASTEXITCODE -ne 0 -or $linhasFonte.Count -eq 0) { throw "fonte coberta nao existe na base candidata: $caminhoFonte" }
+                $textoFonte = $linhasFonte -join "`n"
+                if (-not $textoFonte) { throw "fonte coberta vazia na base candidata: $caminhoFonte" }
+                $shaFonte = [System.Security.Cryptography.SHA256]::Create()
+                try { $hashFonte = $shaFonte.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($textoFonte)) } finally { $shaFonte.Dispose() }
+                $shaFonteCalc = [System.BitConverter]::ToString($hashFonte).Replace('-', '').ToLowerInvariant()
+                if ([string]$fonteAceite.sha256 -notmatch '^[0-9a-f]{64}$' -or [string]$fonteAceite.sha256 -ne $shaFonteCalc) { throw "conteudo da fonte coberta diverge do aceite nativo: $caminhoFonte" }
+            }
+        } catch {
+            $estado.pacotes.preparacaoNativa = $true
+            throw
+        }
     }
 } catch {
     $estado.pacotes.classificacao = 'revisar'
@@ -398,11 +509,15 @@ $estado.pacotes.provaOk = $false
 $estado.pacotes.objetos = @($inventario.objetos | ForEach-Object { [string]$_.id })
 $estado.pacotes.inventarioSha256 = $inventarioSha
 $estado.pacotes.motivo = 'aguardando prova remota (§1.2) e validacao (§1.3)'
+if ($mudCobertas.Count -gt 0) {
+    $estado.pacotes.retomadaNativa = $true
+    $estado.pacotes.aceiteNativoSha256 = $aceiteNativoSha
+}
 $estado | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
 "PACOTES PENDENTES: $($estado.pacotes.objetos.Count) objeto(s) esperado(s) de $versaoAnterior..$baseMain; colete a prova (§1.2) e valide (§1.3); §2.1 bloqueado ate o aceite"
 ```
 
-- Resultado: `sem-mudanca` (final; §2.1 liberado sem prova/download), `pendente` (só §1.2 e depois §1.3 liberam o §2.1) ou `revisar` (`motivo` registrado; bloqueia). O bloco sobrescreve `$estado.pacotes` **antes** de qualquer consulta e grava `pendente` já no início: uma falha posterior nunca preserva um aceite antigo. Também remove `autorizacaoNativa`: nova detecção exige autorização nativa nova, dada à parte. `preparacaoNativa=true` só sai de `preparacao-nativa`; nunca de `ggml-r2`, `onnx-hf`, `npu-qairt` ou `nativo-abi`.
+- Resultado: `sem-mudanca` (final; §2.1 liberado sem prova/download), `pendente` (só §1.2 e depois §1.3 liberam o §2.1) ou `revisar` (`motivo` registrado; bloqueia). O bloco sobrescreve `$estado.pacotes` **antes** de qualquer consulta e grava `pendente` já no início: uma falha posterior nunca preserva um aceite antigo. Também remove `autorizacaoNativa`: nova detecção exige autorização nativa nova, dada à parte. `preparacaoNativa=true` só sai de `preparacao-nativa` ou de cobertura `nativo-coberto` não comprovada; nunca de classe de dado. `nativo-coberto` válido grava `pendente` com `retomadaNativa=true` e `aceiteNativoSha256` (sem `preparacaoNativa`, sem autorizar geração); §§1.2–1.3 continuam obrigatórios.
 
 ### 1.2 Coleta da prova remota (somente com `classificacao = pendente`)
 
@@ -492,6 +607,12 @@ try {
     if (-not (Test-Path -LiteralPath $provaArquivo -PathType Leaf)) { throw "prova ausente: $provaArquivo" }
     $inventarioSha = (Get-FileHash -LiteralPath $inventarioArquivo -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($estado.pacotes.inventarioSha256 -ne $inventarioSha) { throw 'inventario mudou depois do §1.1; refaca a deteccao/classificacao' }
+    if ($estado.pacotes.retomadaNativa -eq $true) {
+        $aceiteRetomadaArquivo = Join-Path $rodada 'aceite-nativo.json'
+        if (-not (Test-Path -LiteralPath $aceiteRetomadaArquivo -PathType Leaf)) { throw 'aceite nativo da retomada ausente depois do §1.1; refaca a deteccao' }
+        $aceiteRetomadaSha = (Get-FileHash -LiteralPath $aceiteRetomadaArquivo -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($aceiteRetomadaSha -ne [string]$estado.pacotes.aceiteNativoSha256) { throw 'aceite nativo da retomada mudou depois do §1.1; refaca a deteccao' }
+    }
     $inventario = Get-Content -LiteralPath $inventarioArquivo -Raw | ConvertFrom-Json -AsHashtable
     if ($inventario.base -ne $baseMain -or $inventario.releaseAnterior -ne $estado.pacotes.commitAnterior) { throw 'inventario nao corresponde a base/tag anteriores' }
     $objetosInv = @($inventario.objetos | Where-Object { $null -ne $_ })
@@ -618,7 +739,7 @@ try {
 }
 ```
 
-> **Escopo da prova:** `classificacao = 'aceita'` atesta que o recibo e o artefato baixado correspondem exatamente ao inventário esperado conferido na base. Ela não repete a verificação remota (feita no §1.2), não autoriza release e não substitui os controles de aceite do APK (§§5–6). Se o inventário ou o contrato mudou, `§1.3` recusa e é preciso refazer a partir do §1.1.
+> **Escopo da prova:** `classificacao = 'aceita'` atesta que o recibo e o artefato baixado correspondem exatamente ao inventário esperado conferido na base. Ela não repete a verificação remota (feita no §1.2), não autoriza release e não substitui os controles de aceite do APK (§§5–6). Se o inventário ou o contrato mudou, `§1.3` recusa e é preciso refazer a partir do §1.1. O `aceite-nativo.json` da retomada só leva o §1.1 a `pendente`; não substitui esta prova nem libera o §2.1.
 
 ## 2. Bump da versão (3 lugares, SEMPRE juntos) — na worktree de preparação
 
@@ -750,7 +871,7 @@ if ($alteracoes.Count -ne 2) { throw "apos o gate, esperados so os dois arquivos
 
 ### 3.1 Mudança nativa: fluxo próprio, fora do PR somente de versão (regras preservadas)
 
-A geração/aceitação de pacote nativo é preparação **separada** e não faz parte do PR somente de versão. O §3.1 só se aplica quando o §1.1 registrou `classificacao = 'revisar'` e `preparacaoNativa = true` (mudança em fonte/script de build nativo que exige pacote novo) **e** existe autorização explícita e separada do dono para preparar nativos nesta rodada: grave `$estado.autorizacaoNativa = $true` somente nesse caso (nunca a derive do aceite de prova nem de `ggml-r2`, `onnx-hf`, `npu-qairt` ou `nativo-abi`). O §1.1 remove essa chave a cada nova detecção; a autorização vale só para a base/rodada em que foi dada. Sem essa autorização, pare o roteiro de versão e informe. Com o pacote novo aceito e o contrato na base, a classificação é refeita do §1.1 e a prova remota do §1.2/§1.3 continua obrigatória antes do bump. Este roteiro não autoriza gerar nem enviar pacote por conta própria.
+A geração/aceitação de pacote nativo é preparação **separada** e não faz parte do PR somente de versão. O §3.1 só se aplica quando o §1.1 registrou `classificacao = 'revisar'` e `preparacaoNativa = true` (mudança em fonte/script de build nativo que exige pacote novo) **e** existe autorização explícita e separada do dono para preparar nativos nesta rodada: grave `$estado.autorizacaoNativa = $true` somente nesse caso (nunca a derive do aceite de prova nem de `ggml-r2`, `onnx-hf`, `npu-qairt` ou `nativo-abi`). O §1.1 remove essa chave a cada nova detecção; a autorização vale só para a base/rodada em que foi dada. Sem essa autorização, pare o roteiro de versão e informe. Com o pacote novo aceito e o contrato na base, a classificação é refeita do §1.1 como `nativo-coberto` + `aceite-nativo.json` (ver §1.1): isso zera `preparacaoNativa` e não recria a autorização; a prova remota do §1.2/§1.3 continua obrigatória antes do bump. Este roteiro não autoriza gerar nem enviar pacote por conta própria.
 
 Quando somente o Whisper muda, preservar por conteúdo todos os demais componentes do último pacote publicado, inclusive o SKEL Hexagon da ferramenta Texto. A versão base vem do contrato vigente e a versão do pacote focal é a seguinte — **não há número fixo neste roteiro; não copie `v13→v14` de exemplo antigo**:
 
