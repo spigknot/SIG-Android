@@ -29,7 +29,7 @@ class StreamingEmuladoTest {
     )
 
     @Test
-    fun textoDoWhisperCppDizOsNumerosMedidosNoPc() {
+    fun textoDoWhisperCppDizOsNumerosMedidosNoAparelhoDeTeste() {
         val baseCpp = PreviewBlockRouteAdmission.decide(
             PreviewBlockModel.BASE, PreviewBlockRoute.WHISPER_CPP,
         )
@@ -38,11 +38,13 @@ class StreamingEmuladoTest {
         assertEquals(StreamingEmuladoHelp.CPP_BASE_TEXT, t)
         assertTrue(t.contains("whisper.cpp"))
         assertTrue("usa prévia (variante D)", t.contains("como prévia"))
-        assertTrue("intervalo mediano da D (5,0 a 6,7 s)", t.contains("5,0 a 6,7 s"))
-        assertTrue("maior intervalo da D (14,7 a 23,2 s)", t.contains("14,7 a 23,2 s"))
-        assertTrue("tempo depois do Parar medido (6,1 a 9,6 s)", t.contains("6,1 a 9,6 s"))
-        assertTrue("WER medido (16 a 20 erros)", t.contains("16 a 20 erros"))
-        assertTrue("sem trecho perdido de 6+ palavras", t.contains("sem perder trechos de 6"))
+        assertTrue("diz que é o aparelho de teste", t.contains("aparelho de teste (PJA110)"))
+        assertTrue("primeiro texto medido no PJA110 (16,0 a 16,9 s)", t.contains("16,0 e 16,9 s"))
+        assertTrue("maior intervalo medido no PJA110 (16,3 a 16,9 s)", t.contains("16,3 e 16,9 s"))
+        assertTrue("tempo depois do Parar medido no PJA110 (6,2 a 6,9 s)", t.contains("6,2 e 6,9 s"))
+        assertTrue("erros medidos (cerca de 20 a cada 100)", t.contains("cerca de 20 erros a cada 100 palavras"))
+        assertTrue("sem trecho perdido de 6+ palavras", t.contains("sem perder trechos de 6 ou mais palavras"))
+        assertFalse("não usa mais os números antigos do PC", t.contains("5,0 a 6,7 s") || t.contains("14,7 a 23,2 s") || t.contains("6,1 a 9,6 s"))
         assertFalse("não afirma mais o texto da variante C", t.contains("sem prévia"))
         assertFalse(t.contains("até 3 s depois de tocar em Parar"))
         assertEquals(19.66, StreamingEmuladoHelp.INT4B_D_WER_N1A_PCT, 0.0)
@@ -65,13 +67,18 @@ class StreamingEmuladoTest {
         assertTrue(tinyCpp.available)
         assertFalse(tinyCpp.sessionMeasured)
         assertEquals(StreamingEmuladoHelp.CPP_BLOCK_ONLY_TEXT, StreamingEmuladoHelp.text(tinyCpp))
-        assertTrue(StreamingEmuladoHelp.text(tinyCpp).contains("ainda não foram medidos"))
+        assertTrue(StreamingEmuladoHelp.text(tinyCpp).contains("Medido no aparelho de teste com o modelo Tiny"))
+        assertTrue(StreamingEmuladoHelp.text(tinyCpp).contains("cerca de 11 s"))
+        assertTrue(StreamingEmuladoHelp.text(tinyCpp).contains("cerca de 3 s"))
+        assertFalse(StreamingEmuladoHelp.text(tinyCpp).contains("ainda não foram medidos"))
 
         // Aviso de streaming direto só quando o emulado foi pedido e a rota bloqueou.
         val pedidoBloqueado = StreamingEmuladoDecision.decidir(true, "small", admissaoNaoMedido)
         val warning = StreamingEmuladoHelp.directModeWarning(pedidoBloqueado)
         assertTrue(warning!!.contains("streaming direto"))
-        assertTrue(warning.contains("pode ser parcial ou faltar"))
+        assertTrue(warning.contains("ainda não foi medida"))
+        assertTrue(warning.contains("texto pode sair incompleto"))
+        assertFalse(warning.contains("pode ser parcial ou faltar"))
         assertEquals(null, StreamingEmuladoHelp.directModeWarning(
             StreamingEmuladoDecision.decidir(true, "Base", baseCpp),
         ))
@@ -90,7 +97,8 @@ class StreamingEmuladoTest {
         assertTrue(t.contains("Desmarcado: streaming direto"))
         assertTrue(t.contains("cerca de 8 a cada 100 palavras"))
         assertTrue(t.contains("entre 23 e 36"))
-        assertTrue(t.contains("até 3 s depois de tocar em Parar"))
+        assertTrue(t.contains("O tempo depois de tocar em Parar varia com o modelo, a rota e o aparelho."))
+        assertFalse(t.contains("até 3 s depois de tocar em Parar"))
         assertTrue(t.contains("Sua escolha fica salva."))
         assertFalse(t.contains("Indisponível neste modelo ou rota"))
         // Números vêm das constantes medidas (ASW7B P2b 7,6462%; ASW6B5 22,71%;
@@ -257,4 +265,3 @@ class StreamingEmuladoTest {
         )
     }
 }
-
