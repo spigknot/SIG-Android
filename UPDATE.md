@@ -25,6 +25,15 @@
 > pacote** provado e a validar **cada arquivo do manifesto** (nome não vazio, bytes > 0,
 > SHA-256 de 64 hexadecimais); a lista de declarantes externos ganhou os catálogos e
 > origens de Whisper (ggml no R2, ONNX no HF, contratos NPU por modelo).
+>
+> **Auditoria INT-18 (28/12/2026):** o §1 virou três etapas: **§1.1** detecta e classifica
+> (grava `pendente`, invalidando o aceite anterior, ou `sem-mudanca`, ou `revisar`);
+> **§1.2** só então coleta a prova remota; **§1.3** valida o recibo contra um inventário
+> esperado conferido na base candidata (independente do recibo) e só então grava `aceita`.
+> Cobertura exata por identidade (falta, duplicata ou objeto alheio bloqueiam), bytes,
+> SHA-256 e, em ZIP, membros contra o manifesto real. O §2.1 recusa classificação
+> ausente, pendente, falha, revisar ou de outra base. A linha histórica da INT-17 foi
+> corrigida: na INT-16 só `pacotes: []` passava; `pacotes` ausente já falhava.
 
 ---
 
@@ -32,9 +41,11 @@
 
 ```text
 fetch de origin/main e conferencia da base (esperada = $baseEsperada)
- -> conferir pacotes externos: release publicada anterior (tag REAL) x base candidata (§1.1)
-    -> se houver mudanca nativa: prova remota (HEAD/tamanho, download/SHA-256, manifesto por arquivo) antes do bump (§1.2)
-    -> se exigir pacote novo nao aceito: PARAR e encaminhar ao fluxo nativo proprio (§3.1), sem gerar/enviar nada
+ -> §1.1 detectar mudancas desde o commit real da tag publicada e classificar por ggml/R2, ONNX/HF (revisao fixada), NPU/QAIRT e pacote nativo por ABI; gravar pendencia invalidando aceite anterior (ou sem-mudanca, ou revisar)
+    -> §1.2, so com classificacao pendente: coletar a prova remota de cada objeto esperado (HEAD/tamanho, download/SHA-256, manifesto real do ZIP)
+    -> §1.3 validar o recibo contra o inventario esperado conferido na base (identidade/bytes/SHA/membros); so entao gravar aceita
+    -> §2.1 so libera com classificacao sem-mudanca ou aceita da base candidata; ausente/pendente/falha/revisar/outra base = PARAR
+    -> preparacao nativa necessaria (classificacao revisar + preparacaoNativa=true): §3.1 somente com autorizacao explicita e separada; ggml/ONNX nao geram nativo
  -> worktree de PREPARACAO (nova, de origin/main; local.properties, hook, limpa)
  -> bump da versao (3 lugares: APP_VERSION, versionCode, versionName)
  -> gate na preparacao: testDebugUnitTest --rerun + lintDebug --rerun + assembleDebug --rerun
@@ -89,7 +100,7 @@ fetch de origin/main e conferencia da base (esperada = $baseEsperada)
 7. **PR + CI verde antes da main, e CI verde da main antes da release**: o commit da versão vai primeiro para `release/<versão>`; só depois de o PR e o CI de push da `main` passarem no mesmo commit a release é criada. Só o commit aprovado (`$commitVersao`) pode ir à `main`, por push direto sem força.
 8. **NUNCA embutir chaves de API** no código/APK (campos nascem vazios; o usuário digita nas configurações). Não commitar `local.properties`, `release/r2_config.json` nem `app/src/main/assets` com segredos. Não expor credenciais em exemplos, saídas ou logs.
 9. **NUNCA `System.load` manual** das libs do pacote nativo (SIGSEGV) — o FFmpegKit carrega via `sig.native.library.dir`. `smart-exception-java 0.2.1` é OBRIGATÓRIO no build.gradle (vacina `FfmpegKitClasspathTest`).
-10. **Pacote externo do R2 é condicional e a classificação usa a última release publicada.** Antes do bump (§1.1), identifique a **release publicada anterior** e o **commit real da tag** e compare esse commit com a base candidata, em **contratos, fontes nativos e artefatos relevantes** — não só em `NativeDependencyManager.kt` nem no diff dos dois arquivos do bump. Mudança nativa já integrada à `main` desde a última release aparece nessa comparação. Sem mudança externa: release somente do APK, não há prova de pacote a exigir e NÃO se gera ZIP local. Com mudança em objeto do R2 (NPU, QAIRT ou nativo), **antes do bump**: `HEAD` do objeto com o tamanho declarado, download com SHA-256 igual à constante do código e, se o ZIP tiver `manifest.json`, bytes e SHA-256 de CADA arquivo listado; divergência ou prova ausente = parar (§1.2). Se exigir pacote novo ainda não aceito, **pare e encaminhe ao fluxo nativo próprio** (§3.1): este roteiro não gera, não aceita e não envia pacote; o PR somente de versão tem só os dois arquivos do bump.
+10. **Pacote externo é condicional e classificado contra o commit real da última release publicada.** Antes do bump, o §1.1 detecta mudanças desde a tag publicada e classifica cada mudança relevante por família — `ggml-r2` (arquivos ggml avulsos), `onnx-hf` (revisão HF fixada), `npu-qairt` (ZIPs NPU/QAIRT) e `nativo-abi` (ZIP do pacote nativo por ABI) — usando o inventário esperado preparado e revisado a partir dos contratos da base candidata. `preparacao-nativa` é só para fonte/script de build nativo que exija pacote novo: registra `revisar` + `preparacaoNativa=true` e encaminha ao §3.1 apenas com autorização explícita e separada; `revisar` é impacto não delimitado, sem prova. Os dados exigem prova remota exata de cada objeto (identidade, bytes, SHA-256; ZIP também contra o manifesto real e membros) antes do bump; cobertura exata, sem faltante, duplicata ou objeto alheio. `sem-mudanca` não exige prova nem download. O §1.3 só aceita o recibo contra o inventário e o §2.1 só permite bump com `sem-mudanca` ou `aceita` da base candidata. Este roteiro não gera, não aceita e não envia pacote; o PR somente de versão contém só os arquivos do bump.
 11. Não inventar resultados nem números: tudo que for reportado deve vir da saída real dos comandos.
 12. Se QUALQUER etapa executada falhar: PARE imediatamente e reporte o erro exato (mensagem + o comando que falhou), registrando o estado; não contorne por conta própria fora deste documento. Em caso de release com rascunho/upload interrompido, não publique às cegas (§6.2).
 13. Nunca use `--force`, `--no-verify`, merge commit, squash ou reescrita; o hook (`core.hooksPath = .githooks`) roda normal. Não realinhe nem mova branch local.
@@ -151,27 +162,75 @@ $estado | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $estadoArquivo -Enc
 "PREPARACAO OK: $prep (base $baseMain)"
 ```
 
-## 1.1 Pacotes externos do R2 — última release publicada × base candidata (ANTES do bump)
+## 1.1 Detecção e classificação — última release publicada × base candidata (ANTES do bump)
 
-A classificação de pacote externo **não** se decide pelo diff do bump (`$baseMain..HEAD`, que só tem os dois arquivos de versão). Identifique a **release publicada anterior** (`isLatest` antes desta rodada) e o **commit real da tag** dela (a linha `^{}` quando a tag é anotada; a linha direta quando é leve, como no remoto atual). Compare esse commit com a base candidata (`$baseMain`) em **contratos, fontes nativos e artefatos relevantes** (listados no bloco). Assim uma mudança nativa **já integrada à `main` desde a última release** aparece e exige prova — mesmo que o bump mexa só em `app/build.gradle` e `AppUpdateChecker.kt`.
+A classificação **não** se decide pelo diff do bump (`$baseMain..HEAD`, que só tem os arquivos de versão). Identifique a **release publicada anterior** (`isLatest` antes desta rodada) e o **commit real da tag** dela (a linha `^{}` quando a tag é anotada; a linha direta quando é leve, como no remoto atual). Compare esse commit com a base candidata (`$baseMain`) nos **contratos, fontes nativas e artefatos relevantes**.
 
-- **Sem mudança nativa/contrato desde a release publicada:** release somente do APK; não há prova de pacote a exigir e não se gera ZIP local.
-- **Com mudança em objeto do R2 (NPU, QAIRT, nativo ou modelo baixado):** antes do bump, conferir tamanho remoto (HEAD), download e SHA-256 contra o contrato; nos ZIPs com `manifest.json`, conferir tamanho e SHA-256 de **cada arquivo listado** (§1.2). Divergência ou prova ausente = **parar**.
-- **Se exigir pacote novo ainda não aceito:** a preparação nativa é fluxo próprio (§3.1) e fica fora do PR somente-APK. Pare e encaminhe — este roteiro não autoriza gerar, aceitar nem enviar pacote. O PR de versão contém só os dois arquivos do bump.
+A ordem é obrigatória: **§1.1 detecta e classifica** (grava `pendente` e invalida qualquer aceite anterior, ou grava `sem-mudanca`, ou para em `revisar`); **§1.2** só então coleta a prova remota; **§1.3** valida o recibo e só então grava `aceita`. O **§2.1** recusa classificação ausente, `pendente`, `falha`, `revisar` ou de outra base. Sem mudança relevante não há download nem prova.
+
+### Inventário esperado (preparado e revisado à mão, independente do recibo)
+
+Quando houver mudança relevante, crie em `$rodada\inventario-esperado.json` a tabela **esperada** — preparada por revisão humana a partir dos contratos da **base candidata**, com referência ao arquivo/símbolo, à base e à tag anterior. Ela **não** é derivada do recibo e não é produzida por parser de Kotlin. O §1.1 confere que o inventário cobre exatamente os caminhos relevantes e que cada `contrato.trecho` existe literalmente no arquivo da base; a ligação símbolo → objeto e a delimitação do impacto são **conferência humana** (declarada em `revisaoHumana`). O validador não parseia Kotlin nem descobre objetos sozinho.
+
+| classe | objeto esperado | identidade (origem + …) | prova | gera nativo? |
+|---|---|---|---|---|
+| `ggml-r2` | cada arquivo ggml avulso no R2 (ex.: `ggml-tiny.bin`) | origem = base URL do R2 + `caminho` = nome do arquivo | bytes/SHA do arquivo externo; `manifesto.arquivos` com **um** registro igual ao arquivo | **não** |
+| `onnx-hf` | cada arquivo ONNX/tokenizer/config do modelo | origem = URL do repositório HF + `revisao` = commit fixado de 40 hex + `caminho` no repo (`onnx/…` ou raiz) | URL exata `/resolve/<revisão>/<caminho>`, bytes/SHA; `manifesto.arquivos` com **um** registro igual ao arquivo | **não** |
+| `npu-qairt` | cada ZIP de pacote NPU/QAIRT referenciado pelo contrato (por família/modelo/versão) | origem + `caminho` do ZIP | bytes/SHA do ZIP + membros contra o `manifest.json` real | **não** |
+| `nativo-abi` | cada ZIP do pacote nativo por ABI (`arm64-v8a`, `x86_64`) já publicado e referenciado pelo contrato | origem + `caminho` do ZIP + `abi` | bytes/SHA do ZIP + membros contra o `manifest.json` real | **não** (contrato de pacote já publicado) |
+| `preparacao-nativa` | mudança em fonte/script de build nativo que exige **novo** pacote (ex.: `app/src/main/cpp/…`, `scripts/build-android-native-dependencies.ps1`, `scripts/build-whisper-native-update.py`) | caminho da mudança; **não** lista objetos de prova | não há prova de pacote publicado que cubra fonte nova: §1.1 grava `revisar` + `preparacaoNativa=true` e bloqueia | **sim, só §3.1** (autorização explícita e separada) |
+| `revisar` | impacto não delimitável, contrato ambíguo ou pacote novo de NPU/QAIRT ainda não aceito | — | **pare para revisão humana**; não aceite pacote genérico nem invente objeto | não automaticamente |
+
+- **Cobertura exata:** cada `mudancas[].caminho` é um dos caminhos relevantes (os mesmos padrões de `$caminhosExternos` do bloco); para cada `caminho`, declare `classe` e `objetos` (ids do inventário) que a mudança pode alterar naquele contrato. Monte o inventário comparando o contrato da base candidata com o da tag anterior (`git diff $commitAnterior $baseMain -- <arquivo>`): o que mudou de endereço, revisão, bytes ou SHA-256 precisa estar em `objetos`. Liste todos os objetos afetados — na dúvida sobre o impacto, use `classe: "revisar"` e pare. Objeto esperado sem mudança relacionada, mudança sem objeto, classe divergente, id duplicado ou objeto fora da lista = revisão (não aceite).
+- **Evidência na base:** cada `objetos[]` tem `id`, `classe`, `origem`, `caminho`, `bytes`, `sha256` (64 hex minúsculos) e, quando couber, `revisao` (ONNX, 40 hex fixados) ou `abi` (só `nativo-abi`). `contrato.arquivo` é relativo à raiz do repositório; `contrato.simbolo` é o símbolo/constante que declara o objeto; `contrato.trecho` são as linhas desse arquivo na **base candidata** que carregam a identidade, os bytes e o SHA-256 (copie literalmente, inclusive quebras de linha e indentação). O bloco exige que `trecho` exista em `git show "$baseMain:$arquivo"`, que `simbolo` apareça no arquivo e que o trecho (sem `_`) contenha os `bytes`, o `sha256` e, para ONNX, a `revisao`; para ggml, o nome do arquivo. Referências de leitura (não fixam valores aqui): `WhisperLocalCatalog.kt` (`ggmlFileName/ggmlBytes/ggmlSha256`), `WhisperOrtModelCatalog.kt` (`REVISION*`, `Entry`) e `WhisperOrtModelDownload.kt` (`basePara`, `caminhoRemoto`), `WhisperNpuModelos.kt` (`Contrato.zipBytes/zipSha256`), `NativeDependencyManager.kt` (`packages`, `PackageSpec`) e `QairtDependencyManager.kt` (`PACKAGE_URL/PACKAGE_SHA256/PACKAGE_BYTES`).
+
+Forma do inventário (placeholders entre `< >`; **não** use valores fictícios como reais):
+
+```json
+{
+  "base": "<$baseMain>",
+  "releaseAnterior": "<$commitAnterior>",
+  "revisaoHumana": "<quem> conferiu em <data>, na base e na tag anterior: <arquivo:símbolo> -> <objeto>; confere também <o que depende de conferência humana>",
+  "mudancas": [
+    { "caminho": "app/src/main/java/br/gov/sp/pcsp/launcher/WhisperLocalInstall.kt",
+      "classe": "ggml-r2", "objetos": ["ggml:<arquivo>.bin"] }
+  ],
+  "objetos": [
+    { "id": "ggml:<arquivo>.bin", "classe": "ggml-r2",
+      "origem": "https://pub-6476622beda24c82875cb84f11f660ea.r2.dev/models/whisper",
+      "caminho": "<arquivo>.bin", "bytes": 1234, "sha256": "<64 hex>",
+      "contrato": { "arquivo": "app/src/main/java/br/gov/sp/pcsp/launcher/WhisperLocalCatalog.kt",
+        "simbolo": "ggmlSha256",
+        "trecho": "<linhas literais do contrato na base, com ggmlFileName, ggmlBytes e ggmlSha256>" } }
+  ]
+}
+```
+
+Para `onnx-hf` acrescente `"revisao": "<40 hex>"` ao objeto; para `nativo-abi`, `"abi": "arm64-v8a"` ou `"x86_64"`. Para `preparacao-nativa` ou `revisar`, `objetos: []` na mudança e nenhum objeto correspondente.
+
+### Bloco do §1.1 — detectar, invalidar o aceite anterior e classificar
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 $estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
 $estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
 $rodada = $estado.rodada; $repo = $estado.repo; $baseMain = $estado.baseMain
+if (-not $rodada -or -not $repo -or $baseMain -notmatch '^[0-9a-f]{40}$') { throw 'estado sem rodada/repo/baseMain validos' }
+
+# Invalida qualquer aceite anterior ANTES de revalidar; falha posterior nao o restaura.
+$estado.pacotes = [ordered]@{
+    classificacao = 'pendente'; base = $baseMain; releaseAnterior = $null; commitAnterior = $null
+    arquivos = @(); objetos = @(); preparacaoNativa = $false; provaOk = $false; motivo = 'deteccao em andamento'
+}
+# Autorizacao nativa e por rodada/base: uma nova deteccao exige autorizacao nova, a parte.
+if ($estado.ContainsKey('autorizacaoNativa')) { $estado.Remove('autorizacaoNativa') }
+$estado | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
 
 $remoto = (git -C $repo remote get-url origin | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $remoto -notmatch '^https://github\.com/spigknot/SIG-Android(\.git)?$') { throw "origin nao e o repositorio do SIG: $remoto" }
-
 $ultima = @(gh release list --repo spigknot/SIG-Android --limit 1 --json tagName,isLatest | ConvertFrom-Json)
 if ($LASTEXITCODE -ne 0 -or $ultima.Count -ne 1 -or -not $ultima[0].isLatest) { throw 'nao foi possivel ler a release publicada anterior (isLatest)' }
 $versaoAnterior = [string]$ultima[0].tagName
-
 $refsTag = @(git -C $repo ls-remote origin "refs/tags/$versaoAnterior" "refs/tags/$versaoAnterior^{}")
 if ($LASTEXITCODE -ne 0 -or $refsTag.Count -lt 1) { throw "nao foi possivel ler a tag publicada $versaoAnterior no remoto" }
 $tagPeel = @($refsTag | Where-Object { $_ -match '\^\{\}$' }) | Select-Object -First 1
@@ -179,6 +238,8 @@ if ($tagPeel) { $commitAnterior = ($tagPeel -split '\s+')[0] } else { $commitAnt
 if ($commitAnterior -notmatch '^[0-9a-f]{40}$') { throw "commit real da tag $versaoAnterior invalido: $commitAnterior" }
 git -C $repo cat-file -e "$commitAnterior^{commit}"
 if ($LASTEXITCODE -ne 0) { throw "commit $commitAnterior da tag $versaoAnterior nao existe localmente; fetch da tag e repita" }
+$arquivosDaBase = @(git -C $repo diff --name-only $commitAnterior $baseMain)
+if ($LASTEXITCODE -ne 0) { throw "git diff $commitAnterior $baseMain falhou" }
 
 $caminhosExternos = @(
     '^app/src/main/cpp/',
@@ -200,70 +261,364 @@ $caminhosExternos = @(
     '^app/src/main/java/br/gov/sp/pcsp/launcher/WhisperNpuPacoteQuant\.kt$',
     '^app/src/main/java/br/gov/sp/pcsp/launcher/ModelIdentityGate\.kt$'
 )
-$arquivosDaBase = @(git -C $repo diff --name-only "$commitAnterior" $baseMain)
-if ($LASTEXITCODE -ne 0) { throw "git diff $commitAnterior $baseMain falhou" }
-$mudancaNativa = New-Object System.Collections.Generic.List[string]
+$caminhosPreparacaoNativa = @(
+    '^app/src/main/cpp/',
+    '^scripts/build-android-native-dependencies\.ps1$',
+    '^scripts/build-whisper-native-update\.py$'
+)
+$relevantes = New-Object System.Collections.Generic.List[string]
 foreach ($arquivo in $arquivosDaBase) {
     foreach ($padrao in $caminhosExternos) {
-        if ($arquivo -match $padrao) { $mudancaNativa.Add($arquivo); break }
+        if ($arquivo -match $padrao) { $relevantes.Add([string]$arquivo); break }
     }
+}
+$relevantes = @($relevantes | Sort-Object -Unique)
+$estado.pacotes.releaseAnterior = $versaoAnterior
+$estado.pacotes.commitAnterior = $commitAnterior
+$estado.pacotes.arquivos = @($relevantes)
+
+if ($relevantes.Count -eq 0) {
+    $estado.pacotes.classificacao = 'sem-mudanca'
+    $estado.pacotes.motivo = 'nenhuma mudanca relevante desde a tag publicada'
+    $estado | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+    'PACOTES: sem mudanca relevante desde a release publicada; §2.1 liberado sem prova nem download'
+    return
 }
 
-$provaArquivo = Join-Path $rodada 'pacotes-externos-provados.json'
-$prova = $null
-if (Test-Path -LiteralPath $provaArquivo -PathType Leaf) {
-    $prova = Get-Content -LiteralPath $provaArquivo -Raw | ConvertFrom-Json -AsHashtable
-}
-if ($mudancaNativa.Count -gt 0) {
-    if (-not $prova -or -not $prova.ok) { throw "mudanca nativa exige prova de pacote (HEAD+tamanho, download+SHA-256, manifesto por arquivo) ausente: $provaArquivo" }
-    if ($prova.base -ne $baseMain -or $prova.releaseAnterior -ne $commitAnterior) { throw 'prova de pacote nao corresponde a esta base/release anterior' }
-    foreach ($arquivo in $mudancaNativa) {
-        if (@($prova.mudancas) -notcontains $arquivo) { throw "mudanca nativa sem prova: $arquivo" }
+$inventarioArquivo = Join-Path $rodada 'inventario-esperado.json'
+$inventarioSha = $null
+$inventario = $null
+try {
+    # Inventario manual, preparado a partir dos contratos da BASE CANDIDATA (nunca do recibo).
+    if (-not (Test-Path -LiteralPath $inventarioArquivo -PathType Leaf)) { throw "inventario esperado ausente: $inventarioArquivo" }
+    $inventarioSha = (Get-FileHash -LiteralPath $inventarioArquivo -Algorithm SHA256).Hash.ToLowerInvariant()
+    $inventario = Get-Content -LiteralPath $inventarioArquivo -Raw | ConvertFrom-Json -AsHashtable
+    if ($inventario.base -ne $baseMain -or $inventario.releaseAnterior -ne $commitAnterior) { throw 'inventario esperado nao corresponde a base/tag anteriores' }
+    if (-not ([string]$inventario.revisaoHumana).Trim()) { throw 'inventario sem revisaoHumana declarada' }
+    $classesDados = @('ggml-r2', 'onnx-hf', 'npu-qairt', 'nativo-abi')
+    $classesMudanca = @('ggml-r2', 'onnx-hf', 'npu-qairt', 'nativo-abi', 'preparacao-nativa', 'revisar')
+    $mudInv = @($inventario.mudancas | Where-Object { $null -ne $_ })
+    $objInv = @($inventario.objetos | Where-Object { $null -ne $_ })
+    $chavesMud = @($mudInv | ForEach-Object { [string]$_.caminho })
+    if ($chavesMud.Count -ne $relevantes.Count -or (Compare-Object -ReferenceObject @($chavesMud | Sort-Object -Unique) -DifferenceObject @($relevantes | Sort-Object))) { throw 'inventario nao cobre exatamente as mudancas relevantes da base' }
+    if (@($chavesMud | Sort-Object -Unique).Count -ne $chavesMud.Count) { throw 'inventario com mudanca duplicada' }
+
+    $idsInv = New-Object System.Collections.Generic.List[string]
+    foreach ($o in $objInv) {
+        $idObjeto = [string]$o.id
+        if (-not $idObjeto.Trim() -or $idObjeto -ne $idObjeto.Trim()) { throw 'objeto do inventario sem id valido' }
+        if ($idsInv -contains $idObjeto) { throw "objeto duplicado no inventario: $idObjeto" }
+        $idsInv.Add($idObjeto)
+        $classe = [string]$o.classe
+        if ($classe -notin $classesDados) { throw "classe invalida no inventario: $idObjeto ($classe)" }
+        $origem = [string]$o.origem
+        $caminho = [string]$o.caminho
+        if ($origem -notmatch '^https://[^\s]+$' -or $origem.EndsWith('/')) { throw "origem invalida no inventario: $idObjeto" }
+        if ($caminho -notmatch '^[A-Za-z0-9][A-Za-z0-9._\-/]*$' -or $caminho -match '\.\.|//|\\') { throw "caminho invalido no inventario: $idObjeto" }
+        if ($o.bytes -eq $null -or $o.bytes -is [string] -or -not ($o.bytes -is [long] -or $o.bytes -is [int]) -or [long]$o.bytes -le 0) { throw "bytes invalidos no inventario: $idObjeto" }
+        if ([string]$o.sha256 -notmatch '^[0-9a-f]{64}$') { throw "sha256 invalido no inventario: $idObjeto" }
+        if ($classe -eq 'onnx-hf' -and [string]$o.revisao -notmatch '^[0-9a-f]{40}$') { throw "revisao congelada invalida no inventario: $idObjeto" }
+        if ($classe -ne 'onnx-hf' -and $null -ne $o.revisao -and [string]$o.revisao) { throw "revisao so existe em onnx-hf: $idObjeto" }
+        if ($classe -eq 'nativo-abi' -and -not ([string]$o.abi).Trim()) { throw "abi ausente no inventario: $idObjeto" }
+        if ($classe -ne 'nativo-abi' -and $null -ne $o.abi -and [string]$o.abi) { throw "abi so existe em nativo-abi: $idObjeto" }
+        $c = $o.contrato
+        if (-not $c -or -not ([string]$c.arquivo).Trim() -or -not ([string]$c.simbolo).Trim() -or -not ([string]$c.trecho).Trim()) { throw "objeto sem contrato (arquivo/simbolo/trecho): $idObjeto" }
     }
-    $pacotesProva = @($prova.pacotes | Where-Object { $null -ne $_ })
-    if ($pacotesProva.Count -eq 0) { throw "prova sem pacote provado (ao menos um pacote e obrigatorio): $provaArquivo" }
-    foreach ($pacote in $pacotesProva) {
-        if (-not $pacote.url -or $pacote.bytes -le 0 -or $pacote.sha256 -notmatch '^[0-9a-f]{64}$') { throw "prova de pacote incompleta (url/bytes/sha256): $($pacote.url)" }
-        if (-not $pacote.manifesto -or -not $pacote.manifesto.ok) { throw "manifesto nao conferido por arquivo: $($pacote.url)" }
-        $arquivosManifesto = @($pacote.manifesto.arquivos | Where-Object { $null -ne $_ })
-        if ($arquivosManifesto.Count -eq 0) { throw "manifesto sem arquivos conferidos: $($pacote.url)" }
-        foreach ($itemManifesto in $arquivosManifesto) {
-            if (-not ([string]$itemManifesto.nome).Trim() -or $itemManifesto.bytes -le 0 -or $itemManifesto.sha256 -notmatch '^[0-9a-f]{64}$') { throw "arquivo de manifesto incompleto (nome/bytes/sha256): $($pacote.url) -> $($itemManifesto.nome)" }
+    foreach ($m in $mudInv) {
+        $caminhoMud = [string]$m.caminho
+        $classeMud = [string]$m.classe
+        if ($classeMud -notin $classesMudanca) { throw "classe de mudanca invalida: $caminhoMud ($classeMud)" }
+        $objsMud = @($m.objetos | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+        if ($classeMud -in $classesDados) {
+            foreach ($padrao in $caminhosPreparacaoNativa) {
+                if ($caminhoMud -match $padrao) { throw "fonte de build nativo nao pode ser classificada como dado ($classeMud): $caminhoMud" }
+            }
+            if ($objsMud.Count -eq 0) { throw "mudanca sem objeto esperado: $caminhoMud" }
+            if (@($objsMud | Sort-Object -Unique).Count -ne $objsMud.Count) { throw "mudanca com objeto duplicado: $caminhoMud" }
+            foreach ($idObj in $objsMud) {
+                $obj = @($objInv | Where-Object { [string]$_.id -eq $idObj })
+                if ($obj.Count -ne 1) { throw "mudanca referencia objeto inexistente ou ambiguo: $caminhoMud -> $idObj" }
+                if ([string]$obj[0].classe -ne $classeMud) { throw "mudanca e objeto tem classes diferentes: $caminhoMud -> $idObj" }
+            }
+        } else {
+            if ($objsMud.Count -ne 0) { throw "mudanca $classeMud nao pode listar objetos: $caminhoMud" }
+            if ($classeMud -eq 'preparacao-nativa') {
+                $bateNativo = $false
+                foreach ($padrao in $caminhosPreparacaoNativa) { if ($caminhoMud -match $padrao) { $bateNativo = $true; break } }
+                if (-not $bateNativo) { throw "preparacao-nativa sem fonte de build nativo correspondente: $caminhoMud" }
+            }
         }
     }
-    $estado.pacotes = [ordered]@{ mudou = $true; releaseAnterior = $versaoAnterior; commitAnterior = $commitAnterior; provaOk = $true; arquivos = @($mudancaNativa) }
-    'PACOTES R2: mudanca nativa exige prova; prova confere com base/release, ao menos um pacote e manifestos por arquivo (este roteiro nao gera nem envia pacote)'
-} else {
-    $estado.pacotes = [ordered]@{ mudou = $false; releaseAnterior = $versaoAnterior; commitAnterior = $commitAnterior; provaOk = $false; arquivos = @() }
-    'PACOTES R2: sem mudanca nativa/contrato desde a release publicada; release somente do APK, sem prova de pacote'
+    foreach ($o in $objInv) {
+        if (@($mudInv | Where-Object { @($_.objetos) -contains $o.id }).Count -eq 0) { throw "objeto esperado sem mudanca relacionada: $($o.id)" }
+    }
+
+    # Confere o inventario contra a BASE CANDIDATA (independente do recibo). Nao existe parser de Kotlin:
+    # o trecho e copiado literalmente do contrato e a ligacao simbolo->objeto e revisada por humano.
+    foreach ($o in $objInv) {
+        $c = $o.contrato
+        $linhasBase = @(git -C $repo show "${baseMain}:$($c.arquivo)")
+        if ($LASTEXITCODE -ne 0 -or $linhasBase.Count -eq 0) { throw "contrato nao existe na base candidata: $($o.id) -> $($c.arquivo)" }
+        $conteudoBase = $linhasBase -join "`n"
+        if (-not $conteudoBase.Contains([string]$c.simbolo)) { throw "simbolo do contrato ausente na base: $($o.id) -> $($c.simbolo)" }
+        if (-not $conteudoBase.Contains([string]$c.trecho)) { throw "trecho do contrato nao confere com a base: $($o.id) -> $($c.arquivo)" }
+        $norm = ([string]$c.trecho) -replace '_', ''
+        if ($norm -notmatch "(?<![0-9])$([regex]::Escape([string][long]$o.bytes))(?![0-9])") { throw "bytes do inventario nao aparecem no contrato da base: $($o.id)" }
+        if (-not $norm.Contains([string]$o.sha256)) { throw "sha256 do inventario nao aparece no contrato da base: $($o.id)" }
+        if ([string]$o.classe -eq 'onnx-hf' -and -not $norm.Contains([string]$o.revisao)) { throw "revisao do inventario nao aparece no contrato da base: $($o.id)" }
+        if ([string]$o.classe -eq 'ggml-r2' -and -not $norm.Contains([string]$o.caminho)) { throw "nome ggml do inventario nao aparece no contrato da base: $($o.id)" }
+    }
+} catch {
+    $estado.pacotes.classificacao = 'revisar'
+    $estado.pacotes.provaOk = $false
+    $estado.pacotes.motivo = [string]$_.Exception.Message
+    $estado | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+    throw
 }
+
+if (@($inventario.mudancas | Where-Object { [string]$_.classe -eq 'preparacao-nativa' }).Count -gt 0) {
+    $estado.pacotes.classificacao = 'revisar'
+    $estado.pacotes.preparacaoNativa = $true
+    $estado.pacotes.provaOk = $false
+    $estado.pacotes.motivo = 'preparacao nativa necessaria: §3.1 somente com autorizacao explicita e separada; o §2.1 permanece bloqueado'
+    $estado | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+    throw 'preparacao nativa necessaria (classificacao=revisar, preparacaoNativa=true): §2.1 bloqueado; §3.1 so com autorizacao explicita e separada'
+}
+if (@($inventario.mudancas | Where-Object { [string]$_.classe -eq 'revisar' }).Count -gt 0) {
+    $estado.pacotes.classificacao = 'revisar'
+    $estado.pacotes.preparacaoNativa = $false
+    $estado.pacotes.provaOk = $false
+    $estado.pacotes.motivo = 'mudanca sem impacto delimitado: parar para revisao humana; nao aceitar pacote generico'
+    $estado | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+    throw 'revisao humana necessaria (classificacao=revisar): impacto nao delimitado; §2.1 bloqueado'
+}
+
+$estado.pacotes.classificacao = 'pendente'
+$estado.pacotes.provaOk = $false
+$estado.pacotes.objetos = @($inventario.objetos | ForEach-Object { [string]$_.id })
+$estado.pacotes.inventarioSha256 = $inventarioSha
+$estado.pacotes.motivo = 'aguardando prova remota (§1.2) e validacao (§1.3)'
 $estado | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+"PACOTES PENDENTES: $($estado.pacotes.objetos.Count) objeto(s) esperado(s) de $versaoAnterior..$baseMain; colete a prova (§1.2) e valide (§1.3); §2.1 bloqueado ate o aceite"
 ```
 
-### 1.2 Prova remota dos pacotes R2 (somente quando o §1.1 exigir)
+- Resultado: `sem-mudanca` (final; §2.1 liberado sem prova/download), `pendente` (só §1.2 e depois §1.3 liberam o §2.1) ou `revisar` (`motivo` registrado; bloqueia). O bloco sobrescreve `$estado.pacotes` **antes** de qualquer consulta e grava `pendente` já no início: uma falha posterior nunca preserva um aceite antigo. Também remove `autorizacaoNativa`: nova detecção exige autorização nativa nova, dada à parte. `preparacaoNativa=true` só sai de `preparacao-nativa`; nunca de `ggml-r2`, `onnx-hf`, `npu-qairt` ou `nativo-abi`.
 
-Com `$estado.pacotes.mudou = $true`, **antes do bump** e para cada objeto do R2 que a mudança nativa referencia (NPU, QAIRT, nativo ou artefato de modelo baixado), faça a prova e grave `$provaArquivo` (`<rodada>\pacotes-externos-provados.json`), com `ok = true` só depois de tudo conferido:
+### 1.2 Coleta da prova remota (somente com `classificacao = pendente`)
 
-1. **Tamanho remoto:** `HEAD` no URL do contrato (com User-Agent de navegador, ver pitfall do R2) e compare `Content-Length` com o tamanho declarado no código (constante/`PackageSpec`). Sem `Content-Length` = prova ausente: pare.
-2. **Download e SHA-256:** baixe para um arquivo NOVO, calcule SHA-256 e compare com a constante do contrato. Diferente = pare; não publique APK que referencia artefato divergente.
-3. **Manifesto por arquivo:** se o ZIP tiver `manifest.json` (nativo/QAIRT) — ou o manifesto da família NPU —, leia-o e confira o **tamanho descompactado e o SHA-256 de CADA arquivo listado**. Divergência = pare. A prova precisa listar **ao menos um pacote** (`pacotes` vazio ou ausente não é prova) e **cada arquivo** listado precisa ter `nome` não vazio, `bytes` maior que zero e `sha256` com 64 hexadecimais — `manifesto.ok` e a quantidade de arquivos, sozinhos, não bastam. Em pacote de arquivo único (ggml/ONNX avulso), liste esse arquivo em `manifesto.arquivos` com os mesmos campos.
+Com `$estado.pacotes.classificacao = 'pendente'`, **antes do bump**, colete a prova de **cada objeto do inventário** e grave `$rodada\pacotes-externos-provados.json` (`ok = true` só depois de tudo medido):
 
-Forma mínima do arquivo de prova (valores **fictícios** só para mostrar os campos; use os valores REAIS da prova):
+1. **Tamanho remoto:** faça `HEAD` (ou `GET` com `Content-Length`) na URL exata do objeto e compare com os `bytes` do inventário. Sem `Content-Length` legível = prova ausente: pare. Para `onnx-hf` a URL é `origem/resolve/revisao/caminho` (revisão fixada; `main` ou outra revisão não é prova). Para `ggml-r2`, `npu-qairt` e `nativo-abi` é `origem/caminho`.
+2. **Download e SHA-256:** baixe para um arquivo NOVO dentro de `$rodada` (ex.: `prova-artefatos\...`), calcule o SHA-256 e o tamanho do arquivo baixado e compare com `bytes`/`sha256` do inventário. Use User-Agent de navegador no R2, conforme o pitfall. Diferente = pare; não grave `ok=true`.
+3. **Prova do conteúdo:** para **arquivo avulso** (`ggml-r2`, `onnx-hf`), o artefato é o próprio arquivo externo: `manifesto.ok=true` e `manifesto.arquivos` com **exatamente um** registro `{ nome = caminho, bytes, sha256 }` igual ao arquivo baixado. Para **ZIP** (`npu-qairt`, `nativo-abi`), abra o ZIP real, leia o `manifest.json` de dentro dele e confira **cada membro** contra o manifesto: existência, tamanho descompactado e SHA-256 do membro. Arquivo no ZIP fora do manifesto (exceto o próprio `manifest.json`) ou membro listado ausente/divergente = pare. `manifesto.arquivos` do recibo copia essas entradas (`nome`, `bytes`, `sha256`, normalizando `path`/`size` para `nome`/`bytes` quando o manifesto usar `files`); **nunca** compare o SHA-256 de um membro com o SHA-256 do ZIP — o do ZIP vale só para o arquivo `.zip` inteiro contra o contrato.
+4. **Recibo:** cada pacote/arquivo provado tem `classe`, `origem`, `caminho` e (quando couber) `revisao`/`abi` exatamente como no inventário, mais `url`, `bytes`, `sha256`, `arquivo` (caminho local do download; relativo é resolvido em `$rodada` ou use absoluto) e `manifesto`. Um único objeto esperado = um único registro; não junte vários arquivos avulsos num pacote, não repita objetos e não inclua objeto fora do inventário.
+
+Forma mínima do recibo (placeholders entre `< >`):
 
 ```json
 {
   "ok": true,
   "base": "<$baseMain>",
   "releaseAnterior": "<$commitAnterior>",
-  "mudancas": ["app/src/main/cpp/<arquivo>"],
   "pacotes": [
-    { "url": "https://.../<objeto>.zip", "bytes": 1234, "sha256": "<64 hex>",
-      "manifesto": { "ok": true, "arquivos": [ { "nome": "lib/x.so", "bytes": 10, "sha256": "<64 hex>" } ] } }
+    { "classe": "ggml-r2", "origem": "https://.../models/whisper", "caminho": "<arquivo>.bin",
+      "url": "https://.../models/whisper/<arquivo>.bin", "bytes": 1234, "sha256": "<64 hex do arquivo>",
+      "arquivo": "prova-artefatos/<arquivo>.bin",
+      "manifesto": { "ok": true, "arquivos": [ { "nome": "<arquivo>.bin", "bytes": 1234, "sha256": "<64 hex do arquivo>" } ] } },
+    { "classe": "onnx-hf", "origem": "https://huggingface.co/onnx-community/<repo>", "revisao": "<40 hex>",
+      "caminho": "onnx/<arquivo>.onnx", "url": "https://huggingface.co/onnx-community/<repo>/resolve/<40 hex>/onnx/<arquivo>.onnx",
+      "bytes": 1234, "sha256": "<64 hex do arquivo>", "arquivo": "prova-artefatos/<arquivo>.onnx",
+      "manifesto": { "ok": true, "arquivos": [ { "nome": "onnx/<arquivo>.onnx", "bytes": 1234, "sha256": "<64 hex do arquivo>" } ] } },
+    { "classe": "nativo-abi", "origem": "https://...r2.dev", "abi": "arm64-v8a", "caminho": "<pacote>-arm64-v8a.zip",
+      "url": "https://...r2.dev/<pacote>-arm64-v8a.zip", "bytes": 1234, "sha256": "<64 hex do ZIP>",
+      "arquivo": "prova-artefatos/<pacote>-arm64-v8a.zip",
+      "manifesto": { "ok": true, "arquivos": [ { "nome": "lib/<membro>.so", "bytes": 10, "sha256": "<64 hex do membro>" } ] } }
   ]
 }
 ```
 
-O `verify-native-dependencies` local **não substitui** esta prova remota: ele compara ZIPs locais com o contrato e não confirma HEAD/download/manifesto do R2. Se a mudança exigir **pacote novo ainda não aceito**, este roteiro de versão para aqui: encaminhe ao fluxo nativo próprio (§3.1), sem gerar nem enviar pacote.
+`npu-qairt` usa a mesma forma de ZIP de `nativo-abi`, sem `abi`. O **§1.3 só valida o recibo e o artefato local**; ele não acessa a rede. HEAD/GET, download, leitura do `manifest.json` real e conferência dos membros são a verificação remota desta etapa e precisam ter sido feitos de verdade; validar o recibo não substitui isso. Sem prova real (objeto ainda não publicado/aceito, contrato divergente ou dúvida de impacto), não grave `ok=true`: pare; se for pacote nativo novo, só o §3.1 com autorização explícita e separada.
+
+### 1.3 Validação do recibo e aceite (somente com `classificacao = pendente`, `aceita` ou `falha`)
+
+O bloco a seguir recarrega o estado, grava imediatamente `falha` (invalida qualquer aceite anterior) e só grava `aceita` + `provaOk=true` se **tudo** conferir: base/tag do recibo; ao menos um pacote; cobertura exata por identidade contra o inventário (falta, duplicata e objeto alheio são recusados); URL/revisão, bytes e SHA-256 do arquivo; arquivo local real; e, para ZIP, o `manifest.json` real e cada membro (tamanho descompactado e SHA-256), sem comparar hash de membro com o do ZIP. O inventário precisa ser o mesmo do §1.1 (o estado guarda o SHA-256 dele). Falha em qualquer ponto = `falha` persistido, sem aceite.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
+$estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
+$rodada = $estado.rodada; $repo = $estado.repo; $baseMain = $estado.baseMain
+if (-not $estado.pacotes -or $estado.pacotes.base -ne $baseMain) { throw '§1.3: estado sem deteccao do §1.1 para esta base' }
+$classificacaoAtual = [string]$estado.pacotes.classificacao
+if ($classificacaoAtual -notin @('pendente', 'aceita', 'falha')) { throw "§1.3: classificacao $classificacaoAtual nao admite validacao de prova (rode o §1.1)" }
+
+# Toda tentativa comeca invalidada: um aceite anterior nao sobrevive a esta execucao.
+$estado.pacotes.classificacao = 'falha'
+$estado.pacotes.provaOk = $false
+$estado.pacotes.motivo = 'validacao da prova em andamento'
+$estado | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+$classesDados = @('ggml-r2', 'onnx-hf', 'npu-qairt', 'nativo-abi')
+
+function Get-ChaveEsperada {
+    param($o)
+    if ($null -eq $o) { throw 'objeto nulo' }
+    $cls = [string]$o.classe
+    if ($cls -notin $classesDados) { throw "classe invalida: $cls" }
+    if (-not ([string]$o.origem).Trim() -or -not ([string]$o.caminho).Trim()) { throw "origem/caminho ausente na classe $cls" }
+    $rev = if ($cls -eq 'onnx-hf') { [string]$o.revisao } else { '' }
+    if ($cls -eq 'onnx-hf' -and $rev -notmatch '^[0-9a-f]{40}$') { throw "revisao invalida em onnx-hf: $($o.caminho)" }
+    $abi = if ($cls -eq 'nativo-abi') { [string]$o.abi } else { '' }
+    if ($cls -eq 'nativo-abi' -and -not $abi.Trim()) { throw "abi ausente em nativo-abi: $($o.caminho)" }
+    return (@($cls, [string]$o.origem, [string]$o.caminho, $rev, $abi) -join '|')
+}
+function Test-InteiroPositivo {
+    param($v)
+    return ($null -ne $v -and -not ($v -is [string]) -and ($v -is [long] -or $v -is [int]) -and [long]$v -gt 0)
+}
+function Get-MembroSha256 {
+    param($entrada)
+    $fluxo = $entrada.Open()
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $hash = $sha.ComputeHash($fluxo) } finally { $sha.Dispose() }
+        return ([System.BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant())
+    } finally { $fluxo.Dispose() }
+}
+
+try {
+    $inventarioArquivo = Join-Path $rodada 'inventario-esperado.json'
+    $provaArquivo = Join-Path $rodada 'pacotes-externos-provados.json'
+    if (-not (Test-Path -LiteralPath $inventarioArquivo -PathType Leaf)) { throw "inventario esperado ausente: $inventarioArquivo" }
+    if (-not (Test-Path -LiteralPath $provaArquivo -PathType Leaf)) { throw "prova ausente: $provaArquivo" }
+    $inventarioSha = (Get-FileHash -LiteralPath $inventarioArquivo -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($estado.pacotes.inventarioSha256 -ne $inventarioSha) { throw 'inventario mudou depois do §1.1; refaca a deteccao/classificacao' }
+    $inventario = Get-Content -LiteralPath $inventarioArquivo -Raw | ConvertFrom-Json -AsHashtable
+    if ($inventario.base -ne $baseMain -or $inventario.releaseAnterior -ne $estado.pacotes.commitAnterior) { throw 'inventario nao corresponde a base/tag anteriores' }
+    $objetosInv = @($inventario.objetos | Where-Object { $null -ne $_ })
+    if ($objetosInv.Count -eq 0) { throw 'inventario sem objetos esperados' }
+    $prova = Get-Content -LiteralPath $provaArquivo -Raw | ConvertFrom-Json -AsHashtable
+    if ($null -eq $prova -or $prova.ok -ne $true) { throw 'prova nao declara ok=true (nao concluida)' }
+    if ($prova.base -ne $baseMain -or $prova.releaseAnterior -ne $estado.pacotes.commitAnterior) { throw 'prova nao corresponde a base/tag anteriores' }
+    $pacotesProva = @($prova.pacotes | Where-Object { $null -ne $_ })
+    if ($pacotesProva.Count -eq 0) { throw 'prova vazia: nenhum pacote/arquivo provado' }
+
+    $esperados = @{}
+    foreach ($o in $objetosInv) {
+        $k = Get-ChaveEsperada $o
+        if ($esperados.ContainsKey($k)) { throw "objeto esperado duplicado: $k" }
+        if (-not (Test-InteiroPositivo $o.bytes)) { throw "bytes invalidos no inventario: $($o.id)" }
+        if ([string]$o.sha256 -notmatch '^[0-9a-f]{64}$') { throw "sha256 invalido no inventario: $($o.id)" }
+        $esperados[$k] = $o
+    }
+    $vistos = @{}
+    foreach ($p in $pacotesProva) {
+        $k = Get-ChaveEsperada $p
+        if ($vistos.ContainsKey($k)) { throw "duplicata na prova: $k" }
+        if (-not $esperados.ContainsKey($k)) { throw "objeto alheio na prova (nao esperado pelo inventario): $k" }
+        $vistos[$k] = $p
+    }
+    foreach ($k in @($esperados.Keys | Sort-Object)) {
+        if (-not $vistos.ContainsKey($k)) { throw "objeto esperado sem prova (faltante): $k" }
+    }
+    if ($pacotesProva.Count -ne $esperados.Count) { throw 'cobertura da prova difere do inventario' }
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+    foreach ($k in @($esperados.Keys | Sort-Object)) {
+        $o = $esperados[$k]; $p = $vistos[$k]
+        $classe = [string]$o.classe
+        if ($classe -eq 'onnx-hf') { $urlEsperada = "$($o.origem)/resolve/$($o.revisao)/$($o.caminho)" }
+        else { $urlEsperada = "$($o.origem)/$($o.caminho)" }
+        if ([string]$p.url -ne $urlEsperada) { throw "url divergente para $k : $($p.url)" }
+        if (-not (Test-InteiroPositivo $p.bytes) -or [long]$p.bytes -ne [long]$o.bytes) { throw "bytes divergentes para $k" }
+        if ([string]$p.sha256 -ne [string]$o.sha256) { throw "sha256 divergente para $k" }
+
+        $arquivoLocal = [string]$p.arquivo
+        if (-not $arquivoLocal) { throw "prova sem arquivo local para $k" }
+        if (-not [System.IO.Path]::IsPathRooted($arquivoLocal)) { $arquivoLocal = Join-Path $rodada $arquivoLocal }
+        if (-not (Test-Path -LiteralPath $arquivoLocal -PathType Leaf)) { throw "arquivo provado ausente no disco: $k -> $arquivoLocal" }
+        $tamanhoReal = (Get-Item -LiteralPath $arquivoLocal).Length
+        if ($tamanhoReal -ne [long]$o.bytes) { throw "tamanho do arquivo provado difere do contrato: $k" }
+        $shaReal = (Get-FileHash -LiteralPath $arquivoLocal -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($shaReal -ne [string]$o.sha256) { throw "sha256 do arquivo provado difere do contrato: $k" }
+
+        if (-not $p.manifesto -or $p.manifesto.ok -ne $true) { throw "manifesto nao conferido: $k" }
+        $arqMan = @($p.manifesto.arquivos | Where-Object { $null -ne $_ })
+        if ($arqMan.Count -eq 0) { throw "manifesto sem arquivos conferidos: $k" }
+
+        if ($classe -in @('ggml-r2', 'onnx-hf')) {
+            if ($arqMan.Count -ne 1) { throw "arquivo avulso exige exatamente um registro de manifesto: $k" }
+            $um = $arqMan[0]
+            if ([string]$um.nome -ne [string]$o.caminho) { throw "registro do arquivo avulso nao identifica o arquivo externo: $k" }
+            if (-not (Test-InteiroPositivo $um.bytes) -or [long]$um.bytes -ne [long]$o.bytes -or [string]$um.sha256 -ne [string]$o.sha256) { throw "registro do arquivo avulso diverge do arquivo externo: $k" }
+            continue
+        }
+
+        # ZIP: o hash do ZIP e o do contrato; os membros sao conferidos contra o manifest.json REAL do ZIP.
+        try { $zip = [System.IO.Compression.ZipFile]::OpenRead($arquivoLocal) }
+        catch { throw "arquivo provado nao e ZIP valido: $k" }
+        try {
+            $mapaZ = @{}
+            foreach ($e in @($zip.Entries)) {
+                $nomeZ = $e.FullName -replace '\\', '/'
+                if ($mapaZ.ContainsKey($nomeZ)) { throw "entrada duplicada no ZIP: $k -> $nomeZ" }
+                $mapaZ[$nomeZ] = $e
+            }
+            if (-not $mapaZ.ContainsKey('manifest.json')) { throw "ZIP sem manifest.json: $k" }
+            $leitor = New-Object System.IO.StreamReader($mapaZ['manifest.json'].Open())
+            try { $txtMan = $leitor.ReadToEnd() } finally { $leitor.Dispose() }
+            $manReal = $txtMan | ConvertFrom-Json -AsHashtable
+            $itensReais = New-Object System.Collections.Generic.List[object]
+            if ($null -ne $manReal.files) {
+                foreach ($a in @($manReal.files)) { $itensReais.Add([ordered]@{ nome = [string]$a.path; bytes = $a.size; sha256 = [string]$a.sha256 }) }
+            } elseif ($null -ne $manReal.arquivos) {
+                foreach ($a in @($manReal.arquivos)) { $itensReais.Add([ordered]@{ nome = [string]$a.nome; bytes = $a.bytes; sha256 = [string]$a.sha256 }) }
+            } else { throw "manifest.json sem files/arquivos: $k" }
+            if ($itensReais.Count -eq 0) { throw "manifest.json sem membros: $k" }
+            $nomesMan = @{}
+            foreach ($a in $itensReais) {
+                $nm = ([string]$a.nome) -replace '\\', '/'
+                if (-not $nm -or $nomesMan.ContainsKey($nm)) { throw "membro invalido/duplicado no manifesto real: $k -> $nm" }
+                if (-not (Test-InteiroPositivo $a.bytes) -or [string]$a.sha256 -notmatch '^[0-9a-f]{64}$') { throw "membro incompleto no manifesto real: $k -> $nm" }
+                $nomesMan[$nm] = $a
+                if (-not $mapaZ.ContainsKey($nm)) { throw "membro do manifesto ausente no ZIP: $k -> $nm" }
+                $zEntry = $mapaZ[$nm]
+                if ([long]$zEntry.Length -ne [long]$a.bytes) { throw "tamanho de membro diverge do manifesto real: $k -> $nm" }
+                $shaMem = Get-MembroSha256 $zEntry
+                if ($shaMem -ne [string]$a.sha256) { throw "sha256 de membro diverge do manifesto real: $k -> $nm" }
+            }
+            foreach ($nomeZ in $mapaZ.Keys) {
+                if ($nomeZ -eq 'manifest.json') { continue }
+                if (-not $nomesMan.ContainsKey($nomeZ)) { throw "arquivo no ZIP fora do manifesto real: $k -> $nomeZ" }
+            }
+            if ($arqMan.Count -ne $itensReais.Count) { throw "manifesto.arquivos do recibo nao tem a mesma quantidade do manifesto real: $k" }
+            $nomesRec = @{}
+            foreach ($r in $arqMan) {
+                $nr = ([string]$r.nome) -replace '\\', '/'
+                if ($nomesRec.ContainsKey($nr)) { throw "arquivo duplicado em manifesto.arquivos: $k -> $nr" }
+                if (-not $nomesMan.ContainsKey($nr)) { throw "manifesto.arquivos lista membro alheio: $k -> $nr" }
+                $real = $nomesMan[$nr]
+                if (-not (Test-InteiroPositivo $r.bytes) -or [long]$r.bytes -ne [long]$real.bytes -or [string]$r.sha256 -ne [string]$real.sha256) { throw "manifesto.arquivos diverge do manifesto real: $k -> $nr" }
+                $nomesRec[$nr] = $true
+            }
+        } finally { $zip.Dispose() }
+    }
+
+    $estado.pacotes.classificacao = 'aceita'
+    $estado.pacotes.provaOk = $true
+    $estado.pacotes.provaSha256 = (Get-FileHash -LiteralPath $provaArquivo -Algorithm SHA256).Hash.ToLowerInvariant()
+    $estado.pacotes.motivo = ''
+    $estado | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+    "PACOTES ACEITOS: $($esperados.Count) objeto(s) esperado(s) coberto(s) por prova exata da base; §2.1 liberado"
+} catch {
+    $estado.pacotes.classificacao = 'falha'
+    $estado.pacotes.provaOk = $false
+    $estado.pacotes.motivo = [string]$_.Exception.Message
+    $estado | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $estadoArquivo -Encoding utf8
+    throw
+}
+```
+
+> **Escopo da prova:** `classificacao = 'aceita'` atesta que o recibo e o artefato baixado correspondem exatamente ao inventário esperado conferido na base. Ela não repete a verificação remota (feita no §1.2), não autoriza release e não substitui os controles de aceite do APK (§§5–6). Se o inventário ou o contrato mudou, `§1.3` recusa e é preciso refazer a partir do §1.1.
 
 ## 2. Bump da versão (3 lugares, SEMPRE juntos) — na worktree de preparação
 
@@ -274,12 +629,16 @@ $ErrorActionPreference = 'Stop'
 $estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
 $estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
 $rodada = $estado.rodada; $repo = $estado.repo; $prep = $estado.prep; $baseMain = $estado.baseMain; $notas = $estado.notas
-Set-Location -LiteralPath $prep
-
-$headBump = (git rev-parse HEAD).Trim()
+if (-not $estado.pacotes -or -not $estado.pacotes.classificacao) { throw '§2.1: classificacao de pacotes ausente; rode o §1 antes do bump' }
+if ($estado.pacotes.base -ne $baseMain) { throw "§2.1: classificacao de pacotes e de outra base ($($estado.pacotes.base) <> $baseMain); rode o §1" }
+$classePacotes = [string]$estado.pacotes.classificacao
+if ($classePacotes -notin @('sem-mudanca', 'aceita')) { throw "§2.1: classificacao de pacotes nao permite bump ($classePacotes); pendente/falha/revisar bloqueiam" }
+if ($classePacotes -eq 'aceita' -and $estado.pacotes.provaOk -ne $true) { throw '§2.1: aceite de prova sem provaOk=true' }
+if ($classePacotes -eq 'sem-mudanca' -and $estado.pacotes.provaOk -eq $true) { throw '§2.1: estado incoerente: sem-mudanca com provaOk=true' }
+$headBump = (git -C $prep rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD falhou antes do bump' }
 if ($headBump -ne $baseMain) { throw 'preparacao nao esta na base' }
-$statusBump = @(git status --porcelain=v1)
+$statusBump = @(git -C $prep status --porcelain=v1)
 if ($LASTEXITCODE -ne 0) { throw 'git status falhou antes do bump' }
 if ($statusBump.Count -ne 0) { throw 'preparacao suja antes do bump' }
 if ($estado.versao) { throw "bump ja registrado em estado.versao=$($estado.versao); pare" }
@@ -387,11 +746,11 @@ if ($alteracoes.Count -ne 2) { throw "apos o gate, esperados so os dois arquivos
 - **Critério de sucesso**: `BUILD SUCCESSFUL` no final e código de saída 0. NÃO é sucesso se houver qualquer `FAIL`/`e:` (erro de compilação Kotlin aparece como `e: file:///...kt:NNN`).
 - ⚠️ **Nunca encadear** `cp`/`commit` com um pipeline que engole o exit code (`... | grep | head` retorna 0 mesmo com build quebrado). O bloco usa `$LASTEXITCODE` + `throw`; confira a saída antes de prosseguir.
 - O APK gerado em `$prep\app\build\outputs\apk\debug\app-debug.apk` é **apenas** da verificação do gate. O APK que será testado e publicado é outro: o do build limpo do §5, em outra worktree.
-- Este fluxo é de release somente do APK. A geração e a aceitação dos ZIPs nativos ficam no fluxo nativo próprio (§3.1); se o §1.1 detectar mudança nativa, pare este roteiro e encaminhe.
+- Este fluxo é de release somente do APK. A geração e a aceitação dos ZIPs nativos ficam no fluxo nativo próprio (§3.1); só há encaminhamento quando o §1.1 registrar `preparacaoNativa = true` (fonte/script de build nativo) e houver autorização explícita e separada. As classes de dados (ggml/ONNX/NPU/QAIRT/pacote nativo já publicado) seguem a prova do §1.2/§1.3 e não geram nativo.
 
 ### 3.1 Mudança nativa: fluxo próprio, fora do PR somente de versão (regras preservadas)
 
-A geração/aceitação de pacote nativo é preparação **separada** e não faz parte do PR somente de versão. Quando o §1.1 acusar mudança nativa, pare o roteiro de versão e encaminhe ao fluxo nativo próprio. Se o pacote novo ainda não estiver aceito, não siga: este roteiro não autoriza gerar nem enviar pacote. Com o pacote aceito e o contrato na base, o §1.2 (prova remota) continua obrigatório antes do bump.
+A geração/aceitação de pacote nativo é preparação **separada** e não faz parte do PR somente de versão. O §3.1 só se aplica quando o §1.1 registrou `classificacao = 'revisar'` e `preparacaoNativa = true` (mudança em fonte/script de build nativo que exige pacote novo) **e** existe autorização explícita e separada do dono para preparar nativos nesta rodada: grave `$estado.autorizacaoNativa = $true` somente nesse caso (nunca a derive do aceite de prova nem de `ggml-r2`, `onnx-hf`, `npu-qairt` ou `nativo-abi`). O §1.1 remove essa chave a cada nova detecção; a autorização vale só para a base/rodada em que foi dada. Sem essa autorização, pare o roteiro de versão e informe. Com o pacote novo aceito e o contrato na base, a classificação é refeita do §1.1 e a prova remota do §1.2/§1.3 continua obrigatória antes do bump. Este roteiro não autoriza gerar nem enviar pacote por conta própria.
 
 Quando somente o Whisper muda, preservar por conteúdo todos os demais componentes do último pacote publicado, inclusive o SKEL Hexagon da ferramenta Texto. A versão base vem do contrato vigente e a versão do pacote focal é a seguinte — **não há número fixo neste roteiro; não copie `v13→v14` de exemplo antigo**:
 
@@ -400,7 +759,9 @@ $ErrorActionPreference = 'Stop'
 $estadoArquivo = 'E:\SIG-whisper-testes\LANCAMENTO-AAAAMMDD\estado-lancamento.json'
 $estado = Get-Content -LiteralPath $estadoArquivo -Raw | ConvertFrom-Json -AsHashtable
 $rodada = $estado.rodada; $repo = $estado.repo; $prep = $estado.prep
-if (-not $estado.pacotes -or -not $estado.pacotes.mudou) { throw '3.1 so se houver mudanca nativa registrada no 1.1' }
+if (-not $estado.pacotes -or $estado.pacotes.preparacaoNativa -ne $true) { throw '3.1 so com preparacao nativa registrada no 1.1 (ggml/ONNX/outros dados nao disparam geracao nativa)' }
+if ($estado.pacotes.base -ne $estado.baseMain) { throw '3.1: preparacao nativa registrada para outra base' }
+if ($estado.autorizacaoNativa -ne $true) { throw '3.1 exige autorizacao nativa explicita e separada para esta rodada; o fluxo de versao nao a concede' }
 $ktNativo = Join-Path $prep 'app\src\main\java\br\gov\sp\pcsp\launcher\NativeDependencyManager.kt'
 $versaoNativaBase = [int]([regex]::Match((Get-Content -LiteralPath $ktNativo -Raw), 'COMPONENT_VERSION\s*=\s*"(\d+)"').Groups[1].Value)
 if ($versaoNativaBase -lt 1) { throw 'COMPONENT_VERSION atual nao encontrada' }
@@ -412,7 +773,7 @@ if ($LASTEXITCODE -ne 0) { throw 'build nativo da preparacao falhou' }
 if ($LASTEXITCODE -ne 0) { throw 'geracao do pacote focal falhou' }
 ```
 
-O modo focal autentica os ZIPs base pelo SHA do `NativeDependencyManager`, verifica cada arquivo do manifesto e substitui apenas `lib/libsig_whisper.so` por ABI, além do manifesto de versão. Não sobrescreve ZIP preparado nem reconstrói o llama. Atualizar `COMPONENT_VERSION`/URLs/SHA/tamanhos e o detalhamento por ABI a partir dos ZIPs finais; executar `verify-native-dependencies` para a nova versão e depois repetir o gate completo **sem** `buildNativeComponents` para o APK distribuído. Não publicar o APK intermediário que embute as bibliotecas do build nativo. Usar sempre números de versão novos e verificar que os objetos remotos ainda não existem antes do upload; conservar os pacotes publicados anteriores. Nesta auditoria (INT-16) nenhuma dessas etapas foi executada — são regras preservadas para o fluxo nativo próprio; o PR somente de versão não as contém.
+O modo focal autentica os ZIPs base pelo SHA do `NativeDependencyManager`, verifica cada arquivo do manifesto e substitui apenas `lib/libsig_whisper.so` por ABI, além do manifesto de versão. Não sobrescreve ZIP preparado nem reconstrói o llama. Atualizar `COMPONENT_VERSION`/URLs/SHA/tamanhos e o detalhamento por ABI a partir dos ZIPs finais; executar `verify-native-dependencies` para a nova versão e depois repetir o gate completo **sem** `buildNativeComponents` para o APK distribuído. Não publicar o APK intermediário que embute as bibliotecas do build nativo. Usar sempre números de versão novos e verificar que os objetos remotos ainda não existem antes do upload; conservar os pacotes publicados anteriores. Nesta auditoria (INT-18) nenhuma dessas etapas foi executada — são regras preservadas para o fluxo nativo próprio; o PR somente de versão não as contém.
 
 ## 4. Commit, branch de versão, PR, CI e avanço da `main`
 
@@ -1176,7 +1537,7 @@ Ao concluir, reportar APENAS valores reais das saídas dos comandos:
 2. O resultado do gate na preparação (`BUILD SUCCESSFUL` + testes/lint OK) e do build limpo (`BUILD SUCCESSFUL`).
 3. O link da release do GitHub e o número/link do PR.
 4. O CI do PR e o CI de push da `main` (run/SHA/conclusion) no mesmo `$commitVersao`.
-5. O SHA-256 do arquivo aceito (versão + commit + hash do aceite) vs o baixado de novo (`OK`; qualquer divergência é erro, não `DIVERGE!`), e a prova de pacotes do §1.2 quando houve mudança nativa.
+5. O SHA-256 do arquivo aceito (versão + commit + hash do aceite) vs o baixado de novo (`OK`; qualquer divergência é erro, não `DIVERGE!`), e a classificação/prova de pacotes do §1 (classificação no §1.1, prova remota no §1.2, aceite no §1.3) quando houve mudança relevante.
 6. Se o APK foi copiado para `O:\sig.apk` ou se a cópia foi registrada como não feita (unidade indisponível/falha).
 7. O resultado do teste de atualização por cima (versão nova na tela/dumpsys, preferência mantida, telas abrindo, logcat sem crash) e do teste de oferta (antigo oferece; novo não oferece; sem instalar pelo botão).
 
@@ -1245,9 +1606,11 @@ Ao terminar, revise este `UPDATE.md`: se QUALQUER passo divergir do que foi docu
 | Estado logo depois de copiar o APK passava pelo §6.1 sem teste | o hash do "testado" era gravado na cópia, antes da auditoria e do emulador; o §6.1 só comparava esse hash | **INT-16**: `$shaCandidato` (hash do candidato), `$estado.auditoria` (versão/assinatura/DEX) e `$estado.aceite` (teste no emulador + confirmação manual) são separados; §6.1 e §6.2 exigem o aceite ligado a versão+commit+hash; novo candidato, reinício ou falha invalidam |
 | `has died` de outro processo reprovava o SIG no logcat | filtro genérico casava com qualquer processo do log | use só linhas do pacote: `Process: br.gov.sp.pcsp.launcher`, `ANR in br.gov.sp.pcsp.launcher`, `Force finishing activity br.gov.sp.pcsp.launcher`, `br.gov.sp.pcsp.launcher.*has died`; separe logcat antigo e novo com `logcat -c` entre as fases |
 | `git ls-remote origin` consulta o repositório errado quando o bloco roda fora do checkout | `origin` implícito depende do diretório corrente | cada bloco recarrega `$repo` do estado, confirma o `origin` do SIG e usa `git -C $repo ls-remote ...`; confira `$LASTEXITCODE` de todo `git status`, abertura do app, leitura e limpeza de logs/dumps |
-| Diff do bump (dois arquivos) sem mudança nativa, mas a base já tinha mudança nativa desde a última release | classificação só olhava o diff do bump/`$baseMain` | §1.1 compara o **commit real da tag da última release publicada** com a base candidata em contratos/fontes/artefatos; com mudança nativa exige a prova do §1.2 antes do bump |
-| APK publicado referencia pacote nativo/R2 divergente | a prova local (`verify-native-dependencies`) não confirma objeto remoto nem manifesto | §1.2 exige HEAD+tamanho, download+SHA-256 e manifesto por arquivo; divergência ou prova ausente para o roteiro |
-| Prova de pacote com `pacotes` vazio/ausente passava pelo §1.1 | `foreach` sobre lista vazia não executa nenhuma checagem e `provaOk = $true` era gravado; arquivo de manifesto sem `sha256` ou com `bytes` zero também passava | §1.1 exige ao menos um pacote provado e valida cada arquivo do manifesto (`nome` não vazio, `bytes` > 0, `sha256` de 64 hex), com a lista de caminhos externos cobrindo os declarantes de Whisper ggml/ONNX/NPU |
+| Diff do bump (dois arquivos) sem mudança nativa, mas a base já tinha mudança nativa desde a última release | classificação só olhava o diff do bump/`$baseMain` | §1.1 compara o **commit real da tag da última release publicada** com a base candidata nos contratos/fontes/artefatos e grava `sem-mudanca`, `pendente` ou `revisar`; §1.2 coleta a prova remota e §1.3 só aceita cobertura exata do inventário esperado |
+| APK publicado referencia pacote nativo/R2/modelo divergente | a prova local (`verify-native-dependencies`) não confirma objeto remoto nem manifesto | §1.2 exige HEAD+tamanho, download+SHA-256 e manifesto real do ZIP por arquivo; §1.3 valida o recibo contra o inventário esperado e o artefato local; divergência/faltante/duplicata/alheio = `falha` e §2.1 bloqueado |
+| Prova de pacote com `pacotes: []` passava pelo §1.1 da INT-16 | `foreach` sobre lista vazia não executava nenhuma checagem e `provaOk = $true` era gravado; a propriedade `pacotes` **ausente** já falhava na INT-16 (o `@($null)` virava pacote incompleto). Corrigido na INT-17 | desde a INT-18 o §1.1 classifica por família e o §1.3 exige cobertura exata por identidade (sem falta, duplicata ou objeto alheio), bytes/SHA-256 e membros reais do ZIP; `provaOk` só é gravado no aceite do §1.3 |
+| Mudança em `WhisperLocalInstall.kt` (URL ggml) coberta por um ZIP genérico com `lib/x.so` | o §1.1 da INT-17 aceitava qualquer pacote com manifesto válido, sem ligar as mudanças aos objetos que a base espera | classifique como `ggml-r2` e prove o(s) arquivo(s) esperado(s) do inventário; objeto alheio, URL/revisão/bytes/SHA errados ou arquivo avulso sem registro único = `falha`; ggml/ONNX não disparam §3.1 |
+| Nova tentativa de prova falha depois de um aceite | o aceite anterior podia sobreviver e o §2.1 não relia a classificação | §1.3 grava `falha` e `provaOk=false` antes de revalidar; §2.1 exige `sem-mudanca` ou `aceita` da base candidata e recusa ausente/pendente/falha/revisar/outra base |
 
 ---
 
