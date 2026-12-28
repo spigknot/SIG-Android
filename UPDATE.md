@@ -20,6 +20,11 @@
 > é exigido no §6.1 e revalidado no §6.2. (c) os blocos carregam estado e usam
 > `git -C $repo` (inclusive `ls-remote`), validam serial/alvo virtual antes de todo
 > comando de teste e separam logcat do antigo e do novo.
+>
+> **Auditoria INT-17 (28/12/2026):** o validador do §1.1 passou a exigir **ao menos um
+> pacote** provado e a validar **cada arquivo do manifesto** (nome não vazio, bytes > 0,
+> SHA-256 de 64 hexadecimais); a lista de declarantes externos ganhou os catálogos e
+> origens de Whisper (ggml no R2, ONNX no HF, contratos NPU por modelo).
 
 ---
 
@@ -151,7 +156,7 @@ $estado | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $estadoArquivo -Enc
 A classificação de pacote externo **não** se decide pelo diff do bump (`$baseMain..HEAD`, que só tem os dois arquivos de versão). Identifique a **release publicada anterior** (`isLatest` antes desta rodada) e o **commit real da tag** dela (a linha `^{}` quando a tag é anotada; a linha direta quando é leve, como no remoto atual). Compare esse commit com a base candidata (`$baseMain`) em **contratos, fontes nativos e artefatos relevantes** (listados no bloco). Assim uma mudança nativa **já integrada à `main` desde a última release** aparece e exige prova — mesmo que o bump mexa só em `app/build.gradle` e `AppUpdateChecker.kt`.
 
 - **Sem mudança nativa/contrato desde a release publicada:** release somente do APK; não há prova de pacote a exigir e não se gera ZIP local.
-- **Com mudança em objeto do R2 (NPU, QAIRT ou nativo):** antes do bump, conferir tamanho remoto (HEAD), download e SHA-256 contra o contrato; nos ZIPs com `manifest.json`, conferir tamanho e SHA-256 de **cada arquivo listado** (§1.2). Divergência ou prova ausente = **parar**.
+- **Com mudança em objeto do R2 (NPU, QAIRT, nativo ou modelo baixado):** antes do bump, conferir tamanho remoto (HEAD), download e SHA-256 contra o contrato; nos ZIPs com `manifest.json`, conferir tamanho e SHA-256 de **cada arquivo listado** (§1.2). Divergência ou prova ausente = **parar**.
 - **Se exigir pacote novo ainda não aceito:** a preparação nativa é fluxo próprio (§3.1) e fica fora do PR somente-APK. Pare e encaminhe — este roteiro não autoriza gerar, aceitar nem enviar pacote. O PR de versão contém só os dois arquivos do bump.
 
 ```powershell
@@ -186,8 +191,14 @@ $caminhosExternos = @(
     '^app/src/main/assets/local_asr/catalog-v1\.json$',
     '^app/src/main/java/br/gov/sp/pcsp/launcher/NativeDependencyManager\.kt$',
     '^app/src/main/java/br/gov/sp/pcsp/launcher/QairtDependencyManager\.kt$',
+    '^app/src/main/java/br/gov/sp/pcsp/launcher/WhisperLocalInstall\.kt$',
+    '^app/src/main/java/br/gov/sp/pcsp/launcher/WhisperLocalCatalog\.kt$',
+    '^app/src/main/java/br/gov/sp/pcsp/launcher/WhisperNpuModelos\.kt$',
+    '^app/src/main/java/br/gov/sp/pcsp/launcher/WhisperOrtModelDownload\.kt$',
+    '^app/src/main/java/br/gov/sp/pcsp/launcher/WhisperOrtModelCatalog\.kt$',
     '^app/src/main/java/br/gov/sp/pcsp/launcher/WhisperOrtNpuPacote\.kt$',
-    '^app/src/main/java/br/gov/sp/pcsp/launcher/WhisperNpuPacoteQuant\.kt$'
+    '^app/src/main/java/br/gov/sp/pcsp/launcher/WhisperNpuPacoteQuant\.kt$',
+    '^app/src/main/java/br/gov/sp/pcsp/launcher/ModelIdentityGate\.kt$'
 )
 $arquivosDaBase = @(git -C $repo diff --name-only "$commitAnterior" $baseMain)
 if ($LASTEXITCODE -ne 0) { throw "git diff $commitAnterior $baseMain falhou" }
@@ -209,13 +220,19 @@ if ($mudancaNativa.Count -gt 0) {
     foreach ($arquivo in $mudancaNativa) {
         if (@($prova.mudancas) -notcontains $arquivo) { throw "mudanca nativa sem prova: $arquivo" }
     }
-    foreach ($pacote in @($prova.pacotes)) {
+    $pacotesProva = @($prova.pacotes | Where-Object { $null -ne $_ })
+    if ($pacotesProva.Count -eq 0) { throw "prova sem pacote provado (ao menos um pacote e obrigatorio): $provaArquivo" }
+    foreach ($pacote in $pacotesProva) {
         if (-not $pacote.url -or $pacote.bytes -le 0 -or $pacote.sha256 -notmatch '^[0-9a-f]{64}$') { throw "prova de pacote incompleta (url/bytes/sha256): $($pacote.url)" }
         if (-not $pacote.manifesto -or -not $pacote.manifesto.ok) { throw "manifesto nao conferido por arquivo: $($pacote.url)" }
-        if (@($pacote.manifesto.arquivos).Count -eq 0) { throw "manifesto sem arquivos conferidos: $($pacote.url)" }
+        $arquivosManifesto = @($pacote.manifesto.arquivos | Where-Object { $null -ne $_ })
+        if ($arquivosManifesto.Count -eq 0) { throw "manifesto sem arquivos conferidos: $($pacote.url)" }
+        foreach ($itemManifesto in $arquivosManifesto) {
+            if (-not ([string]$itemManifesto.nome).Trim() -or $itemManifesto.bytes -le 0 -or $itemManifesto.sha256 -notmatch '^[0-9a-f]{64}$') { throw "arquivo de manifesto incompleto (nome/bytes/sha256): $($pacote.url) -> $($itemManifesto.nome)" }
+        }
     }
     $estado.pacotes = [ordered]@{ mudou = $true; releaseAnterior = $versaoAnterior; commitAnterior = $commitAnterior; provaOk = $true; arquivos = @($mudancaNativa) }
-    'PACOTES R2: mudanca nativa exige prova; prova confere com base/release e manifestos por arquivo (este roteiro nao gera nem envia pacote)'
+    'PACOTES R2: mudanca nativa exige prova; prova confere com base/release, ao menos um pacote e manifestos por arquivo (este roteiro nao gera nem envia pacote)'
 } else {
     $estado.pacotes = [ordered]@{ mudou = $false; releaseAnterior = $versaoAnterior; commitAnterior = $commitAnterior; provaOk = $false; arquivos = @() }
     'PACOTES R2: sem mudanca nativa/contrato desde a release publicada; release somente do APK, sem prova de pacote'
@@ -225,11 +242,11 @@ $estado | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $estadoArquivo -Enc
 
 ### 1.2 Prova remota dos pacotes R2 (somente quando o §1.1 exigir)
 
-Com `$estado.pacotes.mudou = $true`, **antes do bump** e para cada objeto do R2 que a mudança nativa referencia (NPU, QAIRT ou nativo), faça a prova e grave `$provaArquivo` (`<rodada>\pacotes-externos-provados.json`), com `ok = true` só depois de tudo conferido:
+Com `$estado.pacotes.mudou = $true`, **antes do bump** e para cada objeto do R2 que a mudança nativa referencia (NPU, QAIRT, nativo ou artefato de modelo baixado), faça a prova e grave `$provaArquivo` (`<rodada>\pacotes-externos-provados.json`), com `ok = true` só depois de tudo conferido:
 
 1. **Tamanho remoto:** `HEAD` no URL do contrato (com User-Agent de navegador, ver pitfall do R2) e compare `Content-Length` com o tamanho declarado no código (constante/`PackageSpec`). Sem `Content-Length` = prova ausente: pare.
 2. **Download e SHA-256:** baixe para um arquivo NOVO, calcule SHA-256 e compare com a constante do contrato. Diferente = pare; não publique APK que referencia artefato divergente.
-3. **Manifesto por arquivo:** se o ZIP tiver `manifest.json` (nativo/QAIRT) — ou o manifesto da família NPU —, leia-o e confira o **tamanho descompactado e o SHA-256 de CADA arquivo listado**. Divergência = pare.
+3. **Manifesto por arquivo:** se o ZIP tiver `manifest.json` (nativo/QAIRT) — ou o manifesto da família NPU —, leia-o e confira o **tamanho descompactado e o SHA-256 de CADA arquivo listado**. Divergência = pare. A prova precisa listar **ao menos um pacote** (`pacotes` vazio ou ausente não é prova) e **cada arquivo** listado precisa ter `nome` não vazio, `bytes` maior que zero e `sha256` com 64 hexadecimais — `manifesto.ok` e a quantidade de arquivos, sozinhos, não bastam. Em pacote de arquivo único (ggml/ONNX avulso), liste esse arquivo em `manifesto.arquivos` com os mesmos campos.
 
 Forma mínima do arquivo de prova (valores **fictícios** só para mostrar os campos; use os valores REAIS da prova):
 
@@ -1230,6 +1247,7 @@ Ao terminar, revise este `UPDATE.md`: se QUALQUER passo divergir do que foi docu
 | `git ls-remote origin` consulta o repositório errado quando o bloco roda fora do checkout | `origin` implícito depende do diretório corrente | cada bloco recarrega `$repo` do estado, confirma o `origin` do SIG e usa `git -C $repo ls-remote ...`; confira `$LASTEXITCODE` de todo `git status`, abertura do app, leitura e limpeza de logs/dumps |
 | Diff do bump (dois arquivos) sem mudança nativa, mas a base já tinha mudança nativa desde a última release | classificação só olhava o diff do bump/`$baseMain` | §1.1 compara o **commit real da tag da última release publicada** com a base candidata em contratos/fontes/artefatos; com mudança nativa exige a prova do §1.2 antes do bump |
 | APK publicado referencia pacote nativo/R2 divergente | a prova local (`verify-native-dependencies`) não confirma objeto remoto nem manifesto | §1.2 exige HEAD+tamanho, download+SHA-256 e manifesto por arquivo; divergência ou prova ausente para o roteiro |
+| Prova de pacote com `pacotes` vazio/ausente passava pelo §1.1 | `foreach` sobre lista vazia não executa nenhuma checagem e `provaOk = $true` era gravado; arquivo de manifesto sem `sha256` ou com `bytes` zero também passava | §1.1 exige ao menos um pacote provado e valida cada arquivo do manifesto (`nome` não vazio, `bytes` > 0, `sha256` de 64 hex), com a lista de caminhos externos cobrindo os declarantes de Whisper ggml/ONNX/NPU |
 
 ---
 
