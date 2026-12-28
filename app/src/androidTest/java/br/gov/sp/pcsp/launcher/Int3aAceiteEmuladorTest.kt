@@ -497,7 +497,7 @@ class Int3aAceiteEmuladorTest {
         try {
             runWhiteRecording(act, testPcm(16_000))
             awaitTextContains(act, "Texto branco parcial simulado.")
-            awaitStatusContains(act, "Transcrição parcial")
+            awaitStatusContains(act, "Transcrição incompleta: faltam trechos do que foi falado.")
             shot("branco-parcial")
         } finally {
             finishQuietly(act)
@@ -573,7 +573,7 @@ class Int3aAceiteEmuladorTest {
         try {
             runWhiteRecording(act, testPcm(64_000))
             awaitTextContains(act, "Texto antes da falha NPU.", 30_000)
-            awaitStatusContains(act, "Transcrição parcial", 30_000)
+            awaitStatusContains(act, "Transcrição parcial: npu caiu no meio", 30_000)
             await("diálogo de refazer no parcial NPU") { byText("Falha na rota NPU") != null }
             shot("branco-parcial-npu")
             clickTextExact("Refazer na CPU")
@@ -635,7 +635,7 @@ class Int3aAceiteEmuladorTest {
             awaitTextContains(act, "Texto ao vivo simulado durante a fala.", 20_000)
             clickView(act, R.id.button_live_mic_stop)
             awaitStatusContains(act, "Em conclusão")
-            awaitStatusContains(act, "Transcrição parcial", 20_000)
+            awaitStatusContains(act, "Transcrição incompleta: faltam trechos do que foi falado.", 20_000)
             awaitTextContains(act, "Texto final parcial simulado.", 20_000)
             shot("vermelho-parcial")
         } finally {

@@ -27,7 +27,10 @@ class Int3aTelasPolicyTest {
         assertFalse("parcial não substitui o texto anterior", parcial.replaceText)
         assertEquals(null, parcial.newText)
         assertTrue(parcial.status.contains("parcial"))
-        assertTrue(parcial.status.contains("lacuna 1000-2000 ms"))
+        assertTrue("o texto visível usa a regra simples (INT-12 §3): '${parcial.status}'",
+            parcial.status.contains("Transcrição incompleta: faltam trechos do que foi falado."))
+        assertFalse("o detalhe técnico não vai para a tela: '${parcial.status}'",
+            parcial.status.contains("lacuna 1000-2000 ms") || parcial.status.contains("descartada"))
         assertTrue(parcial.status.contains("Texto anterior preservado"))
 
         val falha = WhisperRedCpuRetry.decide(

@@ -281,8 +281,11 @@ class Int3ProductPolicyTest {
         val savedParcial = WhisperRedLivePolicy.fromFinal(parcial, "texto ate aqui")
         assertNotNull(savedParcial)
         assertTrue(savedParcial!!.partial)
-        assertTrue("aviso sem intervalo: '${savedParcial.warning}'",
-            savedParcial.warning.contains("10000-40000"))
+        assertEquals(
+            "aviso em linguagem simples (INT-12 §3)",
+            "Transcrição incompleta: faltam trechos do que foi falado.",
+            savedParcial.warning,
+        )
         assertNull(
             "cancelamento não grava texto",
             WhisperRedLivePolicy.fromFinal(TranscriptionOutcome.cancelled(), "nao salvar"),

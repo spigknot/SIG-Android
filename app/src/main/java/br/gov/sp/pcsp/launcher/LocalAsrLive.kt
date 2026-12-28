@@ -107,7 +107,11 @@ object WhisperRedCpuRetry {
         val status: String,
     )
 
-    fun decide(previousText: String, outcome: TranscriptionOutcome): Decision {
+    fun decide(
+        previousText: String,
+        outcome: TranscriptionOutcome,
+        ofereceRefinar: Boolean = false,
+    ): Decision {
         val previous = previousText.trim()
         val keeps = if (previous.isBlank()) "Nenhum texto anterior." else "Texto anterior preservado."
         return when (outcome.status) {
@@ -115,8 +119,8 @@ object WhisperRedCpuRetry {
                 val text = outcome.text.trim()
                 when {
                     outcome.partial -> {
-                        val motivo = outcome.message.trim().ifBlank { "texto incompleto" }
-                        Decision(false, null, "Refeito na CPU saiu parcial: $motivo. $keeps")
+                        val frase = WhisperPartialText.paraOutcome(outcome, ofereceRefinar)
+                        Decision(false, null, "Refeito na CPU saiu parcial. $frase $keeps")
                     }
                     text.isEmpty() ->
                         Decision(false, null, "Refazer na CPU não reconheceu fala. $keeps")
@@ -157,8 +161,11 @@ object WhisperFailurePolicy {
         }
     }
 
-    fun partialStatus(phase: String, message: String): String =
-        "Transcrição parcial: " + partialReason(phase, message)
+    fun partialStatus(
+        phase: String,
+        message: String,
+        ofereceRefinar: Boolean = false,
+    ): String = WhisperPartialText.falhaDoMotor(phase, message, ofereceRefinar)
 }
 
 /**
@@ -236,12 +243,16 @@ object WhisperRedLivePolicy {
     fun fromStop(outcome: TranscriptionOutcome): Pending = Pending()
 
     /** Texto final só no T2; `null` para cancelamento/falha (sem gravação). */
-    fun fromFinal(outcome: TranscriptionOutcome, finalText: String): Saved? = when (outcome.status) {
+    fun fromFinal(
+        outcome: TranscriptionOutcome,
+        finalText: String,
+        ofereceRefinar: Boolean = false,
+    ): Saved? = when (outcome.status) {
         TranscriptionOutcome.Status.CANCELLED, TranscriptionOutcome.Status.FAILURE -> null
         else -> {
             val text = finalText.trim().ifEmpty { outcome.text.trim() }
             val warning = if (outcome.partial) {
-                "Transcrição parcial: " + outcome.message.ifBlank { "texto incompleto" }
+                WhisperPartialText.paraOutcome(outcome, ofereceRefinar)
             } else ""
             Saved(text = text, partial = outcome.partial, warning = warning)
         }

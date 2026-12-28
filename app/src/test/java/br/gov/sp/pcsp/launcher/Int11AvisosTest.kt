@@ -174,6 +174,11 @@ class Int11AvisosTest {
             }
         }
         // Rotas sem limitação relevante ficam sem linha.
+        assertNull(
+            "Tiny × whisper.cpp fica só com o aviso do modelo (INT-12 §2)",
+            WhisperModelWarnings.routeWarning(WhisperLocalModel.TINY, PreviewBlockRoute.WHISPER_CPP, true),
+        )
+        assertNull(WhisperModelWarnings.routeWarning(WhisperLocalModel.TINY, PreviewBlockRoute.WHISPER_CPP, false))
         assertNull(WhisperModelWarnings.routeWarning(WhisperLocalModel.TINY, PreviewBlockRoute.ORT_NPU, true))
         assertNull(WhisperModelWarnings.routeWarning(WhisperLocalModel.BASE, PreviewBlockRoute.ORT_CPU, true))
         assertNull(WhisperModelWarnings.routeWarning(WhisperLocalModel.SMALL, PreviewBlockRoute.ORT_NPU, true))
@@ -184,6 +189,12 @@ class Int11AvisosTest {
             assertNull(WhisperModelWarnings.routeWarning(model, PreviewBlockRoute.ORT_HYBRID, true))
         }
         // Limitação importante tem linha e muda com a NPU onde o texto cita NPU.
+        for (npu in listOf(true, false)) {
+            val cpu = WhisperModelWarnings.routeWarning(WhisperLocalModel.SMALL, PreviewBlockRoute.ORT_CPU, npu)!!
+            assertFalse("o aviso não pode citar 275 palavras descartadas: $cpu", cpu.contains("275 palavras descartadas"))
+            assertTrue("o aviso troca pelo número relativo (268 de 667): $cpu",
+                cpu.contains("faltaram cerca de 4 em cada 10 palavras"))
+        }
         assertNotNull(WhisperModelWarnings.routeWarning(WhisperLocalModel.BASE, PreviewBlockRoute.WHISPER_CPP, true))
         assertNotNull(WhisperModelWarnings.routeWarning(WhisperLocalModel.SMALL, PreviewBlockRoute.ORT_CPU, true))
         assertNotNull(WhisperModelWarnings.routeWarning(WhisperLocalModel.SMALL, PreviewBlockRoute.WHISPER_CPP, true))
@@ -453,6 +464,12 @@ class Int11AvisosTest {
         val admissaoBase = PreviewBlockRouteAdmission.decide(PreviewBlockModel.BASE, PreviewBlockRoute.WHISPER_CPP)
         assertEquals(base, StreamingEmuladoHelp.text(admissaoBase))
         semFonteInterna("CPP_BLOCK_ONLY_TEXT", StreamingEmuladoHelp.CPP_BLOCK_ONLY_TEXT)
+        assertFalse("CPP_BLOCK_ONLY_TEXT perdeu o primeiro texto/maior intervalo errados (INT-12 §2)",
+            StreamingEmuladoHelp.CPP_BLOCK_ONLY_TEXT.contains("cerca de 11 s"))
+        assertTrue("CPP_BLOCK_ONLY_TEXT mantém os 3 s depois de Parar",
+            StreamingEmuladoHelp.CPP_BLOCK_ONLY_TEXT.contains("cerca de 3 s"))
+        assertTrue("CPP_BLOCK_ONLY_TEXT mantém os cerca de 30 erros a cada 100 palavras",
+            StreamingEmuladoHelp.CPP_BLOCK_ONLY_TEXT.contains("cerca de 30 erros a cada 100 palavras"))
         semFonteInterna("texto com custo do aparelho", StreamingEmuladoHelp.text(
             PreviewBlockRouteAdmission.decideWithCost(
                 PreviewBlockModel.TINY, PreviewBlockRoute.WHISPER_CPP, 5.77, custoAparelho,

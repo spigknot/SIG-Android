@@ -206,7 +206,7 @@ class Int3aTelasCorrecoesTest {
         )
         assertTrue(
             "o texto já transcrito fica na tela marcado como parcial",
-            failure.contains("Transcrição parcial") &&
+            failure.contains("WhisperFailurePolicy.partialStatus(") &&
                 (failure.contains("liveTranscriptTextView") || failure.contains("partialText")),
         )
         assertFalse(

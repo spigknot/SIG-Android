@@ -526,7 +526,20 @@ class Int11AceiteAparelhoTest {
                     device.findObject(By.res("android", "button1"))?.click()
                 }
             }
+            var lastText = ""
+            var firstTextMs = -1L
+            var lastChangeAt = t0
+            var maxGapMs = 0L
+            fun observarTexto(agora: Long, atual: String) {
+                if (atual.isNotBlank() && atual != lastText) {
+                    if (firstTextMs < 0) firstTextMs = agora - t0
+                    maxGapMs = maxOf(maxGapMs, agora - lastChangeAt)
+                    lastChangeAt = agora
+                    lastText = atual
+                }
+            }
             await("PCM do vermelho chegou", 80_000) {
+                observarTexto(SystemClock.elapsedRealtime(), textNow())
                 if (act.replaySamples >= 22_400) return@await true
                 // Rota não admitida no Streaming emulado: o produto mostra o
                 // aviso "Streaming direto" com "Continuar" antes de gravar.
@@ -540,23 +553,18 @@ class Int11AceiteAparelhoTest {
                 }
                 false
             }
-            snap("aovivo-$tag-gravando")
-            var lastText = ""
-            var firstTextMs = -1L
-            var lastChangeAt = t0
-            var maxGapMs = 0L
+            // INT-12 §2 — a observação do texto começa antes da captura. A
+            // captura "gravando" pode levar segundos; fica numa thread para o
+            // laço continuar medindo o primeiro texto e o maior intervalo.
+            val capturaGravando = Thread { snap("aovivo-$tag-gravando") }
+            capturaGravando.start()
             var interrompidaTermica = false
             var reportouTermica3 = false
             val longa = texto("audio", "n1a") == "long300s"
             while (act.replaySamples < samples.size) {
                 val now = SystemClock.elapsedRealtime()
                 val cur = textNow()
-                if (cur.isNotBlank() && cur != lastText) {
-                    if (firstTextMs < 0) firstTextMs = now - t0
-                    maxGapMs = maxOf(maxGapMs, now - lastChangeAt)
-                    lastChangeAt = now
-                    lastText = cur
-                }
+                observarTexto(now, cur)
                 val th = thermalStatus()
                 if (th >= 3 && !reportouTermica3) {
                     reportouTermica3 = true
@@ -577,6 +585,7 @@ class Int11AceiteAparelhoTest {
                 if (now - t0 > 900_000) break
                 SystemClock.sleep(100)
             }
+            runCatching { capturaGravando.join(10_000) }
             snap("aovivo-$tag-antes-de-parar")
             await("botão de parar do vermelho", 30_000) {
                 var ready = false

@@ -43,17 +43,14 @@ object WhisperModelWarnings {
         "Download grande. Este aparelho não tem NPU compatível: ao vivo será lento e o texto pode sair incompleto."
 
     // ---- linhas de rota (máximo duas frases curtas) --------------------------
-    const val TINY_ROTA_WHISPER_CPP: String =
-        "No whisper.cpp, o primeiro texto ao vivo leva cerca de 11 s para aparecer."
-
     const val BASE_ROTA_WHISPER_CPP: String =
         "No whisper.cpp, o primeiro texto ao vivo aparece por volta de 16 s. Depois de Parar, o texto final leva de 6 a 7 s."
 
     const val SMALL_ROTA_CPU: String =
-        "Na CPU, o texto ao vivo pode sair incompleto: no teste de 5 min saiu parcial (275 palavras descartadas); ao vivo, prefira a NPU."
+        "Na CPU, o texto ao vivo pode sair incompleto: no teste de 5 min saiu parcial (faltaram cerca de 4 em cada 10 palavras); ao vivo, prefira a NPU."
 
     const val SMALL_ROTA_CPU_SEM_NPU: String =
-        SEM_NPU + " Na CPU, no teste de 5 min, o resultado saiu parcial (275 palavras descartadas)."
+        SEM_NPU + " Na CPU, no teste de 5 min, o resultado saiu parcial (faltaram cerca de 4 em cada 10 palavras)."
 
     const val SMALL_ROTA_WHISPER_CPP: String =
         "No whisper.cpp, o texto pode aparecer só depois de Parar e demorar mais que a gravação: no teste de 5 min levou cerca de 7 min e 35 s e saiu parcial; ao vivo, prefira a NPU."
@@ -97,11 +94,10 @@ object WhisperModelWarnings {
         route: PreviewBlockRoute,
         npuCompativel: Boolean,
     ): String? = when (model) {
-        WhisperLocalModel.TINY -> when (route) {
-            PreviewBlockRoute.WHISPER_CPP -> TINY_ROTA_WHISPER_CPP
-            PreviewBlockRoute.ORT_CPU, PreviewBlockRoute.ORT_NPU -> null
-            PreviewBlockRoute.ORT_HYBRID -> null
-        }
+        // INT-12 §2: Tiny × whisper.cpp não tem linha própria; fica só o aviso
+        // do modelo no cartão/detalhe (o primeiro texto medido já aparecia
+        // antes da captura e não podia virar número de tela).
+        WhisperLocalModel.TINY -> null
         WhisperLocalModel.BASE -> when (route) {
             PreviewBlockRoute.WHISPER_CPP -> BASE_ROTA_WHISPER_CPP
             PreviewBlockRoute.ORT_CPU, PreviewBlockRoute.ORT_NPU -> null

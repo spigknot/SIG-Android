@@ -107,8 +107,7 @@ object StreamingEmuladoHelp {
         "Streaming emulado (whisper.cpp)\n\n" +
             "Nesta rota o texto aparece durante a fala como prévia, e cada bloco fechado é " +
             "transcrito de novo para valer. Medido no aparelho de teste com o modelo Tiny: " +
-            "o primeiro texto apareceu em cerca de 11 s e o maior intervalo sem mudança foi de " +
-            "cerca de 11 s; depois de tocar em Parar, o texto final levou cerca de 3 s. " +
+            "depois de tocar em Parar, o texto final levou cerca de 3 s. " +
             "Precisão: cerca de 30 erros a cada 100 palavras.\n\n" +
             "Sua escolha fica salva."
 

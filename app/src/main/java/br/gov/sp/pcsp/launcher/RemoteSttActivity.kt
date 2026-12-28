@@ -1449,7 +1449,7 @@ class RemoteSttActivity : AppCompatActivity() {
                         outputActions?.visibility = View.VISIBLE
                         // INT-3 §3.2 — parcial nunca vira completo: texto + aviso + intervalo.
                         status.text = if (outcome.partial) {
-                            "Transcrição parcial: ${outcome.message.ifBlank { "texto incompleto" }}"
+                            WhisperPartialText.paraOutcome(outcome, ofereceRefinar = false)
                         } else ""
                         // INT-3A §3.5 — parcial originado na NPU também oferece refazer.
                         if (outcome.partial && outcome.phase == "npu" && whisperModel) {
@@ -2224,7 +2224,9 @@ class RemoteSttActivity : AppCompatActivity() {
         when (outcome.status) {
             TranscriptionOutcome.Status.SUCCESS,
             TranscriptionOutcome.Status.NO_SPEECH -> {
-                val saved = WhisperRedLivePolicy.fromFinal(outcome, finalText) ?: return
+                val saved = WhisperRedLivePolicy.fromFinal(
+                    outcome, finalText, ofereceRefinar = redAudio != null,
+                ) ?: return
                 setWhisperIndicator(WhisperLiveIndicatorState.DONE)
                 val text = saved.text
                 wasDiarizationRequested = false
@@ -2267,13 +2269,14 @@ class RemoteSttActivity : AppCompatActivity() {
                     liveTranscriptTextView.setText(partialText)
                     liveTranscriptTextView.setMinLines(5)
                     liveTranscriptTextView.visibility = View.VISIBLE
-                    status.text = "Transcrição parcial: " +
-                        WhisperFailurePolicy.partialReason(outcome.phase, outcome.message)
+                    status.text = WhisperFailurePolicy.partialStatus(
+                        outcome.phase, outcome.message, ofereceRefinar = redAudio != null,
+                    )
                 } else {
                     status.text = "Falha local (${outcome.phase}): ${outcome.message}"
                 }
                 showWhisperOpenError(
-                    outcome.message.ifBlank { "falha ao transcrever o Whisper local" },
+                    WhisperPartialText.causaDaFalha(outcome.phase, outcome.message),
                     modelIdAtEnd,
                     title = WhisperFailurePolicy.title(outcome.phase),
                 )
@@ -2408,7 +2411,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 if (redAudio !== audio) return@runOnUiThread
                 val wasCancelled = redRetryCancel.get()
                 val effective = if (wasCancelled) TranscriptionOutcome.cancelled() else outcome
-                val decision = WhisperRedCpuRetry.decide(previousText, effective)
+                val decision = WhisperRedCpuRetry.decide(previousText, effective, ofereceRefinar = true)
                 status.text = decision.status
                 if (decision.replaceText && decision.newText != null) {
                     wasDiarizationRequested = false

@@ -68,8 +68,10 @@ class StreamingEmuladoTest {
         assertFalse(tinyCpp.sessionMeasured)
         assertEquals(StreamingEmuladoHelp.CPP_BLOCK_ONLY_TEXT, StreamingEmuladoHelp.text(tinyCpp))
         assertTrue(StreamingEmuladoHelp.text(tinyCpp).contains("Medido no aparelho de teste com o modelo Tiny"))
-        assertTrue(StreamingEmuladoHelp.text(tinyCpp).contains("cerca de 11 s"))
+        assertFalse("o número errado do Tiny × whisper.cpp não pode voltar (INT-12 §2)",
+            StreamingEmuladoHelp.text(tinyCpp).contains("cerca de 11 s"))
         assertTrue(StreamingEmuladoHelp.text(tinyCpp).contains("cerca de 3 s"))
+        assertTrue(StreamingEmuladoHelp.text(tinyCpp).contains("cerca de 30 erros a cada 100 palavras"))
         assertFalse(StreamingEmuladoHelp.text(tinyCpp).contains("ainda não foram medidos"))
 
         // Aviso de streaming direto só quando o emulado foi pedido e a rota bloqueou.
