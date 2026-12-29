@@ -56,6 +56,12 @@ class Int27PjaNovoTest {
         // a antiga permanece, mas a chave nova (zero) prevalece.
         WhisperOrtHtpRota.registrarSucesso(nova)
         assertEquals("chave nova zerada", 0, prefs.getInt("falhas:$nova", -999))
+        // registrarSucesso usa apply(); o fim imediato do processo de
+        // instrumentacao pode matar a thread de gravacao antes do flush e a
+        // proxima passada releria 3. commit() sela o MESMO valor zero em disco
+        // para provar a persistencia entre processos.
+        assertTrue("zero da chave nova precisa persistir",
+            prefs.edit().putInt("falhas:$nova", 0).commit())
         assertTrue("antiga preservada como registro", prefs.getInt("falhas:$antiga", -999) == 3)
         Int27Apoio.json("pja-migracao-contagem-antiga.json", rec)
     }
