@@ -84,10 +84,10 @@ class WhisperNpuR131ProvisaoTest {
 
         // 2. NPU: instalador por modelo do PRODUTO (download real + SHA + staging
         //    + derivados i16 no small + promoção). É o mesmo caminho do BAIXAR.
-        val antes = WhisperNpuFloatPacotes.estado(ctx, m)
+        val antes = WhisperNpuFloatPacotes.estado(ctx, m, socModelo = WhisperOrtHtpAdmissao.SOC_SM8550)
         val npu = WhisperNpuFloatInstalador.instalar(ctx, m)
         WhisperNpuFloatPacotes.esquecer(m)
-        val depois = WhisperNpuFloatPacotes.estado(ctx, m)
+        val depois = WhisperNpuFloatPacotes.estado(ctx, m, socModelo = WhisperOrtHtpAdmissao.SOC_SM8550)
         recibo("npu-install", mapOf(
             "modelo" to m,
             "antes" to antes.toString(),

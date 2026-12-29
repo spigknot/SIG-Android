@@ -102,11 +102,13 @@ object WhisperNpuFloatInstalador {
         cancelado: () -> Boolean = { false },
         onProgresso: (Progresso) -> Unit = { },
     ): Result<Unit> {
-        val socModelo = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+        // O detector do aparelho continua centralizando o SoC na porta pública;
+        // as funções que recebem o SoC exigem o argumento explícito (INT-27 §2.2).
+        val socModelo = (if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
             android.os.Build.SOC_MODEL
         } else {
             null
-        }
+        })?.takeIf { it.isNotBlank() } ?: WhisperOrtHtpAdmissao.SOC_SM8550
         return instalarEm(
             cacheDir = context.cacheDir,
             noBackupDir = context.noBackupFilesDir,
@@ -127,12 +129,15 @@ object WhisperNpuFloatInstalador {
         cacheDir: File,
         noBackupDir: File,
         modelo: String?,
-        socModelo: String?,
+        socModelo: String,
         zipLocal: File? = null,
         cancelado: () -> Boolean = { false },
         onProgresso: (Progresso) -> Unit = { },
     ): Result<Unit> {
-        val soc = socModelo?.takeIf { it.isNotBlank() } ?: WhisperOrtHtpAdmissao.SOC_SM8550
+        val soc = socModelo.trim()
+        if (soc.isEmpty()) {
+            return Result.failure(IllegalArgumentException("SoC obrigatorio para instalar o pacote NPU"))
+        }
         val contrato = WhisperNpuFloatPacotes.contratoComPacote(modelo, soc)
             ?: return Result.failure(
                 IllegalArgumentException("modelo sem pacote por modelo em $soc: ${modelo.orEmpty()}"),
@@ -294,7 +299,7 @@ object WhisperNpuFloatInstalador {
     internal fun recusaNoDestino(
         contrato: WhisperNpuModelos.Contrato,
         destino: File,
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String,
     ): String? {
         if (!File(destino, MARCADOR).isFile) return "marcador ausente"
         return runCatching { DiscoDeArquivos(contrato, socModelo).verificar(destino.absolutePath) }
@@ -440,7 +445,7 @@ object WhisperNpuFloatInstalador {
      */
     private class DiscoDeArquivos(
         private val contrato: WhisperNpuModelos.Contrato,
-        private val socModelo: String?,
+        private val socModelo: String,
     ) : WhisperNpuPromocao.Disco {
         override fun ehDiretorio(caminho: String): Boolean = File(caminho).isDirectory
 
@@ -453,7 +458,7 @@ object WhisperNpuFloatInstalador {
         override fun verificar(caminho: String): String? = runCatching {
             val dir = File(caminho)
             check(File(dir, MARCADOR).isFile) { "marcador ausente" }
-            val verificado = verificarConteudo(dir, contrato, socModelo.orEmpty())
+            val verificado = verificarConteudo(dir, contrato, socModelo)
             if (verificado is ManifestoVerificado.Quant) {
                 val declarados = verificado.manifesto.itens.associate { it.nome to it.sha256 }
                 WhisperNpuDerivados.verificar(dir, verificado.pacote) { nome -> declarados[nome] }

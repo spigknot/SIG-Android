@@ -699,7 +699,7 @@ object WhisperNpuModelos {
     fun chaveDoPacote(
         contrato: Contrato,
         versao: String = contrato.versao,
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String?,
     ): String {
         val artefato = contrato.artefatoParaSoc(socModelo) ?: contrato.artefatoSm8550()
         val soc = artefato.soc.lowercase()
@@ -710,7 +710,7 @@ object WhisperNpuModelos {
     fun urlDoPacote(
         contrato: Contrato,
         versao: String = contrato.versao,
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String?,
     ): String = BASE_R2 + chaveDoPacote(contrato, versao, socModelo)
 
     /**
@@ -746,7 +746,7 @@ object WhisperNpuModelos {
         qairtInstalado: Boolean,
         bytesQairt: Long,
         nomeZipQairt: String = "sig-qairt-arm64-v8a-v1.zip",
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String?,
     ): Plano {
         val contrato = contratoDe(modeloId) ?: return Plano(emptyList())
         val artefato = contrato.artefatoParaSoc(socModelo) ?: return Plano(emptyList())

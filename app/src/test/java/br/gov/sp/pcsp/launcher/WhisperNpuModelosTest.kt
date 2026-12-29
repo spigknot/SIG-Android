@@ -368,7 +368,10 @@ class WhisperNpuModelosTest {
 
     @Test
     fun `plano de download usa os bytes reais do zip`() {
-        val tiny = WhisperNpuModelos.planoDeDownload("whisper-tiny", qairtInstalado = true, bytesQairt = 54_000_000L)
+        val tiny = WhisperNpuModelos.planoDeDownload(
+            "whisper-tiny", qairtInstalado = true, bytesQairt = 54_000_000L,
+            socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+        )
         assertEquals(1, tiny.itens.size)
         assertEquals(117_299_468L, tiny.totalBytes)
         assertEquals("117,3 MB", tiny.totalMbDecimal)
@@ -378,12 +381,18 @@ class WhisperNpuModelosTest {
             tiny.itens[0].url,
         )
 
-        val comQairt = WhisperNpuModelos.planoDeDownload("whisper-base", qairtInstalado = false, bytesQairt = 54_000_000L)
+        val comQairt = WhisperNpuModelos.planoDeDownload(
+            "whisper-base", qairtInstalado = false, bytesQairt = 54_000_000L,
+            socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+        )
         assertEquals(2, comQairt.itens.size)
         assertEquals(201_610_565L + 54_000_000L, comQairt.totalBytes)
         assertTrue(comQairt.totalMbDecimal.endsWith(" MB"))
 
-        val desconhecido = WhisperNpuModelos.planoDeDownload("modelo-x", qairtInstalado = true, bytesQairt = 0L)
+        val desconhecido = WhisperNpuModelos.planoDeDownload(
+            "modelo-x", qairtInstalado = true, bytesQairt = 0L,
+            socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+        )
         assertTrue(desconhecido.itens.isEmpty())
         assertEquals("0,0 MB", WhisperNpuModelos.mbDecimal(0L))
     }
@@ -392,20 +401,33 @@ class WhisperNpuModelosTest {
     fun `chaves publicadas dos quatro modelos batem com os objetos reais`() {
         assertEquals(
             "packages/npu-float-tiny/sm8550/1/sig-whisper-float-tiny-sm8550-v1.zip",
-            WhisperNpuModelos.chaveDoPacote(WhisperNpuModelos.TINY),
+            WhisperNpuModelos.chaveDoPacote(
+                WhisperNpuModelos.TINY, socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
         )
         assertEquals(
             "packages/npu-float-base/sm8550/1/sig-whisper-float-base-sm8550-v1.zip",
-            WhisperNpuModelos.chaveDoPacote(WhisperNpuModelos.BASE),
+            WhisperNpuModelos.chaveDoPacote(
+                WhisperNpuModelos.BASE, socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
         )
         assertEquals(
             "packages/npu-w8a16-small/sm8550/1/sig-whisper-w8a16-small-sm8550-v1.zip",
-            WhisperNpuModelos.chaveDoPacote(WhisperNpuModelos.SMALL),
+            WhisperNpuModelos.chaveDoPacote(
+                WhisperNpuModelos.SMALL, socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
         )
-        assertEquals(WhisperOrtNpuPacote.URL_PACOTE, WhisperNpuModelos.urlDoPacote(WhisperNpuModelos.TURBO))
+        assertEquals(
+            WhisperOrtNpuPacote.URL_PACOTE,
+            WhisperNpuModelos.urlDoPacote(
+                WhisperNpuModelos.TURBO, socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
+        )
         assertEquals(
             "packages/npu-w8a16/sm8550/2/sig-whisper-w8a16-sm8550-v2.zip",
-            WhisperNpuModelos.chaveDoPacote(WhisperNpuModelos.TURBO, "2"),
+            WhisperNpuModelos.chaveDoPacote(
+                WhisperNpuModelos.TURBO, "2", socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
         )
     }
 

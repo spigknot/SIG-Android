@@ -54,7 +54,9 @@ class WhisperNpuR130InstalacaoTest {
 
     @Test
     fun a1_baixar_small_cancelado() {
-        val antes = WhisperNpuFloatPacotes.estado(ctx, "whisper-small")
+        val antes = WhisperNpuFloatPacotes.estado(
+            ctx, "whisper-small", socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+        )
         val antesPronto = antes is WhisperNpuFloatPacotes.Estado.Pronto
         if (antesPronto) {
             // Já instalado de uma execução anterior: a célula de cancelamento só
@@ -70,7 +72,9 @@ class WhisperNpuR130InstalacaoTest {
                 ultimoProgresso = p.baixados
             }.getOrThrow()
         }
-        val depois = WhisperNpuFloatPacotes.estado(ctx, "whisper-small")
+        val depois = WhisperNpuFloatPacotes.estado(
+            ctx, "whisper-small", socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+        )
         val ms = System.currentTimeMillis() - inicio
         val cancelou = desfecho.exceptionOrNull() is WhisperNpuFloatInstalador.Cancelado
         recibo(
@@ -101,7 +105,9 @@ class WhisperNpuR130InstalacaoTest {
             }.getOrThrow()
         }
         val ms = System.currentTimeMillis() - inicio
-        val estado = WhisperNpuFloatPacotes.estado(ctx, "whisper-small")
+        val estado = WhisperNpuFloatPacotes.estado(
+            ctx, "whisper-small", socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+        )
         val pronto = estado as? WhisperNpuFloatPacotes.Estado.Pronto
         val derivados = pronto?.let {
             runCatching { WhisperNpuDerivados.prontos(it.dir, it.quantizado) }.getOrDefault(false)

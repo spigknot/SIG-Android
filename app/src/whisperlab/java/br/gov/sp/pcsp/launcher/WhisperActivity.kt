@@ -848,7 +848,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
      */
     private fun oferecerAceleracaoNpuFloat(modelo: String) {
         if (npuFloatDialogoAberto || npuFloatDownloadActive || isFinishing || isDestroyed) return
-        val contrato = WhisperNpuFloatPacotes.contratoComPacote(modelo) ?: return
+        val contrato = WhisperNpuFloatPacotes.contratoComPacote(
+            modelo, WhisperOrtHtpAdmissao.SOC_SM8550,
+        ) ?: return
         npuFloatDialogoAberto = true
         val qairt = QairtDependencyManager.isInstalled(this)
         val plano = planoFloatParaDialogo(modelo, qairt)
@@ -889,8 +891,13 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
      * ainda não está instalado — o pacote do modelo nunca repete o runtime.
      */
     private fun planoFloatParaDialogo(modelo: String, qairtInstalado: Boolean): DownloadSizeFormat.Plano {
-        val contrato = WhisperNpuFloatPacotes.contratoComPacote(modelo)
-        val plano = WhisperNpuModelos.planoDeDownload(modelo, qairtInstalado, QairtDependencyManager.downloadSize())
+        val contrato = WhisperNpuFloatPacotes.contratoComPacote(
+            modelo, WhisperOrtHtpAdmissao.SOC_SM8550,
+        )
+        val plano = WhisperNpuModelos.planoDeDownload(
+            modelo, qairtInstalado, QairtDependencyManager.downloadSize(),
+            socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+        )
         return DownloadSizeFormat.Plano(
             rotulo = "Aceleração NPU (${contrato?.id ?: modelo})",
             arquivos = plano.itens.map { DownloadSizeFormat.Arquivo(it.nome, it.bytes) },
@@ -900,7 +907,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
     /** Download + verificação + staging + promoção do pacote float do modelo. */
     private fun baixarPacoteNpuFloat(modelo: String) {
         if (npuFloatDownloadActive) return
-        val contrato = WhisperNpuFloatPacotes.contratoComPacote(modelo) ?: return
+        val contrato = WhisperNpuFloatPacotes.contratoComPacote(
+            modelo, WhisperOrtHtpAdmissao.SOC_SM8550,
+        ) ?: return
         npuFloatDownloadActive = true
         val qairtInstalado = QairtDependencyManager.isInstalled(this)
         val plano = planoFloatParaDialogo(modelo, qairtInstalado)
@@ -1033,7 +1042,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
      */
     private fun verificarPacoteNpu(hardware: WhisperSelectors.Hardware) {
         status.text = "Conferindo o pacote da NPU (sem download)…"
-        WhisperOrtNpuPacote.verificarAgora(this) { estado ->
+        WhisperOrtNpuPacote.verificarAgora(
+            this,
+            aoTerminar = { estado ->
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (hardwareChoice(hardware) == WhisperSelectors.Choice.READY) {
@@ -1049,7 +1060,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                         "O pacote da NPU não está instalado."
                 }
             }
-        }
+            },
+            socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+        )
     }
 
     /**
@@ -1086,12 +1099,19 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     }.getOrThrow()
                 }
                 if (cancelado.get()) throw WhisperOrtNpuPacote.Cancelado()
-                WhisperOrtNpuPacote.instalar(this, cancelado = { cancelado.get() }) { p ->
+                WhisperOrtNpuPacote.instalar(
+                    this,
+                    cancelado = { cancelado.get() },
+                    onProgresso = { p ->
                     runOnUiThread {
                         progresso.atualizarPacote(p.baixados, p.total, p.fase, p.fase == "baixando")
                     }
-                }.getOrThrow()
-                WhisperOrtNpuPacote.bytesParaBaixar(qairtInstalado, npuInstalado)
+                    },
+                    socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+                ).getOrThrow()
+                WhisperOrtNpuPacote.bytesParaBaixar(
+                    qairtInstalado, npuInstalado, WhisperOrtHtpAdmissao.SOC_SM8550,
+                )
             }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
@@ -1809,7 +1829,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             hardware = hardware,
             admitted = admittedNpu(),
             turboVerificado = verifiedNpuVersion(),
-            floatPronto = WhisperNpuFloatPacotes.prontoRapido(this, modelo),
+            floatPronto = WhisperNpuFloatPacotes.prontoRapido(
+                this, modelo, WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
         )
     }
 
@@ -1826,7 +1848,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             admittedNpu(),
             modelo,
             verifiedNpuVersion(),
-            floatPronto = WhisperNpuFloatPacotes.prontoRapido(this, modelo),
+            floatPronto = WhisperNpuFloatPacotes.prontoRapido(
+                this, modelo, WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
         )
     }
 
@@ -1844,7 +1868,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             admittedNpu(),
             modeloEfetivo,
             verifiedNpuVersion(),
-            floatPronto = WhisperNpuFloatPacotes.prontoRapido(this, modeloEfetivo),
+            floatPronto = WhisperNpuFloatPacotes.prontoRapido(
+                this, modeloEfetivo, WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
         )
 
     /**
@@ -1923,7 +1949,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 admitted = admittedNpu(),
                 modeloEfetivo = catalogo,
                 verifiedVersion = verifiedNpuVersion(),
-                floatPronto = WhisperNpuFloatPacotes.prontoRapido(this, catalogo),
+                floatPronto = WhisperNpuFloatPacotes.prontoRapido(
+                    this, catalogo, WhisperOrtHtpAdmissao.SOC_SM8550,
+                ),
             ).label
         } else null
         val rotaBase = br.gov.sp.pcsp.launcher.livestream.PreviewBlockRoute.fromSelection(ort, hardwareLabel)
@@ -2045,7 +2073,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             salvo = WhisperSelectors.Hardware.fromPreference(selectorPrefs.getString("ort_hardware", null)),
             admitted = admittedNpu(),
             turboVerificado = verifiedNpuVersion(),
-            floatPronto = WhisperNpuFloatPacotes.prontoRapido(this, modelo),
+            floatPronto = WhisperNpuFloatPacotes.prontoRapido(
+                this, modelo, WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
         )
     }
 
@@ -2057,7 +2087,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             salvo = WhisperSelectors.Hardware.fromPreference(selectorPrefs.getString("ort_hardware", null)),
             admitted = admittedNpu(),
             turboVerificado = verifiedNpuVersion(),
-            floatPronto = WhisperNpuFloatPacotes.prontoRapido(this, modelo),
+            floatPronto = WhisperNpuFloatPacotes.prontoRapido(
+                this, modelo, WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
         )
         return saida as? WhisperHybridDecision.Saida.Recusa
     }
@@ -2086,7 +2118,10 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                             WhisperSelectors.Choice.DOWNLOAD -> {
                                 selectOrtHardware(WhisperSelectors.Hardware.CPU)
                                 val modeloDoPacote = modeloEfetivoDoDespacho()
-                                if (WhisperNpuFloatPacotes.contratoComPacote(modeloDoPacote) != null) {
+                                if (WhisperNpuFloatPacotes.contratoComPacote(
+                                        modeloDoPacote, WhisperOrtHtpAdmissao.SOC_SM8550,
+                                    ) != null
+                                ) {
                                     oferecerAceleracaoNpuFloat(modeloDoPacote!!)
                                 } else {
                                     oferecerAceleracaoNpu(hardware)
@@ -2915,7 +2950,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
             salvo = salvoHybrid,
             admitted = admittedNpu(),
             turboVerificado = verifiedNpuVersion(),
-            floatPronto = WhisperNpuFloatPacotes.prontoRapido(this, efetivo),
+            floatPronto = WhisperNpuFloatPacotes.prontoRapido(
+                this, efetivo, WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
         )
         if (hybridArquivo is WhisperHybridDecision.Saida.Recusa) {
             oferecerEscolhaHybridArquivo(uri, modeloPedido, efetivo, hybridArquivo)
@@ -5903,7 +5940,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                 salvo = salvoBranco,
                 admitted = admittedNpu(),
                 turboVerificado = verifiedNpuVersion(),
-                floatPronto = WhisperNpuFloatPacotes.prontoRapido(this, efetivo),
+                floatPronto = WhisperNpuFloatPacotes.prontoRapido(
+                    this, efetivo, WhisperOrtHtpAdmissao.SOC_SM8550,
+                ),
             )) {
                 is WhisperHybridDecision.Saida.Recusa -> {
                     oferecerEscolhaHybridBranco(efetivo, injectedRecording, hybridBranco)
@@ -6483,7 +6522,9 @@ class WhisperActivity : AppCompatActivity(), JobCancelBridge.UiSink {
                     salvo = salvoVermelho,
                     admitted = admittedNpu(),
                     turboVerificado = verifiedNpuVersion(),
-                    floatPronto = WhisperNpuFloatPacotes.prontoRapido(this, id),
+                    floatPronto = WhisperNpuFloatPacotes.prontoRapido(
+                        this, id, WhisperOrtHtpAdmissao.SOC_SM8550,
+                    ),
                 )
                 if (hybridVermelho is WhisperHybridDecision.Saida.Recusa) {
                     oferecerEscolhaHybridVermelho(id, injectedForTest, hybridVermelho)

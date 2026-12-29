@@ -168,7 +168,9 @@ class WhisperNpuR132SnapshotTest {
     fun `marcador ausente nao vira pacote pronto na admissao`() {
         val dir = pacoteFloat()
         File(dir, WhisperNpuInstalador.MARCADOR).delete()
-        val recusa = WhisperNpuFloatInstalador.recusaNoDestino(contratoFloat, dir)
+        val recusa = WhisperNpuFloatInstalador.recusaNoDestino(
+            contratoFloat, dir, WhisperOrtHtpAdmissao.SOC_SM8550,
+        )
         assertEquals("marcador ausente", recusa)
     }
 

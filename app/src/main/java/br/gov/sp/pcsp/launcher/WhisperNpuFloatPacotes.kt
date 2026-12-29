@@ -89,11 +89,8 @@ object WhisperNpuFloatPacotes {
     fun raiz(
         context: Context,
         tipo: WhisperNpuModelos.TipoPacote,
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String?,
     ): File = raizParaSoc(context.noBackupFilesDir, tipo, socModelo)
-
-    /** Raiz FP16 (compatibilidade com a R129). */
-    fun raiz(context: Context): File = raiz(context, WhisperNpuModelos.TipoPacote.FLOAT_FP16)
 
     /** Resultado do último [estado] por modelo, para não rehashar a cada job. */
     private val verificados = ConcurrentHashMap<String, Estado>()
@@ -125,7 +122,7 @@ object WhisperNpuFloatPacotes {
      */
     fun contratoComPacote(
         modelo: String?,
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String?,
     ): WhisperNpuModelos.Contrato? =
         WhisperNpuModelos.contratoDe(modelo)?.takeIf {
             it.id != WhisperNpuModelos.TURBO.id && it.artefatoParaSoc(socModelo) != null
@@ -135,7 +132,7 @@ object WhisperNpuFloatPacotes {
     fun dirDoModelo(
         context: Context,
         modelo: String,
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String?,
     ): File? {
         val contrato = contratoComPacote(modelo, socModelo) ?: return null
         val artefato = contrato.artefatoParaSoc(socModelo) ?: return null
@@ -156,7 +153,7 @@ object WhisperNpuFloatPacotes {
         context: Context,
         modelo: String?,
         hash: (File) -> String = { sha256(it) },
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String?,
     ): Estado {
         val contrato = contratoComPacote(modelo, socModelo)
             ?: return Estado.Ausente("modelo sem pacote por modelo neste SoC: $modelo ($socModelo)")
@@ -184,7 +181,7 @@ object WhisperNpuFloatPacotes {
         dir: File?,
         contrato: WhisperNpuModelos.Contrato,
         hash: (File) -> String = { sha256(it) },
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String?,
     ): Estado {
         if (dir == null || !dir.isDirectory) return Estado.Ausente("sem diretorio em $dir")
         val textoManifesto = runCatching {
@@ -232,7 +229,7 @@ object WhisperNpuFloatPacotes {
     fun pronto(
         context: Context,
         modelo: String?,
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String?,
     ): Boolean = estado(context, modelo, socModelo = socModelo) is Estado.Pronto
 
     /**
@@ -247,7 +244,7 @@ object WhisperNpuFloatPacotes {
     fun prontoRapido(
         context: Context,
         modelo: String?,
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String?,
     ): Boolean {
         val contrato = contratoComPacote(modelo, socModelo) ?: return false
         return prontoRapidoEm(dirDoModelo(context, contrato.id, socModelo), contrato, socModelo)
@@ -257,7 +254,7 @@ object WhisperNpuFloatPacotes {
     internal fun prontoRapidoEm(
         dir: File?,
         contrato: WhisperNpuModelos.Contrato,
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String?,
     ): Boolean {
         if (dir == null || !dir.isDirectory) return false
         val manifesto = runCatching {
@@ -288,7 +285,7 @@ object WhisperNpuFloatPacotes {
     fun bytesEmDisco(
         context: Context,
         modelo: String?,
-        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+        socModelo: String?,
     ): Long {
         val dir = contratoComPacote(modelo, socModelo)?.let { dirDoModelo(context, it.id, socModelo) } ?: return 0L
         if (!dir.isDirectory) return 0L

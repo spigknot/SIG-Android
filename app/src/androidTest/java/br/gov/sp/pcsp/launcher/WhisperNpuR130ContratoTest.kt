@@ -69,7 +69,9 @@ class WhisperNpuR130ContratoTest {
         val necessario = WhisperNpuPromocao.espacoNecessario(
             zipBytes = contrato.zipBytes,
             bytesDescompactados = contrato.zipBytes,
-            bytesPacoteAnterior = WhisperNpuFloatPacotes.bytesEmDisco(ctx, contrato.id),
+            bytesPacoteAnterior = WhisperNpuFloatPacotes.bytesEmDisco(
+                ctx, contrato.id, WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
         )
         // Zip sintético de 3 MB: o diretório central devolve exatamente o conteúdo.
         val zip = File(raiz, "sintetico.zip")
@@ -143,7 +145,9 @@ class WhisperNpuR130ContratoTest {
 
     private fun manifestoSmall(): ByteArray {
         // Vem do pacote JÁ instalado no aparelho (identidade do pacote real).
-        val estado = WhisperNpuFloatPacotes.estado(ctx, "whisper-small")
+        val estado = WhisperNpuFloatPacotes.estado(
+            ctx, "whisper-small", socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+        )
         val dir = (estado as? WhisperNpuFloatPacotes.Estado.Pronto)?.dir
             ?: return ByteArray(0)
         return File(dir, "manifest.json").readBytes()
@@ -312,7 +316,9 @@ class WhisperNpuR130ContratoTest {
 
     @Test
     fun contagem_de_derivados_e_de_identidade_sobre_o_pacote_real() {
-        val estado = WhisperNpuFloatPacotes.estado(ctx, "whisper-small")
+        val estado = WhisperNpuFloatPacotes.estado(
+            ctx, "whisper-small", socModelo = WhisperOrtHtpAdmissao.SOC_SM8550,
+        )
         val pronto = estado as? WhisperNpuFloatPacotes.Estado.Pronto
         recibo(
             "identidade-pacote",
@@ -321,7 +327,9 @@ class WhisperNpuR130ContratoTest {
                 "estado" to quando(estado),
                 "versao" to pronto?.versao,
                 "prontos" to (pronto != null && WhisperNpuDerivados.prontos(pronto.dir, pronto.quantizado)),
-                "bytes_em_disco" to WhisperNpuFloatPacotes.bytesEmDisco(ctx, "whisper-small"),
+            "bytes_em_disco" to WhisperNpuFloatPacotes.bytesEmDisco(
+                ctx, "whisper-small", WhisperOrtHtpAdmissao.SOC_SM8550,
+            ),
             ),
         )
         assertTrue("pacote do small verificado", pronto != null)

@@ -107,6 +107,9 @@ object WhisperOrtHtpAdmissao {
      *
      * - a contagem mora na chave de identidade ATUAL (SHA inteiro). Se ela existe,
      *   é a única fonte: nada de outro prefixo entra;
+     * - senão, a chave LEGADA de QUATRO campos com o SHA inteiro **idêntico**
+     *   (o formato publicado antes da variante) prevalece sobre a abreviada,
+     *   inclusive quando vale zero;
      * - senão, qualquer chave LEGADA do **mesmo** artefato — mesmo modelo, mesmo
      *   SoC, mesma versão, e o SHA dela é prefixo do SHA inteiro — é migrada por
      *   `max`, nunca somada: uma falha contada duas vezes desligaria a rota antes
@@ -131,21 +134,30 @@ object WhisperOrtHtpAdmissao {
             return MemoriaFalhas(contagem, identidade)
         }
         if (alvo.sha.length != 64) return MemoriaFalhas(0, identidade)
-        var migrada = 0
+        var integral = -1
+        var abreviada = 0
         for ((chave, contagem) in valores) {
             val p = partesDaIdentidade(chave) ?: continue
             if (p.modelo != alvo.modelo || p.soc != alvo.soc || p.versao != alvo.versao) continue
             // Variante diferente nunca migra (a v1 de 3 grafos não é a 2G); a
             // chave histórica sem variante da MESMA identidade pode migrar.
             if (p.variante.isNotEmpty() && p.variante != alvo.variante) continue
+            // INT-27 §2.1 — o formato publicado usava quatro campos e o SHA-256
+            // INTEIRO. A identidade é exatamente modelo|SoC|versão|sha64; ela
+            // vence a abreviada (inclusive zerada), sem somar contagens.
+            if (p.campos == 4 && p.sha.equals(alvo.sha, ignoreCase = true)) {
+                if (contagem > integral) integral = contagem
+                continue
+            }
             // R133/T02 (N2) — a forma abreviada LEGADA tem EXATAMENTE 12 dígitos
             // (era `take(12)` na R130). Antes um prefixo de 1 caractere casava
             // (`sha.startsWith("a")`) e uma chave estranha migrava para a
             // identidade de qualquer pacote que começasse com aquela letra.
             if (p.sha.length != 12) continue
             if (!alvo.sha.startsWith(p.sha.lowercase())) continue
-            if (contagem > migrada) migrada = contagem
+            if (contagem > abreviada) abreviada = contagem
         }
+        val migrada = if (integral >= 0) integral else abreviada
         return MemoriaFalhas(migrada.coerceAtMost(falhasParaDesligar), identidade)
     }
 
@@ -156,13 +168,14 @@ object WhisperOrtHtpAdmissao {
         val versao: String,
         val variante: String,
         val sha: String,
+        val campos: Int,
     )
 
     private fun partesDaIdentidade(identidade: String): PartesIdentidade? {
         val p = identidade.split('|')
         return when (p.size) {
-            4 -> PartesIdentidade(p[0], p[1], p[2], "", p[3])
-            5 -> PartesIdentidade(p[0], p[1], p[2], p[3], p[4])
+            4 -> PartesIdentidade(p[0], p[1], p[2], "", p[3], 4)
+            5 -> PartesIdentidade(p[0], p[1], p[2], p[3], p[4], 5)
             else -> null
         }
     }
