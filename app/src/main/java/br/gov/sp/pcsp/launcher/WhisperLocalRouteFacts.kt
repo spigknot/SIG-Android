@@ -199,6 +199,19 @@ object WhisperLocalRouteFacts {
             val dir = WhisperNpuFloatPacotes.dirDoModelo(context, model.ortModel, socModelo)
             if (dir == null || !dir.isDirectory) {
                 WhisperPackageState.AUSENTE
+            } else if (WhisperOrtHtpAdmissao.normalizarSoc(socModelo) == WhisperOrtHtpAdmissao.SOC_SM8850) {
+                // INT-28 — no SM8850 a linha da tela tem de dar o MESMO veredito
+                // do estado real (bytes + SHA + manifesto). O `prontoRapido` só
+                // confere tamanho/marcador: um byte trocado no
+                // encoder_qairt_context.bin (mesmo tamanho) deixava a rota efetiva
+                // em CPU, com motivo `sha:...`, e a linha ainda dizia "Pronta"
+                // (recusaShaSmallComTela, 120 s). O chamador já roda fora da main.
+                // O SM8550 continua no caminho de sempre (`prontoRapido`).
+                when (WhisperNpuFloatPacotes.estado(context, model.ortModel, socModelo = socModelo)) {
+                    is WhisperNpuFloatPacotes.Estado.Pronto -> WhisperPackageState.PRESENTE
+                    is WhisperNpuFloatPacotes.Estado.Ausente -> WhisperPackageState.AUSENTE
+                    is WhisperNpuFloatPacotes.Estado.Invalido -> WhisperPackageState.CORROMPIDO
+                }
             } else if (WhisperNpuFloatPacotes.prontoRapido(context, model.ortModel, socModelo)) {
                 WhisperPackageState.PRESENTE
             } else {

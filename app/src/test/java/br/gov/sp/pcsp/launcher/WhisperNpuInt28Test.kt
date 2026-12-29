@@ -143,4 +143,21 @@ class WhisperNpuInt28Test {
         val graph = campoBytes(11, valueInfo("in")) + campoBytes(12, valueInfo("out"))
         return campoVarint(1, 8) + campoBytes(7, graph)
     }
+
+    /**
+     * INT-28 — a tela de rotas do SM8850 tem de usar o estado REAL (SHA incluso),
+     * não o atalho só-tamanho: com um byte trocado no encoder de mesmo tamanho, a
+     * rota efetiva caía em CPU (`sha:...`) e a linha NPU continuava “Pronta”
+     * (o teste de aceite `recusaShaSmallComTela` esperou 120 s). O SM8550 não
+     * muda: continua no `prontoRapido`.
+     */
+    @Test
+    fun `fatos de rota do SM8850 usam o estado real com SHA`() {
+        val src = listOf(File("src/main"), File("app/src/main")).first { it.isDirectory }
+        val texto = File(src, "java/br/gov/sp/pcsp/launcher/WhisperLocalRouteFacts.kt").readText()
+        assertTrue(texto.contains("normalizarSoc(socModelo) == WhisperOrtHtpAdmissao.SOC_SM8850"))
+        assertTrue(texto.contains("WhisperNpuFloatPacotes.estado(context, model.ortModel, socModelo = socModelo)"))
+        // o ramo do SM8550 segue usando o prontoRapido (a chamada continua no arquivo)
+        assertTrue(texto.contains("WhisperNpuFloatPacotes.prontoRapido(context, model.ortModel, socModelo)"))
+    }
 }
