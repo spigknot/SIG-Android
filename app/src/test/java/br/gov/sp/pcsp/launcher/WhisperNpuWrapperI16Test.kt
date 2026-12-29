@@ -84,6 +84,39 @@ class WhisperNpuWrapperI16Test {
         }.bytes()
     }
 
+    /** TensorProto de initializer: `data_type` (2) e `name` (8). */
+    private fun inicializador(nome: String, dataType: Long): ByteArray = Buf().apply {
+        campoVarint(2, dataType)
+        campoBytes(8, nome.toByteArray())
+    }.bytes()
+
+    /** NodeProto com `input` (1) repetido e `op_type` (4). */
+    private fun node(op: String, vararg entradas: String): ByteArray = Buf().apply {
+        for (entrada in entradas) campoBytes(1, entrada.toByteArray())
+        campoBytes(4, op.toByteArray())
+    }.bytes()
+
+    /**
+     * Wrapper como o do Small: entrada quantizada UINT16, par DQ/Q com
+     * `input_features_zp` initializer UINT16, `value_info` UINT16 e um
+     * initializer UINT16 que NÃO é zero_point (deve ficar intocado).
+     */
+    private fun modelComDq(): ByteArray {
+        val graph = Buf().apply {
+            campoBytes(11, valueInfo("input_features", WhisperNpuWrapperI16.TIPO_UINT16.toLong()))
+            campoBytes(13, valueInfo("input_features_q", WhisperNpuWrapperI16.TIPO_UINT16.toLong()))
+            campoBytes(5, inicializador("input_features_zp", WhisperNpuWrapperI16.TIPO_UINT16.toLong()))
+            campoBytes(5, inicializador("constante_nao_zp", WhisperNpuWrapperI16.TIPO_UINT16.toLong()))
+            campoBytes(1, node("DequantizeLinear", "input_features", "input_features_scale", "input_features_zp"))
+            campoBytes(1, node("QuantizeLinear", "input_features_dq", "input_features_scale", "input_features_zp"))
+            campoBytes(1, node("EPContext", "input_features_q"))
+        }.bytes()
+        return Buf().apply {
+            campoVarint(1, 8)
+            campoBytes(7, graph)
+        }.bytes()
+    }
+
     @Test
     fun `troca so os elem_type de IO e preserva tamanho nomes e atributos`() {
         val original = model(WhisperNpuWrapperI16.TIPO_UINT16.toLong(), WhisperNpuWrapperI16.TIPO_UINT16.toLong())
@@ -110,6 +143,24 @@ class WhisperNpuWrapperI16Test {
         assertEquals(0, conversao.trocas)
         assertTrue(conversao.jaJogavel)
         assertEquals(0, diferencas(original, conversao.bytes))
+    }
+
+    @Test
+    fun `troca tambem value_info e zero_point UINT16 e ignora initializer que nao e zero_point`() {
+        val original = modelComDq()
+        val conversao = WhisperNpuWrapperI16.converter(original)
+
+        // entrada (graph.input) + value_info + zero_point do DQ/Q.
+        assertEquals("tres elem_type viram INT16", 3, conversao.trocas)
+        assertEquals("mesmo tamanho", original.size, conversao.bytes.size)
+        assertEquals("somente os tres offsets de tipo mudam", 3, diferencas(original, conversao.bytes))
+        assertTrue(WhisperNpuWrapperI16.tiposIo(conversao.bytes).all { it.elemType == WhisperNpuWrapperI16.TIPO_INT16 })
+        assertTrue(WhisperNpuWrapperI16.tiposIo(original).all { it.elemType == WhisperNpuWrapperI16.TIPO_UINT16 })
+
+        val segunda = WhisperNpuWrapperI16.converter(conversao.bytes)
+        assertEquals(0, segunda.trocas)
+        assertTrue(segunda.jaJogavel)
+        assertTrue(conversao.bytes.contentEquals(segunda.bytes))
     }
 
     @Test

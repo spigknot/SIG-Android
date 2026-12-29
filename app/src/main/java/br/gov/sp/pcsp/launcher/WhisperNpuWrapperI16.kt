@@ -11,13 +11,21 @@ package br.gov.sp.pcsp.launcher
  * aparelho**, como artefato derivado do wrapper do pacote, sem tocar nos bytes
  * originais:
  *
- * - só o campo `elem_type` de `graph.input`/`graph.output` muda (`UINT16`=4 →
- *   `INT16`=5, mesmo tamanho de varint, mesmo padrão de bits);
+ * - mudam de `UINT16` (`4`) para `INT16` (`5`, mesmo tamanho de varint) apenas
+ *   os `elem_type` de `graph.input`/`graph.output`, os `value_info` de mesmo
+ *   tipo e os initializers que são `zero_point` de nós `DequantizeLinear`/
+ *   `QuantizeLinear`. O ORT 1.29 valida o tipo dos operandos e recusava o
+ *   Small quando o zero_point continuava `UINT16` enquanto o IO já era `INT16`;
+ * - os bytes de valor não são reescritos: o `zero_point` só é reinterpretado
+ *   com sinal (`32072` e `17867` continuam os mesmos; `65535` vira `-1`).
+ *   Com o mesmo `scale` e o mesmo `zero_point`, o par DQ/Q devolve o mesmo
+ *   padrão de bits de 16 bits, que é o que o EPContext já consumia;
  * - forma, nome, ordem e `ep_cache_context` ficam **byte a byte** iguais, e o
  *   arquivo derivado tem exatamente o mesmo tamanho do original;
- * - a R127 provou que a troca é inerte (identidade bit a bit contra o `.bin`
- *   publicado, 100/100 tensores), e este arquivo carrega o número de trocas e o
- *   SHA-256 do derivado para o recibo.
+ * - a R127 provou a troca de IO inerte (identidade bit a bit contra o `.bin`
+ *   publicado, 100/100 tensores). O aceite de campo INT-27 confere o par DQ/Q
+ *   no aparelho. Este arquivo carrega o número de trocas e o SHA-256 do
+ *   derivado para o recibo.
  *
  * O leitor de protobuf é mínimo e de propósito: só desce pelos caminhos
  * `ModelProto.graph` (7) → `GraphProto.input`/`output` (11/12) →
@@ -37,7 +45,7 @@ object WhisperNpuWrapperI16 {
     data class Resultado(
         /** Bytes do wrapper derivado (mesmo tamanho do original). */
         val bytes: ByteArray,
-        /** Quantos `elem_type` foram trocados de UINT16 para INT16. */
+    /** Quantos `elem_type`/`data_type` foram trocados de UINT16 para INT16. */
         val trocas: Int,
         /** `true` quando o original já é jogável (nenhum UINT16 encontrado). */
         val jaJogavel: Boolean,
@@ -129,13 +137,67 @@ object WhisperNpuWrapperI16 {
         }
     }
 
-    /** `GraphProto.input` (11) e `.output` (12). */
+    /**
+     * `GraphProto.input` (11), `.output` (12), `.value_info` (13), `.node` (1)
+     * e `.initializer` (5). O zero_point é procurado pelo nome nas entradas
+     * 3+ dos nós DQ/Q antes de tocar os initializers; ordem dos campos não
+     * importa.
+     */
     private fun graph(bytes: ByteArray, inicio: Int, fim: Int, offsets: MutableList<Int>) {
+        val zeroPoints = HashSet<String>()
+        val inicializadores = ArrayList<Pair<String, Int>>()
         for (campo in campos(bytes, inicio, fim)) {
-            if ((campo.numero == 11 || campo.numero == 12) && campo.wire == 2) {
-                valueInfo(bytes, campo.payloadInicio, campo.fim, offsets)
+            when {
+                (campo.numero == 11 || campo.numero == 12 || campo.numero == 13) && campo.wire == 2 ->
+                    valueInfo(bytes, campo.payloadInicio, campo.fim, offsets)
+                campo.numero == 1 && campo.wire == 2 ->
+                    zeroPointsDoNo(bytes, campo.payloadInicio, campo.fim, zeroPoints)
+                campo.numero == 5 && campo.wire == 2 ->
+                    inicializador(bytes, campo.payloadInicio, campo.fim, inicializadores)
             }
         }
+        for ((nome, offsetElemento) in inicializadores) {
+            if (nome in zeroPoints) offsets.add(offsetElemento)
+        }
+    }
+
+    /** `NodeProto.op_type` (4) e `.input` (1): o zero_point é a 3ª entrada. */
+    private fun zeroPointsDoNo(bytes: ByteArray, inicio: Int, fim: Int, zeroPoints: MutableSet<String>) {
+        var op = ""
+        val entradas = ArrayList<String>(4)
+        for (campo in campos(bytes, inicio, fim)) {
+            when {
+                campo.numero == 4 && campo.wire == 2 ->
+                    op = String(bytes, campo.payloadInicio, campo.fim - campo.payloadInicio, Charsets.UTF_8)
+                campo.numero == 1 && campo.wire == 2 ->
+                    entradas.add(String(bytes, campo.payloadInicio, campo.fim - campo.payloadInicio, Charsets.UTF_8))
+            }
+        }
+        if ((op == "DequantizeLinear" || op == "QuantizeLinear") && entradas.size >= 3) {
+            entradas[2].takeIf { it.isNotEmpty() }?.let(zeroPoints::add)
+        }
+    }
+
+    /** `TensorProto` inicializer: `data_type` (2) e `name` (8). */
+    private fun inicializador(
+        bytes: ByteArray,
+        inicio: Int,
+        fim: Int,
+        saida: MutableList<Pair<String, Int>>,
+    ) {
+        var nome = ""
+        var offsetElemento = -1
+        for (campo in campos(bytes, inicio, fim)) {
+            when {
+                campo.numero == 8 && campo.wire == 2 ->
+                    nome = String(bytes, campo.payloadInicio, campo.fim - campo.payloadInicio, Charsets.UTF_8)
+                campo.numero == 2 && campo.wire == 0 -> {
+                    val valor = varint(bytes, campo.payloadInicio).first
+                    if (valor == TIPO_UINT16.toLong()) offsetElemento = campo.payloadInicio
+                }
+            }
+        }
+        if (nome.isNotEmpty() && offsetElemento >= 0) saida.add(nome to offsetElemento)
     }
 
     /** `ValueInfoProto.type` (2). */
