@@ -47,6 +47,34 @@ object WhisperNpuDerivados {
         File(dirPacote, WhisperNpuWrapperI16.nomeDerivado(nomeWrapper))
 
     /**
+     * INT-28 — o pacote PRECISA de derivado `-i16`? Só quando algum wrapper
+     * ainda declara `UINT16` (o ORT Java não tem esse tipo). O Small 2G v81
+     * (SM8850) passou a publicar wrappers EPContext-only já em INT16, como o
+     * Turbo; o caminho de três grafos do SM8550 (wrappers UINT16) continua
+     * exigindo o derivado. A decisão é pelo CONTEÚDO do wrapper, não por um
+     * campo de manifesto: wrapper ilegível/malformado conserva o caminho
+     * antigo (que recusa com motivo).
+     */
+    fun necessarios(dirPacote: File, pacote: PacoteQuant): Boolean {
+        for (papel in papeis(pacote)) {
+            val nome = runCatching { pacote.wrapperDe(papel).nome }.getOrNull() ?: return true
+            val arquivo = File(dirPacote, nome)
+            val bytes = runCatching { arquivo.readBytes() }.getOrNull() ?: return true
+            val jaJogavel = runCatching { WhisperNpuWrapperI16.converter(bytes).jaJogavel }.getOrDefault(false)
+            if (!jaJogavel) return true
+        }
+        return false
+    }
+
+    /** Mapa papel→arquivo original (pacote que já nasce jogável, sem derivado). */
+    private fun originais(dirPacote: File, pacote: PacoteQuant): Map<String, File> = buildMap {
+        for (papel in papeis(pacote)) {
+            val nome = runCatching { pacote.wrapperDe(papel).nome }.getOrNull() ?: continue
+            put(papel, File(dirPacote, nome))
+        }
+    }
+
+    /**
      * R133/T02 (N5) — versão do pacote que o derivado pertence.
      *
      * Vem do contrato do modelo (o pacote quantizado não carrega a versão no
@@ -77,6 +105,9 @@ object WhisperNpuDerivados {
         // Layout anterior (subdiretório `.i16/`) não serve: o EPContext resolve o
         // `.bin` relativo ao wrapper. Limpo o resto antigo, sem tocar no pacote.
         File(dirPacote, ".i16").takeIf { it.isDirectory }?.deleteRecursively()
+        // INT-28 — wrapper que já nasce jogável (INT16) não gera derivado nem
+        // marcador: a rota abre o arquivo DO PACOTE.
+        if (!necessarios(dirPacote, pacote)) return Result.success(originais(dirPacote, pacote))
         val mapa = LinkedHashMap<String, File>(papeis(pacote).size)
         val registros = ArrayList<Map<String, Any?>>(papeis(pacote).size)
         for (papel in papeis(pacote)) {
@@ -87,11 +118,12 @@ object WhisperNpuDerivados {
             val shaOriginal = sha256(bytes)
             val conversao = WhisperNpuWrapperI16.converter(bytes)
             val derivado = caminho(dirPacote, nomeOriginal)
-            if (!conversao.jaJogavel) {
-                val temporario = File(destino, "${derivado.name}.tmp-${System.nanoTime()}")
-                temporario.writeBytes(conversao.bytes)
-                check(temporario.renameTo(derivado)) { "rename do derivado falhou: ${derivado.name}" }
-            }
+            // Mesmo wrapper que já nasce jogável (INT16) tem derivado escrito
+            // quando ALGUM outro papel do pacote ainda exige conversão: o
+            // marcador/verificação por papel não conhece caso misto.
+            val temporario = File(destino, "${derivado.name}.tmp-${System.nanoTime()}")
+            temporario.writeBytes(conversao.bytes)
+            check(temporario.renameTo(derivado)) { "rename do derivado falhou: ${derivado.name}" }
             // O derivado é conferido pelo próprio leitor: mesmo número de IO, mesmo
             // tamanho e nenhum UINT16 sobrando.
             val ioOriginal = WhisperNpuWrapperI16.tiposIo(bytes)
@@ -187,6 +219,8 @@ object WhisperNpuDerivados {
      * tamanho do wrapper de origem e o marcador é da versão corrente do pacote.
      */
     fun prontos(dirPacote: File, pacote: PacoteQuant): Boolean {
+        // INT-28 — pacote que já declara INT16 não tem derivados a exigir.
+        if (!necessarios(dirPacote, pacote)) return originais(dirPacote, pacote).values.all { it.isFile && it.length() > 0 }
         val marcador = File(dirPacote, MARCADOR)
         if (!marcador.isFile) return false
         val texto = runCatching { marcador.readText() }.getOrNull() ?: return false
@@ -224,6 +258,9 @@ object WhisperNpuDerivados {
         pacote: PacoteQuant,
         shaManifesto: (String) -> String? = { null },
     ): String? {
+        // INT-28 — sem UINT16 no wrapper não há derivado: o original, já
+        // conferido contra o manifesto pelo chamador, é o que a rota abre.
+        if (!necessarios(dirPacote, pacote)) return null
         val marcador = File(dirPacote, MARCADOR)
         if (!marcador.isFile) return "marcador i16 ausente"
         val texto = runCatching { marcador.readText() }.getOrNull() ?: return "marcador i16 ilegivel"
@@ -262,7 +299,12 @@ object WhisperNpuDerivados {
     }
 
     /** Derivados do pacote, sem gerar nada (a rota usa depois de [prontos]). */
-    fun mapa(dirPacote: File, pacote: PacoteQuant): Map<String, File> = buildMap {
+    fun mapa(dirPacote: File, pacote: PacoteQuant): Map<String, File> {
+        if (!necessarios(dirPacote, pacote)) return originais(dirPacote, pacote)
+        return derivados(dirPacote, pacote)
+    }
+
+    private fun derivados(dirPacote: File, pacote: PacoteQuant): Map<String, File> = buildMap {
         for (papel in papeis(pacote)) {
             val nome = runCatching { pacote.wrapperDe(papel).nome }.getOrNull() ?: continue
             put(papel, caminho(dirPacote, nome))

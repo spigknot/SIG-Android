@@ -1,5 +1,7 @@
 package br.gov.sp.pcsp.launcher
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.Build
 import android.view.LayoutInflater
@@ -56,6 +58,7 @@ class WhisperLocalModelActivity : AppCompatActivity() {
     private lateinit var removeModelReason: TextView
     private lateinit var detailsButton: Button
     private lateinit var detailsText: TextView
+    private lateinit var creditsButton: Button
 
     @Volatile private var facts: WhisperRouteFacts? = null
     @Volatile private var packageFacts: Map<String, WhisperPackageFact> = emptyMap()
@@ -103,10 +106,12 @@ class WhisperLocalModelActivity : AppCompatActivity() {
         removeModelReason = findViewById(R.id.whisper_remove_model_reason)
         detailsButton = findViewById(R.id.whisper_details_button)
         detailsText = findViewById(R.id.whisper_details_text)
+        creditsButton = findViewById(R.id.whisper_credits_button)
         findViewById<TextView>(R.id.whisper_detail_title).text = found.displayName
         applyModelWarning(found)
         findViewById<ImageButton>(R.id.whisper_detail_back).setOnClickListener { finish() }
-        listOf(cancelButton, retryButton, removeModelButton, detailsButton).forEach { it.styleModelButton() }
+        listOf(cancelButton, retryButton, removeModelButton, detailsButton, creditsButton).forEach { it.styleModelButton() }
+        creditsButton.setOnClickListener { showCredits() }
 
         cancelButton.setOnClickListener {
             LocalAsrHost.operations().cancel(installJobKey)
@@ -724,6 +729,37 @@ class WhisperLocalModelActivity : AppCompatActivity() {
         }
         return "Pacote NPU do aparelho (${pacote.first}): ${pacote.third} — " +
             "${DownloadSizeFormat.legivel(pacote.second)} — $estadoTexto\n"
+    }
+
+    /**
+     * INT-28 §2.6 — créditos de licença do Whisper: textos MIT (OpenAI) e
+     * Apache-2.0 (transformers / Qualcomm AI Hub), NOTICE com atribuições e
+     * link da RAIL da Qualcomm. Lidos dos assets do próprio APK.
+     */
+    private fun showCredits() {
+        val texto = try {
+            listOf("NOTICE.txt", "LICENSE-MIT.txt", "LICENSE-APACHE-2.0.txt").joinToString("\n\n") {
+                assets.open("licenses/whisper/$it").bufferedReader(Charsets.UTF_8).use { r -> r.readText() }
+            }
+        } catch (falha: Throwable) {
+            Toast.makeText(this, "Licenças indisponíveis: ${falha.message}", Toast.LENGTH_LONG).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Licenças e créditos do Whisper")
+            .setMessage(texto)
+            .setPositiveButton("Fechar", null)
+            .setNeutralButton("RAIL da Qualcomm") { _, _ ->
+                runCatching {
+                    startActivity(
+                        Intent(
+                            Intent.ACTION_VIEW,
+                            Uri.parse("https://www.qualcomm.com/site/responsible-ai-license"),
+                        ),
+                    )
+                }
+            }
+            .show()
     }
 
     companion object {

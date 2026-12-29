@@ -50,12 +50,15 @@ class WhisperNpuSm8850ContratoTest {
         // Tamanhos e SHAs reais dos ZIPs montados em E:\SIG-whisper-testes\INT26\pacotes.
         assertEquals(117_614_416L, WhisperNpuModelos.TINY.artefatoPara(s8850)!!.zipBytes)
         assertEquals(202_113_927L, WhisperNpuModelos.BASE.artefatoPara(s8850)!!.zipBytes)
-        assertEquals(359_221_276L, WhisperNpuModelos.SMALL.artefatoPara(s8850)!!.zipBytes)
+        assertEquals(359_190_743L, WhisperNpuModelos.SMALL.artefatoPara(s8850)!!.zipBytes)
         assertEquals(988_968_715L, WhisperNpuModelos.TURBO.artefatoPara(s8850)!!.zipBytes)
         assertEquals("w8a16-small-2g", WhisperNpuModelos.SMALL.artefatoPara(s8850)!!.variante)
         assertEquals("w8a16-small", WhisperNpuModelos.SMALL.artefatoPara(s8550)!!.variante)
         assertEquals(
-            listOf("encoder_qairt_context.bin", "encoder.onnx", "decoder_qairt_context.bin", "decoder.onnx"),
+            listOf(
+                "encoder_qairt_context.bin", "encoder.onnx", "decoder_qairt_context.bin", "decoder.onnx",
+                "LICENSE-APACHE-2.0.txt", "LICENSE-MIT.txt", "NOTICE.txt",
+            ),
             WhisperNpuModelos.SMALL.artefatoPara(s8850)!!.arquivos.map { it.nome },
         )
         // Small SM8550 continua com os seis arquivos e o projetor.
@@ -186,6 +189,15 @@ class WhisperNpuSm8850ContratoTest {
         val mSm8850 = manifestoBase(small, s8850, "81")
         val errado = manifestoBase(small, s8550, "73").put("soc", s8850).put("htp_arch", "81")
             .put("versao", mSm8850.getString("versao"))
+        // INT-28: o manifesto do Small SM8850 passou a exigir as licenças; sem
+        // elas a recusa seria "ausente:licenca_apache/txt" e não provaria o
+        // papel do outro SoC. Copia as licenças para isolar o projetor indevido.
+        val itensErrados = errado.getJSONArray("arquivos")
+        val itensCertos = mSm8850.getJSONArray("arquivos")
+        for (i in 0 until itensCertos.length()) {
+            val item = itensCertos.getJSONObject(i)
+            if (item.getString("nome").endsWith(".txt")) itensErrados.put(item)
+        }
         assertEquals(
             "papel_desconhecido:projetor/bin",
             recusa { WhisperNpuModelos.lerManifesto(errado.toString(), small, s8850) },
@@ -366,9 +378,9 @@ class WhisperNpuSm8850ContratoTest {
         val pequeno = WhisperNpuModelos.planoDeDownload("whisper-small", true, 0L, socModelo = s8850)
         assertEquals(1, pequeno.itens.size)
         assertEquals("sig-whisper-w8a16-small-2g-sm8850-v1.zip", pequeno.itens[0].nome)
-        assertEquals(359_221_276L, pequeno.itens[0].bytes)
+        assertEquals(359_190_743L, pequeno.itens[0].bytes)
         assertTrue(pequeno.itens[0].url.endsWith("/packages/npu-w8a16-small-2g/sm8850/1/sig-whisper-w8a16-small-2g-sm8850-v1.zip"))
-        assertEquals(359_221_276L, pequeno.totalBytes)
+        assertEquals(359_190_743L, pequeno.totalBytes)
         // O plano do SM8550 continua exatamente o de antes.
         val antigo = WhisperNpuModelos.planoDeDownload("whisper-small", true, 0L, socModelo = s8550)
         assertEquals("sig-whisper-w8a16-small-sm8550-v1.zip", antigo.itens[0].nome)

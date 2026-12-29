@@ -33,6 +33,14 @@ class WhisperNpuSm8850InstalacaoTest {
         return File(p)
     }
 
+    /** INT-28 — o ZIP refeito do Small 2G fica na pasta da rodada (fora do Git). */
+    private fun pastaPacotes28(): File {
+        val p = System.getenv("SIG_INT28_PACOTES")
+            ?: System.getProperty("sig.int28.pacotes")
+            ?: "E:\\SIG-whisper-testes\\INT28\\pacotes"
+        return File(p)
+    }
+
     @Test
     fun `instala os quatro ZIPs reais SM8850 na pasta temporaria da JVM`() {
         val pasta = pastaPacotes()
@@ -51,7 +59,11 @@ class WhisperNpuSm8850InstalacaoTest {
             Triple(WhisperNpuModelos.SMALL, "sig-whisper-w8a16-small-2g-sm8850-v1.zip", "whisper-npu-w8a16"),
         )
         for ((contrato, nomeZip, raizTipo) in menores) {
-            val zip = File(pasta, nomeZip)
+            val zip = if (contrato.id == WhisperNpuModelos.SMALL.id) {
+                File(pastaPacotes28(), nomeZip)
+            } else {
+                File(pasta, nomeZip)
+            }
             assertTrue("ZIP candidato presente: $zip", zip.isFile)
             val r = WhisperNpuFloatInstalador.instalarEm(
                 cacheDir = cache,
@@ -80,13 +92,22 @@ class WhisperNpuSm8850InstalacaoTest {
             assertTrue("${contrato.id} SM8850 recusado no SM8550: $outroSoc",
                 outroSoc is WhisperNpuFloatPacotes.Estado.Invalido)
             if (contrato.tipo == WhisperNpuModelos.TipoPacote.W8A16) {
-                // Small 2G: derivados só dos DOIS grafos (sem projetor); UINT16→INT16.
+                // INT-28 — Small 2G com wrappers EPContext-only já em INT16: NÃO
+                // há derivado `-i16` nem marcador `.i16.json`; o original é aberto.
                 val quant = requireNotNull(estado.quant) { "small instalado sem PacoteQuant" }
                 assertTrue("small 2G sem projetor", quant.cruzadasNoEncoder)
                 assertEquals(24, quant.cruzadas.size)
-                assertTrue(File(dir, WhisperNpuWrapperI16.nomeDerivado("encoder.onnx")).isFile)
-                assertTrue(File(dir, WhisperNpuWrapperI16.nomeDerivado("decoder.onnx")).isFile)
-                assertFalse(File(dir, WhisperNpuWrapperI16.nomeDerivado("projetor.onnx")).exists())
+                assertFalse(
+                    "wrapper INT16 não gera derivado",
+                    File(dir, WhisperNpuWrapperI16.nomeDerivado("encoder.onnx")).exists(),
+                )
+                assertFalse(File(dir, WhisperNpuWrapperI16.nomeDerivado("decoder.onnx")).exists())
+                assertFalse(File(dir, WhisperNpuDerivados.MARCADOR).exists())
+                assertFalse(WhisperNpuDerivados.necessarios(dir, quant))
+                for (lic in listOf("LICENSE-APACHE-2.0.txt", "LICENSE-MIT.txt", "NOTICE.txt")) {
+                    val f = File(dir, lic)
+                    assertTrue("licença extraída $lic", f.isFile && f.length() > 0L)
+                }
                 assertTrue("marcador .installed", File(dir, ".installed").isFile)
             }
             // Os bytes do ZIP não ficam no cache depois do sucesso.

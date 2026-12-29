@@ -180,6 +180,13 @@ class WhisperOrtHtpSmallBackend(
 
     fun erroRealimentacao(): String? = erroFeedback
 
+    /**
+     * INT-28 — diagnóstico: cópia das K/V cruzadas que o encoder devolveu na
+     * última janela (24 tensores de 8 bits no Small 2G). Não altera o estado.
+     */
+    internal fun cruzadasParaDiagnostico(): Map<String, ByteArray> =
+        cruzadasDoEncoder.mapValues { (_, valor) -> valor.copyOf() }
+
     fun codigosDaJanela(): ByteArray? = codigos
 
     override fun encode(logMel: FloatArray): FloatArray {

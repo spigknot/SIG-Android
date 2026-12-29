@@ -29,20 +29,33 @@ internal object WhisperOrtHtpSessoesOrt {
     /** Modo de performance do HTP (o mesmo da rota da R100). */
     const val HTP_MODE = "burst"
 
+    /**
+     * INT-28 — diagnóstico de bancada: quando não nulo, as sessões QNN gravam
+     * o perfil `detailed` (CSV do QNN) neste diretório, um arquivo por wrapper.
+     * Produção mantém `null`; o teste liga antes da abertura e zera no finally.
+     */
+    @Volatile
+    var profilingDir: File? = null
+
     /** Cria a sessão EPContext no QNN HTP estrito. */
     fun abrir(env: OrtEnvironment, wrapper: File, dirQairt: File, htpArch: String): OrtSession {
         check(wrapper.isFile) { "wrapper ausente: ${wrapper.name}" }
         val opts = OrtSession.SessionOptions()
-        opts.addQnn(
-            linkedMapOf(
-                "backend_path" to File(File(dirQairt, "lib"), "libQnnHtp.so").absolutePath,
-                "htp_arch" to htpArch,
-                "device_id" to "0",
-                "offload_graph_io_quantization" to "0",
-                "enable_htp_fp16_precision" to "0",
-                "htp_performance_mode" to HTP_MODE,
-            ),
+        val opcoes = linkedMapOf(
+            "backend_path" to File(File(dirQairt, "lib"), "libQnnHtp.so").absolutePath,
+            "htp_arch" to htpArch,
+            "device_id" to "0",
+            "offload_graph_io_quantization" to "0",
+            "enable_htp_fp16_precision" to "0",
+            "htp_performance_mode" to HTP_MODE,
         )
+        profilingDir?.let { dir ->
+            dir.mkdirs()
+            opcoes["profiling_level"] = "detailed"
+            opcoes["profiling_file_path"] =
+                File(dir, wrapper.nameWithoutExtension + ".csv").absolutePath
+        }
+        opts.addQnn(opcoes)
         opts.addConfigEntry("session.disable_cpu_ep_fallback", "1")
         opts.addConfigEntry("session.log_severity_level", "3")
         opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)

@@ -1,0 +1,1296 @@
+{
+ "schema": "sig-whisper-npu-pacote/v1",
+ "modelo": "whisper-small",
+ "versao": "1",
+ "soc": "SM8850",
+ "htp_arch": "81",
+ "tipo_pacote": "w8a16",
+ "mel_bins": 80,
+ "cache_posicoes": 200,
+ "cache_self_passado": 199,
+ "cruzadas_no_encoder": true,
+ "camadas": {
+  "encoder": 12,
+  "decoder": 12,
+  "projecoes_cruzadas": 24
+ },
+ "d_model": 768,
+ "heads": 12,
+ "head_dim": 64,
+ "vocab": 51865,
+ "grafos": [
+  {
+   "nome": "whisper_small_quantized_encoder",
+   "papel": "encoder",
+   "vtcm_mb": 8,
+   "entradas": [
+    {
+     "nome": "input_features",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_16",
+     "forma": [
+      1,
+      80,
+      3000
+     ],
+     "escala": 4.677007018472068e-05,
+     "offset": -32072
+    }
+   ],
+   "saidas": [
+    {
+     "nome": "k_cache_cross_0",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.06918466091156006,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_0",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.038756221532821655,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_1",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.08943670243024826,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_1",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.044621992856264114,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_2",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.0977044403553009,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_2",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.12234442681074142,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_3",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.081261046230793,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_3",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.12987999618053436,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_4",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.12195613235235214,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_4",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.13866151869297028,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_5",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.10987538844347,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_5",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.10719294100999832,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_6",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.12547732889652252,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_6",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.1415780484676361,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_7",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.10356321185827255,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_7",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.09711619466543198,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_8",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.08531538397073746,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_8",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.05528460443019867,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_9",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.08284514397382736,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_9",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.07891105115413666,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_10",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.08837045729160309,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_10",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.10328115522861481,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_11",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.07799580693244934,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_11",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.1385677456855774,
+     "offset": -128
+    }
+   ]
+  },
+  {
+   "nome": "whisper_small_quantized_decoder",
+   "papel": "decoder",
+   "vtcm_mb": 8,
+   "entradas": [
+    {
+     "nome": "input_ids",
+     "dtype": "QNN_DATATYPE_INT_32",
+     "forma": [
+      1,
+      1
+     ],
+     "escala": null,
+     "offset": null
+    },
+    {
+     "nome": "position_ids",
+     "dtype": "QNN_DATATYPE_INT_32",
+     "forma": [
+      1
+     ],
+     "escala": null,
+     "offset": null
+    },
+    {
+     "nome": "k_cache_self_0_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.06397456675767899,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_0_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.02952352724969387,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_0",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.06918466091156006,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_0",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.038756221532821655,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_1_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.023873858153820038,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_1_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.01484499592334032,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_1",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.08943670243024826,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_1",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.044621992856264114,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_2_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.05877547711133957,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_2_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.019497673958539963,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_2",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.0977044403553009,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_2",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.12234442681074142,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_3_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.09845864772796631,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_3_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.01871662214398384,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_3",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.081261046230793,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_3",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.12987999618053436,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_4_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.06719839572906494,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_4_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.023981748148798943,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_4",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.12195613235235214,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_4",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.13866151869297028,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_5_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.059603311121463776,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_5_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.030643662437796593,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_5",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.10987538844347,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_5",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.10719294100999832,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_6_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.07140067219734192,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_6_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.03149791806936264,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_6",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.12547732889652252,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_6",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.1415780484676361,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_7_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.05624544620513916,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_7_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.03851268067955971,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_7",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.10356321185827255,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_7",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.09711619466543198,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_8_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.05924860015511513,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_8_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.040397047996520996,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_8",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.08531538397073746,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_8",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.05528460443019867,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_9_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.0543949119746685,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_9_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.04686509817838669,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_9",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.08284514397382736,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_9",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.07891105115413666,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_10_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.05655435100197792,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_10_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.04726755991578102,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_10",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.08837045729160309,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_10",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.10328115522861481,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_11_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.05540626868605614,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_11_in",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.049280423671007156,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_cross_11",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      1500
+     ],
+     "escala": 0.07799580693244934,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_cross_11",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      1500,
+      64
+     ],
+     "escala": 0.1385677456855774,
+     "offset": -128
+    },
+    {
+     "nome": "attention_mask",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_16",
+     "forma": [
+      1,
+      1,
+      1,
+      200
+     ],
+     "escala": 0.0015259021893143654,
+     "offset": -65535
+    }
+   ],
+   "saidas": [
+    {
+     "nome": "logits",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_16",
+     "forma": [
+      1,
+      51865,
+      1,
+      1
+     ],
+     "escala": 0.0012925398768857121,
+     "offset": -17867
+    },
+    {
+     "nome": "k_cache_self_0_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.06397456675767899,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_0_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.02952352724969387,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_1_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.023873858153820038,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_1_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.01484499592334032,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_2_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.05877547711133957,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_2_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.019497673958539963,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_3_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.09845864772796631,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_3_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.01871662214398384,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_4_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.06719839572906494,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_4_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.023981748148798943,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_5_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.059603311121463776,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_5_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.030643662437796593,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_6_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.07140067219734192,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_6_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.03149791806936264,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_7_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.05624544620513916,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_7_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.03851268067955971,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_8_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.05924860015511513,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_8_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.040397047996520996,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_9_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.0543949119746685,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_9_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.04686509817838669,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_10_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.05655435100197792,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_10_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.04726755991578102,
+     "offset": -128
+    },
+    {
+     "nome": "k_cache_self_11_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      64,
+      199
+     ],
+     "escala": 0.05540626868605614,
+     "offset": -128
+    },
+    {
+     "nome": "v_cache_self_11_out",
+     "dtype": "QNN_DATATYPE_UFIXED_POINT_8",
+     "forma": [
+      12,
+      1,
+      199,
+      64
+     ],
+     "escala": 0.049280423671007156,
+     "offset": -128
+    }
+   ]
+  }
+ ],
+ "arquivos": [
+  {
+   "nome": "encoder_qairt_context.bin",
+   "papel": "encoder",
+   "bytes": 133652480,
+   "sha256": "72b46ef12f7e33a2b1f4afc8712b5f85375a7cb52b8d8119095402825d5d62b7"
+  },
+  {
+   "nome": "encoder.onnx",
+   "papel": "encoder",
+   "bytes": 1731,
+   "sha256": "8558faa70bd7fdf591ffc4814d5bcb50d0c62dce9f3ed82424692874a2ccb036"
+  },
+  {
+   "nome": "decoder_qairt_context.bin",
+   "papel": "decoder",
+   "bytes": 225492992,
+   "sha256": "0eafa59c9f921cf195a344d5004cf596f36f59cef96fe42b8b0b01827fd0716a"
+  },
+  {
+   "nome": "decoder.onnx",
+   "papel": "decoder",
+   "bytes": 5045,
+   "sha256": "365d2fdbd92b92299c9f1840cb57875e38ac51266f83e636739af02342a77966"
+  },
+  {
+   "nome": "LICENSE-APACHE-2.0.txt",
+   "papel": "licenca_apache",
+   "bytes": 11418,
+   "sha256": "77fd4710def9ec3c0f6225800e0235f15a425abd4a8b03559127fcd782612049"
+  },
+  {
+   "nome": "LICENSE-MIT.txt",
+   "papel": "licenca_mit",
+   "bytes": 1063,
+   "sha256": "b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d"
+  },
+  {
+   "nome": "NOTICE.txt",
+   "papel": "atribuicoes",
+   "bytes": 1589,
+   "sha256": "c9ef7b9162287f6359ea13cdb1b85dbea96b2a6939f3db36091751c4336bbee8"
+  }
+ ],
+ "qairt": "2.42.0.251225135753_193295",
+ "origem": "Qualcomm AI Hub whisper_small_quantized (precompiled qnn onnx, w8a16, snapdragon_8_elite_gen5) — qai_hub_models 0.53.0; wrappers EPContext-only INT-28",
+ "dtype": "i16",
+ "licenca": "Apache-2.0",
+ "alteracoes": "INT-28: wrappers EPContext-only gerados dos MESMOS .bin (QAIRT JSON); tipos de IO inteiros do contexto com UFIXED_POINT_16->INT16 para o ORT Java; contextos .bin byte a byte inalterados; licencas e atribuicoes incluidas."
+}

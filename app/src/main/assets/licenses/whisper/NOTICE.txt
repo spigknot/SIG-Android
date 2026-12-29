@@ -1,0 +1,29 @@
+NOTICE — Whisper Small quantized (SM8850 / HTP v81 / W8A16 2 grafos)
+
+Modelo original: Whisper Small — OpenAI (https://github.com/openai/whisper).
+Copyright (c) 2022 OpenAI. Licença MIT — texto completo em LICENSE-MIT.txt.
+
+Arquitetura de referência: Hugging Face transformers v4.42.3
+(https://github.com/huggingface/transformers/tree/v4.42.3).
+Licença Apache License, Version 2.0 — texto completo em LICENSE-APACHE-2.0.txt.
+
+Artefato pré-compilado: Qualcomm AI Hub whisper_small_quantized
+(https://aihub.qualcomm.com/models/whisper_small_quantized), repositório
+qualcomm/Whisper-Small-Quantized (https://huggingface.co/qualcomm/Whisper-Small-Quantized),
+precision w8a16, precompiled QNN ONNX para Snapdragon 8 Elite Gen 5
+(SM8850, HTP v81), obtido com qai_hub_models 0.53.0. A página oficial e o
+cartão do repositório indicam Apache-2.0.
+
+Modificações SIG (INT-26/INT-28): os wrappers ONNX foram regenerados a partir
+dos MESMOS encoder_qairt_context.bin e decoder_qairt_context.bin (sem
+recompilar e sem alterar um byte dos contextos), agora somente com o nó
+EPContext; os tipos de IO são os tipos inteiros do contexto
+(UFIXED_POINT_16 -> INT16 para o ORT Java, UFIXED_POINT_8 -> UINT8,
+INT_32 -> INT32). Origem, licença e atribuições foram registradas no
+manifesto do pacote.
+
+Uso responsável: Qualcomm Responsible AI License (RAIL) —
+https://www.qualcomm.com/site/responsible-ai-license.
+Qualcomm, Snapdragon e AI Hub são marcas da Qualcomm Technologies, Inc.
+e/ou de suas subsidiárias. Este produto não é afiliado, patrocinado ou
+endossado pela Qualcomm.
