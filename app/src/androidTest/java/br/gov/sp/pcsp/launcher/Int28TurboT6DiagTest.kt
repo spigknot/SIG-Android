@@ -39,8 +39,9 @@ class Int28TurboT6DiagTest {
             "CPH2747/SM8850 esperado"
         }
         val sid = InstrumentationRegistry.getArguments().getString("int28_sid") ?: "T6"
-        val modelo = WhisperLocalModel.V3TURBO
-        val saida = File(app.getExternalFilesDir(null), "int28/turbo-$sid").apply { mkdirs() }
+        val modeloId = InstrumentationRegistry.getArguments().getString("int28_modelo") ?: WhisperLocalModel.V3TURBO.offlineId
+        val modelo = requireNotNull(WhisperLocalCatalog.modelFor(modeloId)) { "modelo desconhecido: $modeloId" }
+        val saida = File(app.getExternalFilesDir(null), "int28/diag-$modeloId-$sid").apply { mkdirs() }
         saida.listFiles()?.forEach { it.delete() }
 
         WhisperOrtRoute.setEnabled(app, true)
@@ -101,7 +102,7 @@ class Int28TurboT6DiagTest {
             val outcome = producer.transcribe(pkg, request)
             val paredeMs = (System.nanoTime() - t0) / 1_000_000.0
             val recibo = JSONObject()
-                .put("schema", "sig-whisper-int28-turbo-diag/v1")
+                .put("schema", "sig-whisper-int28-diag/v1").put("modelo", modeloId)
                 .put("sid", sid).put("pid", android.os.Process.myPid())
                 .put("soc", Build.SOC_MODEL).put("rota", rota)
                 .put("identity", identity).put("paredeMs", paredeMs)
@@ -162,8 +163,8 @@ class Int28TurboT6DiagTest {
                 }
                 recibo.put("janelas", janelas)
             }
-            File(saida, "diagnostico-turbo-$sid.json").writeText(recibo.toString(2), Charsets.UTF_8)
-            assertTrue("diagnostico gravado", File(saida, "diagnostico-turbo-$sid.json").length() > 10)
+            File(saida, "diagnostico-$modeloId-$sid.json").writeText(recibo.toString(2), Charsets.UTF_8)
+            assertTrue("diagnostico gravado", File(saida, "diagnostico-$modeloId-$sid.json").length() > 10)
         } finally {
             runCatching { pkg.close() }
         }

@@ -57,24 +57,40 @@ object WhisperNpuQuant {
     fun valor(codigo: Int, escala: Double, offset: Int): Float =
         ((codigo.toDouble() + offset) * escala).toFloat()
 
-    /** `FloatArray` → bytes little-endian no dtype pedido. */
+    /**
+     * INT-28 — `FloatArray` → bytes little-endian no dtype pedido.
+     *
+     * A faixa é resolvida UMA vez por chamada (antes era por elemento, via
+     * `faixa(dtype)`/`codigo`): o mel do Small tem 240.000 elementos e o laço
+     * gastava dezenas de ms só recriando o `IntRange` e comparando a string do
+     * dtype. A conta por elemento é a MESMA de antes (mesmo arredondamento e
+     * mesma saturação), só sem o custo por iteração.
+     */
     fun quantizar(valores: FloatArray, escala: Double, offset: Int, dtype: String): ByteArray {
+        val intervalo = faixa(dtype)
         val bytesPor = bytesPorElemento(dtype)
         val out = ByteArray(valores.size * bytesPor)
-        for (i in valores.indices) {
-            val c = codigo(valores[i], escala, offset, dtype)
-            when (bytesPor) {
-                1 -> out[i] = c.toByte()
-                2 -> {
-                    out[2 * i] = (c and 0xFF).toByte()
-                    out[2 * i + 1] = ((c ushr 8) and 0xFF).toByte()
-                }
-                else -> {
-                    out[4 * i] = (c and 0xFF).toByte()
-                    out[4 * i + 1] = ((c ushr 8) and 0xFF).toByte()
-                    out[4 * i + 2] = ((c ushr 16) and 0xFF).toByte()
-                    out[4 * i + 3] = ((c ushr 24) and 0xFF).toByte()
-                }
+        val limiteMin = intervalo.first.toDouble()
+        val limiteMax = intervalo.last.toDouble()
+        when (bytesPor) {
+            1 -> for (i in valores.indices) {
+                val f = kotlin.math.round(valores[i].toDouble() / escala - offset)
+                val c = f.coerceIn(limiteMin, limiteMax).toInt()
+                out[i] = c.toByte()
+            }
+            2 -> for (i in valores.indices) {
+                val f = kotlin.math.round(valores[i].toDouble() / escala - offset)
+                val c = f.coerceIn(limiteMin, limiteMax).toInt()
+                out[2 * i] = (c and 0xFF).toByte()
+                out[2 * i + 1] = ((c ushr 8) and 0xFF).toByte()
+            }
+            else -> for (i in valores.indices) {
+                val f = kotlin.math.round(valores[i].toDouble() / escala - offset)
+                val c = f.coerceIn(limiteMin, limiteMax).toInt()
+                out[4 * i] = (c and 0xFF).toByte()
+                out[4 * i + 1] = ((c ushr 8) and 0xFF).toByte()
+                out[4 * i + 2] = ((c ushr 16) and 0xFF).toByte()
+                out[4 * i + 3] = ((c ushr 24) and 0xFF).toByte()
             }
         }
         return out
@@ -95,13 +111,67 @@ object WhisperNpuQuant {
             ((bytes[4 * i + 3].toInt() and 0xFF) shl 24)
     }
 
-    /** Bytes little-endian → `FloatArray` pelo encoding declarado. */
+    /**
+     * INT-28 — bytes little-endian → `FloatArray` pelo encoding declarado.
+     *
+     * O laço tem a faixa/dtype HOISTED para fora: o Small 2G decodifica 51.865
+     * logits a CADA passo do decoder e a versão elemento-a-elemento (faixa +
+     * string do dtype + IntRange por iteração) custava ~18 ms no CPRO2747
+     * (medido com `microDesquantizarLogits`). A aritmética é idêntica à de
+     * [valor] (`(código + offset) * escala`, em Double, e depois Float): nada
+     * muda nos bits devolvidos.
+     */
     fun desquantizar(bytes: ByteArray, escala: Double, offset: Int, dtype: String): FloatArray {
-        val bytesPor = bytesPorElemento(dtype)
-        val n = bytes.size / bytesPor
-        val out = FloatArray(n)
-        for (i in 0 until n) out[i] = valor(codigoEm(bytes, i, dtype), escala, offset)
-        return out
+        return when (faixa(dtype)) {
+            0..255 -> {
+                val n = bytes.size
+                val out = FloatArray(n)
+                for (i in 0 until n) {
+                    out[i] = (((bytes[i].toInt() and 0xFF) + offset).toDouble() * escala).toFloat()
+                }
+                out
+            }
+            0..65535 -> {
+                val n = bytes.size / 2
+                val out = FloatArray(n)
+                for (i in 0 until n) {
+                    val c = (bytes[2 * i].toInt() and 0xFF) or
+                        ((bytes[2 * i + 1].toInt() and 0xFF) shl 8)
+                    out[i] = ((c + offset).toDouble() * escala).toFloat()
+                }
+                out
+            }
+            -128..127 -> {
+                val n = bytes.size
+                val out = FloatArray(n)
+                for (i in 0 until n) {
+                    out[i] = ((bytes[i].toInt() + offset).toDouble() * escala).toFloat()
+                }
+                out
+            }
+            -32768..32767 -> {
+                val n = bytes.size / 2
+                val out = FloatArray(n)
+                for (i in 0 until n) {
+                    val c = ((bytes[2 * i].toInt() and 0xFF) or
+                        ((bytes[2 * i + 1].toInt() and 0xFF) shl 8)).toShort().toInt()
+                    out[i] = ((c + offset).toDouble() * escala).toFloat()
+                }
+                out
+            }
+            else -> {
+                val n = bytes.size / 4
+                val out = FloatArray(n)
+                for (i in 0 until n) {
+                    val c = (bytes[4 * i].toInt() and 0xFF) or
+                        ((bytes[4 * i + 1].toInt() and 0xFF) shl 8) or
+                        ((bytes[4 * i + 2].toInt() and 0xFF) shl 16) or
+                        ((bytes[4 * i + 3].toInt() and 0xFF) shl 24)
+                    out[i] = ((c.toDouble() + offset) * escala).toFloat()
+                }
+                out
+            }
+        }
     }
 
     /** Bytes do tensor já quantizado, pelo encoding dele (`erro` quando falta encoding). */

@@ -159,6 +159,12 @@ class WhisperOrtHtpSmallBackend(
     var nsLogits: Long = 0L
         private set
 
+    /** INT-28 — diagnóstico: dentro de [nsLogits], cópia do tensor × conversão. */
+    var nsLogitsCopia: Long = 0L
+        private set
+    var nsLogitsDesq: Long = 0L
+        private set
+
     /** Tempo de montagem dos feeds de realimentação (cópia/ping-pong). */
     var nsRealimentacao: Long = 0L
         private set
@@ -589,7 +595,10 @@ class WhisperOrtHtpSmallBackend(
             WhisperOrtHtpFalha("small: decoder sem saida logits")
         } as OnnxTensor
         val bytes = bytesDe(tensor)
+        val entreCopia = relogio()
+        nsLogitsCopia += entreCopia - inicio
         val logits = WhisperNpuQuant.desquantizar(pacote.saidaLogits, bytes)
+        nsLogitsDesq += relogio() - entreCopia
         nsLogits += relogio() - inicio
         if (logits.size != pacote.vocab) {
             throw WhisperOrtHtpFalha("small: logits com ${logits.size} valores (esperado ${pacote.vocab})")

@@ -72,6 +72,39 @@ class Int28CphMedicaoTest {
     private fun outDir(modo: String): File =
         File(app.getExternalFilesDir(null), "int28/medidas/$modo").apply { mkdirs() }
 
+    @Test(timeout = 120_000)
+    fun microDesquantizarLogits() {
+        val n = 51865
+        val bytes = ByteArray(n * 2)
+        var x = 123456789L
+        for (i in 0 until n) {
+            x = (x * 1103515245L + 12345L) and 0x7fffffffL
+            val v = ((x ushr 8) and 0xFFFF).toInt()
+            bytes[2 * i] = (v and 0xFF).toByte()
+            bytes[2 * i + 1] = ((v ushr 8) and 0xFF).toByte()
+        }
+        val escala = 0.0012925398768857121
+        val offset = -17867
+        val dtype = "QNN_DATATYPE_UFIXED_POINT_16"
+        repeat(5) { WhisperNpuQuant.desquantizar(bytes, escala, offset, dtype) }
+        val tempos = ArrayList<Double>(20)
+        repeat(20) {
+            val t0 = System.nanoTime()
+            val out = WhisperNpuQuant.desquantizar(bytes, escala, offset, dtype)
+            tempos.add((System.nanoTime() - t0) / 1e6)
+            check(out.size == n)
+        }
+        tempos.sort()
+        val msg = JSONObject()
+            .put("n", n).put("warmup", 5).put("repeticoes", 20)
+            .put("min_ms", tempos.first()).put("mediana_ms", tempos[tempos.size / 2])
+            .put("max_ms", tempos.last())
+            .put("amostras", JSONArray(tempos))
+        val f = File(app.getExternalFilesDir(null), "int28/micro-desquant.json").apply { parentFile?.mkdirs() }
+        f.writeText(msg.toString(2), Charsets.UTF_8)
+        assertTrue("micro desquantizar", tempos[tempos.size / 2] > 0.0)
+    }
+
     @Test(timeout = 2_400_000)
     fun medirS1Bloco0() {
         check(app.packageName.endsWith(".asracceptance")) { "rode na variante de aceite" }
@@ -113,6 +146,13 @@ class Int28CphMedicaoTest {
         val dirQairt = QairtDependencyManager.packageDir(app)
         check(dirQairt.isDirectory) { "QAIRT ausente: $dirQairt" }
         val dirPerfil = if (perfil) File(dir, "perfil").apply { mkdirs() } else null
+        val extras = (args.getString("int28_extras") ?: "")
+            .split(',').mapNotNull { par ->
+                val i = par.indexOf('=')
+                if (i <= 0) null else par.substring(0, i) to par.substring(i + 1)
+            }.toMap()
+        recibo.put("qnn_extras", JSONObject(extras))
+        WhisperOrtHtpSessoesOrt.opcoesExtrasParaDiagnostico = extras
         WhisperOrtHtpSessoesOrt.profilingDir = dirPerfil
 
         var backend: WhisperOrtBackend? = null
@@ -126,6 +166,9 @@ class Int28CphMedicaoTest {
                 val derivados = WhisperNpuDerivados.garantir(dirPacote, pacote).getOrThrow()
                 check(WhisperNpuDerivados.necessarios(dirPacote, pacote)) { "wrapper antigo sem UINT16?" }
                 check(WhisperNpuDerivados.prontos(dirPacote, pacote)) { "derivados antigos nao conferem" }
+                NativeDependencyManager.loadOrtRuntime(app, onLog = {}).getOrThrow()
+                check(QairtDependencyManager.isInstalled(app)) { "QAIRT ausente" }
+                QairtDependencyManager.loadQnnNatives(app, "htp", "81")
                 tAberto = System.nanoTime()
                 backend = WhisperOrtHtpSmallBackend(
                     pacote = pacote,
@@ -229,6 +272,7 @@ class Int28CphMedicaoTest {
                 .put("metricas", sb.metricas())
                 .put("ns_encoder", sb.nsEncoder).put("ns_passos", sb.nsPassos)
                 .put("ns_realimentacao", sb.nsRealimentacao).put("ns_logits", sb.nsLogits)
+                .put("ns_logits_copia", sb.nsLogitsCopia).put("ns_logits_desq", sb.nsLogitsDesq)
                 .put("passosHtp", sb.passosHtp).put("tokensPrompt", sb.tokensPrompt)
                 .put("encodes", sb.encodes).put("reqCache", sb.cachesRequantizados)
                 .put("reqCruzadas", sb.cruzadasRequantizadas)
@@ -237,6 +281,7 @@ class Int28CphMedicaoTest {
             }
         } finally {
             WhisperOrtHtpSessoesOrt.profilingDir = null
+            WhisperOrtHtpSessoesOrt.opcoesExtrasParaDiagnostico = emptyMap()
             runCatching { backend?.close() }
             File(dir, "medicao.json").writeText(recibo.toString(2), Charsets.UTF_8)
         }

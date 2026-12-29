@@ -37,6 +37,15 @@ internal object WhisperOrtHtpSessoesOrt {
     @Volatile
     var profilingDir: File? = null
 
+    /**
+     * INT-28 — diagnóstico de bancada: extras de opções do QNN EP (ex.:
+     * `htp_performance_mode=sustained_high_performance`, `vtcm_mb=8`,
+     * `enable_htp_fp16_precision=1`) para isolar a causa da lentidão do Small
+     * sem alterar a produção. Vazio por padrão.
+     */
+    @Volatile
+    var opcoesExtrasParaDiagnostico: Map<String, String> = emptyMap()
+
     /** Cria a sessão EPContext no QNN HTP estrito. */
     fun abrir(env: OrtEnvironment, wrapper: File, dirQairt: File, htpArch: String): OrtSession {
         check(wrapper.isFile) { "wrapper ausente: ${wrapper.name}" }
@@ -49,6 +58,7 @@ internal object WhisperOrtHtpSessoesOrt {
             "enable_htp_fp16_precision" to "0",
             "htp_performance_mode" to HTP_MODE,
         )
+        opcoesExtrasParaDiagnostico.forEach { (k, v) -> opcoes[k] = v }
         profilingDir?.let { dir ->
             dir.mkdirs()
             opcoes["profiling_level"] = "detailed"
