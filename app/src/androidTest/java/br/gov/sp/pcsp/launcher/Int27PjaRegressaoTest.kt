@@ -105,6 +105,14 @@ class Int27PjaRegressaoTest {
     @Test(timeout = 1_200_000)
     fun telaSm8550() {
         checkPja()
+        // Em processo novo a rota HTP só existe depois de iniciar/app conferir
+        // o pacote; a produção faz isso ao transcrever (WhisperOrtRoute). Sem
+        // isto, rotaParaModelo devolve CPU por estado ainda não avaliado.
+        WhisperOrtHtpRota.iniciar(app)
+        Int27Apoio.aguardar("rota HTP do Turbo inicializada no PJA", 120_000) {
+            WhisperOrtHtpRota.rotaDoPedido(WhisperLocalModel.V3TURBO.ortModel) ==
+                WhisperOrtHtpAdmissao.ROTA_HTP
+        }
         val recibo = JSONObject()
         for (model in modelos) {
             val a = openDetail(model)
