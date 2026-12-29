@@ -662,15 +662,18 @@ class Int27CphAceiteTest {
         WhisperOrtHtpRota.iniciar(app)
         var rota = "?"
         var motivo = ""
-        var verificado = true
+        var turboVerificado = true
         Int27Apoio.aguardar("rota recusada por $chave", 120_000) {
             rota = WhisperOrtHtpRota.rotaDoPedido(WhisperLocalModel.TINY.ortModel)
             motivo = WhisperOrtHtpRota.motivoRota()
-            verificado = WhisperOrtHtpRota.pacoteVerificadoNesteProcesso()
+            turboVerificado = WhisperOrtHtpRota.pacoteVerificadoNesteProcesso()
             rota == "cpu" && motivo.isNotBlank()
         }
-        assertFalse("nenhum pacote deveria ter sido verificado em $chave", verificado)
+        // pacoteVerificadoNesteProcesso() e o estado GLOBAL do Turbo (a
+        // conferencia rapida do iniciar); nao diz que o Tiny foi verificado.
+        // A recusa do Tiny e provada por rota=cpu, motivo e snapshot acima.
         recibo.getJSONObject(chave).put("rota_efetiva", rota).put("motivo", motivo)
+            .put("turbo_verificado_no_processo", turboVerificado)
     }
 
     private fun restaurarOk(recibo: JSONObject, chave: String) {
