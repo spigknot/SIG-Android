@@ -281,29 +281,59 @@ class Int27CphAceiteTest {
                     SystemClock.sleep(250)
                 }
 
-                // A caixa "Streaming emulado" precisa existir e estar habilitada.
+                // A caixa "Streaming emulado" precisa existir e seguir a admissao.
+                // A habilitacao segue o custo medido no aparelho:
+                // PreviewBlockRouteAdmission.MAX_COST_S = 2,5 s para 20 s.
+                // Em 2026-12-29 o Small mediu 5,285 s (> 2,5 s): a caixa deve
+                // aparecer DESABILITADA com o motivo, nao habilitada.
+                val custo = WhisperBlockMeasurement.deviceCost(
+                    LocalAsrHost.benchmarkStore(app).loadStreamingEntries(),
+                    model, PreviewBlockRoute.ORT_NPU, WhisperOrtRoute.threadsEfetivos(app),
+                )
+                val esperado = StreamingEmuladoOption.state(
+                    selectedModelId = model.streamId,
+                    route = PreviewBlockRoute.ORT_NPU,
+                    storedPreference = LocalAsrSettings.whisperEmulatedStored(),
+                    whisperEnabled = true,
+                    deviceCost = custo,
+                )
                 val ms = inst.startActivitySync(
                     Intent(app, ModelSettingsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 ) as ModelSettingsActivity
                 try {
                     var visivel = false
                     var habilitada = false
-                    Int27Apoio.aguardar("Streaming emulado habilitado em $model", 60_000) {
+                    Int27Apoio.aguardar("Streaming emulado visivel em $model", 60_000) {
                         inst.runOnMainSync {
                             val row = ms.findViewById<View>(R.id.stt_whisper_emulated_row)
                             val chk = ms.findViewById<CheckBox>(R.id.stt_whisper_emulated)
                             visivel = row?.visibility == View.VISIBLE && chk.isShown
                             habilitada = chk.isEnabled
                         }
-                        visivel && habilitada
+                        visivel
+                    }
+                    Int27Apoio.aguardar("Streaming emulado com estado medido em $model", 30_000) {
+                        inst.runOnMainSync {
+                            habilitada = ms.findViewById<CheckBox>(R.id.stt_whisper_emulated).isEnabled
+                        }
+                        habilitada == esperado.habilitada
                     }
                     var texto = ""
                     inst.runOnMainSync {
                         texto = ms.findViewById<TextView>(R.id.stt_whisper_emulated)?.text?.toString().orEmpty()
                     }
                     assertTrue("rótulo Streaming emulado: $texto", texto.contains("Streaming emulado"))
+                    assertEquals("habilitacao medida em $model", esperado.habilitada, habilitada)
+                    if (model == WhisperLocalModel.SMALL) {
+                        assertFalse("Small 5,285 s deveria ficar bloqueado (> 2,5 s)", habilitada)
+                        assertTrue("motivo do bloqueio do Small: ${esperado.motivo}",
+                            esperado.motivo.contains("indisponível"))
+                    }
                     recibo.getJSONObject("$model").put("streaming_emulado_visivel", visivel)
                         .put("streaming_emulado_habilitado", habilitada)
+                        .put("streaming_emulado_custo_s", custo?.cost20sMaxS ?: JSONObject.NULL)
+                        .put("streaming_emulado_motivo", esperado.motivo)
+                        .put("streaming_emulado_ajuda", esperado.ajuda)
                 } finally {
                     runCatching { inst.runOnMainSync { ms.finish() } }
                     SystemClock.sleep(250)
