@@ -32,7 +32,9 @@ class Int27ParakeetCphTest {
         check(passada.matches(Regex("[a-z0-9_-]+"))) { "passada inválida: $passada" }
         val manifest = LocalAsrHost.manifest(app)
         val installer = LocalAsrHost.installer(app)
-        for (id in listOf("qualcomm-common", "qualcomm-npu")) {
+        // O bloco compartilhado qualcomm-common nao e um pacote do manifesto;
+        // packageInstalled("qualcomm-npu") valida os dois blocos pelo pacote.
+        for (id in listOf("qualcomm-npu")) {
             assertTrue("pacote Parakeet $id ausente", installer.packageInstalled(id, manifest))
         }
         assertTrue("QAIRT ausente", QairtDependencyManager.isInstalled(app))

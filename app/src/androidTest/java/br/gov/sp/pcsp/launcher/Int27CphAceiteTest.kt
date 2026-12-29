@@ -701,67 +701,72 @@ class Int27CphAceiteTest {
         checkSoc()
         val prefs = Int27Apoio.snapshotPrefs("model_api_settings", "whisper")
         val recibo = JSONObject()
+        var engine: WhisperOfflineEngine? = null
         try {
             LocalAsrSettings.setStreamId(WhisperLocalModel.V3TURBO.streamId)
             LocalAsrSettings.selectWhisperRoute(WhisperLocalModel.V3TURBO, PreviewBlockRoute.ORT_NPU.id)
             WhisperOrtRoute.setEnabled(app, true)
-            val act = inst.startActivitySync(
-                Intent(app, RemoteSttActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    .putExtra(RemoteSttActivity.EXTRA_MODE, RemoteSttActivity.MODE_TRANSCRIPTION)
-            ) as RemoteSttActivity
-            try {
-                val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider",
-                    Int27Apoio.audioCompartilhavel("N1"))
-                for ((modo, alvos) in listOf(
-                    "encoder" to listOf("encode"),
-                    "decoder" to listOf("step", "start", "passoHtp"),
-                )) {
-                    val latch = CountDownLatch(1)
-                    var resultado: WhisperOrtRoute.Result? = null
-                    var job: WhisperOrtAdmission.Job? = null
-                    inst.runOnMainSync {
-                        job = WhisperOrtRoute.transcribe(
-                            activity = act, uri = uri,
-                            onResult = { r -> resultado = r; latch.countDown() },
-                            hardware = WhisperSelectors.Hardware.NPU,
-                            modelo = WhisperLocalModel.V3TURBO.ortModel,
-                            idioma = "pt",
-                        )
+            // Caminho REAL do motor de arquivo desta rodada: openVersion (sem
+            // o ponteiro legado "active" que WhisperOrtRoute.transcribe exige).
+            val aberto = WhisperOfflineEngines.open(
+                app, WhisperLocalModel.V3TURBO.offlineId, PreviewBlockRoute.ORT_NPU, "pt",
+            )
+            val ready = aberto as? WhisperOfflineEngines.Open.Ready
+                ?: error("não abriu o motor Turbo NPU: $aberto")
+            val eng = ready.engine
+            engine = eng
+            assertEquals("motor abriu em HTP", "htp",
+                WhisperOrtHtpRota.rotaDoPedido(WhisperLocalModel.V3TURBO.ortModel))
+            val audio = Int27Apoio.audio("N1")
+            for ((modo, alvos) in listOf(
+                "encoder" to listOf("encode"),
+                "decoder" to listOf("step", "start", "passoHtp"),
+            )) {
+                val done = CountDownLatch(1)
+                val cancelar = AtomicBoolean(false)
+                var resultado: TranscriptionOutcome? = null
+                val progresso = java.util.Collections.synchronizedList(mutableListOf<Int>())
+                val th = Thread {
+                    resultado = runCatching {
+                        eng.transcribe(audio, { cancelar.get() }, { p -> progresso.add(p) }, { })
+                    }.getOrElse { TranscriptionOutcome.failure("excecao", it.toString()) }
+                    done.countDown()
+                }.apply { name = "int27-cancel-$modo" }
+                th.start()
+                var frames: List<String>? = null
+                val deadline = SystemClock.elapsedRealtime() + 240_000
+                while (SystemClock.elapsedRealtime() < deadline && done.count > 0) {
+                    for (alvo in alvos) {
+                        val achado = stackReal(alvo)
+                        if (achado != null) { frames = achado; break }
                     }
-                    assertNotNull("job nulo em $modo", job)
-                    var frames: List<String>? = null
-                    val deadline = SystemClock.elapsedRealtime() + 240_000
-                    while (SystemClock.elapsedRealtime() < deadline && latch.count > 0) {
-                        for (alvo in alvos) {
-                            val achado = stackReal(alvo)
-                            if (achado != null) { frames = achado; break }
-                        }
-                        if (frames != null) {
-                            WhisperOrtRoute.cancelar(job)
-                            break
-                        }
-                        SystemClock.sleep(2)
+                    if (frames != null) {
+                        cancelar.set(true)
+                        break
                     }
-                    assertNotNull("não observei $modo em stack antes do fim", frames)
-                    assertTrue("timeout no cancelamento $modo", latch.await(120, TimeUnit.SECONDS))
-                    val r = resultado
-                    assertTrue("esperava Cancelled em $modo, veio $r", r is WhisperOrtRoute.Result.Cancelled)
-                    val cancelado = r as WhisperOrtRoute.Result.Cancelled
-                    recibo.put(modo, JSONObject()
-                        .put("stack_match", frames!!.take(12).joinToString(" | "))
-                        .put("resultado", r.toString())
-                        .put("outcome", cancelado.recibo?.let { reciboDoResultado(it) }.orEmpty()))
-                    // próxima volta ainda usa a rota HTP e a sessão/cache seguem vivos.
-                    assertEquals("rota intacta após cancelar $modo", "htp",
-                        WhisperOrtHtpRota.rotaDoPedido(WhisperLocalModel.V3TURBO.ortModel))
+                    SystemClock.sleep(2)
                 }
-                recibo.put("pss_pico_kb", Int27Apoio.pssKb())
-                recibo.put("thermal", Int27Apoio.thermal())
-            } finally {
-                runCatching { inst.runOnMainSync { act.finish() } }
+                assertNotNull(
+                    "não observei $modo em stack antes do fim; resultado=$resultado; " +
+                        "progresso=${progresso.toList()}",
+                    frames,
+                )
+                assertTrue("timeout no cancelamento $modo", done.await(120, TimeUnit.SECONDS))
+                val r = resultado
+                assertEquals("esperava CANCELLED em $modo, veio $r",
+                    TranscriptionOutcome.Status.CANCELLED, r?.status)
+                recibo.put(modo, JSONObject()
+                    .put("stack_match", frames!!.take(12).joinToString(" | "))
+                    .put("resultado", r.toString())
+                    .put("progresso", JSONArray(progresso.toList())))
+                // próxima volta ainda usa a rota HTP e a sessão/cache seguem vivos.
+                assertEquals("rota intacta após cancelar $modo", "htp",
+                    WhisperOrtHtpRota.rotaDoPedido(WhisperLocalModel.V3TURBO.ortModel))
             }
+            recibo.put("pss_pico_kb", Int27Apoio.pssKb())
+            recibo.put("thermal", Int27Apoio.thermal())
         } finally {
+            runCatching { engine?.close() }
             for (p in prefs.reversed()) p.restore()
         }
         Int27Apoio.json("cancelamento-encoder-decoder.json", recibo)
