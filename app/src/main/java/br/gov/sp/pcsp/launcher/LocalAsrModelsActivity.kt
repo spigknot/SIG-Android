@@ -129,14 +129,17 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         val admitted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             WhisperOrtHtpAdmissao.socDe(Build.SOC_MODEL)?.habilitado == true &&
             WhisperOrtHtpAdmissao.fabricanteAdmitido(Build.SOC_MANUFACTURER)
+        val socModelo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else null
         val turboVerificado = if (QairtDependencyManager.isInstalled(this)) {
-            val check = runCatching { WhisperOrtNpuPacote.conferenciaRapida(this) }.getOrNull()
+            val check = runCatching { WhisperOrtNpuPacote.conferenciaRapida(this, socModelo) }.getOrNull()
             if (check is WhisperOrtNpuPacote.Conferencia.Ok) {
                 if (check.manifesto.pontaAPonta) 3 else 2
             } else 0
         } else 0
         val catalogo = WhisperSelectors.catalogModelForLabel(modelLabel)
-        val floatPronto = runCatching { WhisperNpuFloatPacotes.prontoRapido(this, catalogo) }.getOrDefault(false)
+        val floatPronto = runCatching {
+            WhisperNpuFloatPacotes.prontoRapido(this, catalogo, socModelo)
+        }.getOrDefault(false)
         return WhisperSelectors.cadenceRouteCost(
             modelLabel = modelLabel,
             savedHardware = saved,
@@ -156,6 +159,10 @@ class LocalAsrModelsActivity : AppCompatActivity() {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             WhisperOrtHtpAdmissao.socDe(Build.SOC_MODEL)?.habilitado == true &&
             WhisperOrtHtpAdmissao.fabricanteAdmitido(Build.SOC_MANUFACTURER)
+
+    /** SoC do aparelho para escolher o texto de aviso (SM8550 x SM8850). */
+    private fun socAtualLocal(): String? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else null
 
     /**
      * ASW4 — desenha a seção de cadência: perfil atual, ajuda com o custo de
@@ -386,7 +393,15 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             // INT-11 §4 — aviso vermelho em todo cartão do Whisper, antes de
             // baixar e depois de instalado; só o texto e a visibilidade.
             whisperWarning.text = WhisperLocalCatalog.modelFor(card.modelId)
-                ?.let { WhisperModelWarnings.card(it, npuCompativel()) }.orEmpty()
+                ?.let { model ->
+                    if (WhisperOrtHtpAdmissao.normalizarSoc(socAtualLocal()) ==
+                        WhisperOrtHtpAdmissao.SOC_SM8850
+                    ) {
+                        WhisperModelWarnings.cardSm8850(model)
+                    } else {
+                        WhisperModelWarnings.card(model, npuCompativel())
+                    }
+                }.orEmpty()
             whisperWarning.visibility =
                 if (whisperWarning.text.isNotBlank()) View.VISIBLE else View.GONE
             view.findViewById<Button>(R.id.item_download).visibility = View.GONE
@@ -516,7 +531,13 @@ class LocalAsrModelsActivity : AppCompatActivity() {
             // INT-11 §4 — o aviso é do modelo, não do estado: continua visível
             // em qualquer estado (antes de baixar, instalando, pronto, pausado).
             root.findViewById<TextView>(R.id.item_whisper_warning).apply {
-                text = WhisperModelWarnings.card(model, npuCompativel())
+                text = if (WhisperOrtHtpAdmissao.normalizarSoc(socAtualLocal()) ==
+                    WhisperOrtHtpAdmissao.SOC_SM8850
+                ) {
+                    WhisperModelWarnings.cardSm8850(model)
+                } else {
+                    WhisperModelWarnings.card(model, npuCompativel())
+                }
                 visibility = View.VISIBLE
             }
             val installing = ops.stateOf(card.packageId) == "INSTALLING"

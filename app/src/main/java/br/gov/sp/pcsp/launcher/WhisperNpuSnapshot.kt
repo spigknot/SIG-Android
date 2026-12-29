@@ -37,10 +37,19 @@ object WhisperNpuSnapshot {
         val soc: String,
         val versao: String,
         val zipSha256: String,
+        /**
+         * Variante do artefato (ex.: `w8a16-small-2g` x `w8a16-small`). Vazia
+         * nas identidades históricas de 4 campos; [de] sempre a preenche.
+         */
+        val variante: String = "",
     ) {
         /** Chave INTERNA (SHA inteiro, minúsculo). */
         val chave: String
-            get() = "$modelo|$soc|v$versao|${zipSha256.lowercase()}"
+            get() = if (variante.isBlank()) {
+                "$modelo|$soc|v$versao|${zipSha256.lowercase()}"
+            } else {
+                "$modelo|$soc|v$versao|$variante|${zipSha256.lowercase()}"
+            }
 
         /** Forma curta, só para log/tela. Nunca para comparar identidade. */
         val apresentacao: String
@@ -54,11 +63,14 @@ object WhisperNpuSnapshot {
             /** `null` quando falta qualquer componente ou o SHA não é inteiro. */
             fun de(modeloId: String?, versao: String?, zipSha: String?, socModelo: String?): IdentidadeArtefato? {
                 val contrato = WhisperNpuModelos.contratoDe(modeloId) ?: return null
+                val soc = WhisperOrtHtpAdmissao.normalizarSoc(socModelo)
+                val variante = contrato.artefatoParaSoc(soc)?.variante.orEmpty()
                 val artefato = IdentidadeArtefato(
                     modelo = contrato.id,
-                    soc = WhisperOrtHtpAdmissao.normalizarSoc(socModelo),
+                    soc = soc,
                     versao = versao.orEmpty().ifBlank { contrato.versao },
                     zipSha256 = zipSha.orEmpty().lowercase(),
+                    variante = variante,
                 )
                 return artefato.takeIf { it.completa }
             }
@@ -160,6 +172,9 @@ object WhisperNpuSnapshot {
          * com `modelo_trocado:` no PJA110. Não-nulo só no caminho do turbo.
          */
         val turbo: WhisperOrtNpuPacote.Manifesto? = null,
+        /** Variante (2G etc.) e arquitetura HTP congeladas junto com o snapshot. */
+        val variante: String = "",
+        val htpArch: String = "",
     ) {
         /** O diretório continua sendo o que foi verificado? */
         fun mudou(): Boolean = Geracao.de(dir) != geracao
@@ -227,6 +242,11 @@ object WhisperNpuSnapshot {
     ): Resultado {
         val contrato = WhisperNpuModelos.contratoDe(modelo)
             ?: return Resultado.Recusa(Tipo.SEM_CONTRATO, "modelo sem contrato: ${modelo.orEmpty()}")
+        val artefato = contrato.artefatoPara(socModelo)
+            ?: return Resultado.Recusa(
+                Tipo.SEM_CONTRATO,
+                "soc sem artefato para ${contrato.id}: ${socModelo.orEmpty()}",
+            )
         if (!dir.isDirectory) return Resultado.Recusa(Tipo.SEM_DIRETORIO, "sem diretorio em $dir")
         val antes = Geracao.de(dir)
         val texto = File(dir, WhisperNpuInstalador.NOME_MANIFESTO)
@@ -235,10 +255,10 @@ object WhisperNpuSnapshot {
         // (`sig-whisper-npu-pacote/v1`, sem campo `modelo`). Tentar esse caminho
         // antes do contrato dos menores; o manifesto dos menores continua igual.
         if (contrato.id == WhisperNpuModelos.TURBO.id) {
-            val turbo = WhisperOrtNpuPacote.lerManifesto(texto.readText())
+            val turbo = WhisperOrtNpuPacote.lerManifesto(texto.readText(), socModelo)
             if (turbo != null) return verificarTurbo(dir, turbo, socModelo, antes, hash)
         }
-        val manifesto = runCatching { WhisperNpuModelos.lerManifesto(texto.readText(), contrato) }
+        val manifesto = runCatching { WhisperNpuModelos.lerManifesto(texto.readText(), contrato, socModelo) }
             .getOrElse { Recusa -> return Resultado.Recusa(Tipo.MANIFESTO, "manifesto: ${Recusa.message}") }
         for (item in manifesto.itens) {
             val arquivo = File(dir, item.nome)
@@ -255,9 +275,9 @@ object WhisperNpuSnapshot {
             // R134/T02 (B1) — o SHA da identidade é o do pino da VERSÃO do
             // manifesto (v2 `ec25399a…`, v3 `9a1b9e97…`); o contrato sozinho
             // sempre devolveria o SHA do v3 e contaminava a chave do v2.
-            WhisperOrtNpuPacote.sha256DoPacote(manifesto.versao)
+            WhisperOrtNpuPacote.sha256DoPacote(manifesto.versao, socModelo)
         } else {
-            contrato.zipSha256
+            artefato.zipSha256
         }
         val identidade = IdentidadeArtefato.de(contrato.id, manifesto.versao, zipParaIdentidade, socModelo)
             ?: return Resultado.Recusa(Tipo.SEM_CONTRATO, "identidade incompleta")
@@ -269,7 +289,7 @@ object WhisperNpuSnapshot {
                 return Resultado.Recusa(Tipo.MANIFESTO, "pacote float: ${it.message}")
             }
         } else {
-            val quant = runCatching { PacoteQuant.ler(texto.readText(), contrato) }.getOrElse {
+            val quant = runCatching { PacoteQuant.ler(texto.readText(), contrato, socModelo) }.getOrElse {
                 return Resultado.Recusa(Tipo.MANIFESTO, "pacote quantizado: ${it.message}")
             }
             pacoteQuant = quant
@@ -291,6 +311,8 @@ object WhisperNpuSnapshot {
                 shaDerivados = shaDerivados,
                 pacoteFloat = pacoteFloat,
                 pacoteQuant = pacoteQuant,
+                variante = artefato.variante,
+                htpArch = artefato.htpArch,
             ),
         )
     }
@@ -313,6 +335,11 @@ object WhisperNpuSnapshot {
         hash: (File) -> String,
     ): Resultado {
         val contrato = WhisperNpuModelos.TURBO
+        val artefato = contrato.artefatoPara(socModelo)
+            ?: return Resultado.Recusa(
+                Tipo.SEM_CONTRATO,
+                "soc sem artefato para ${contrato.id}: ${socModelo.orEmpty()}",
+            )
         for (item in turbo.itens) {
             val arquivo = File(dir, item.nome)
             if (!arquivo.isFile) return Resultado.Recusa(Tipo.ARQUIVO_AUSENTE, "ausente:${item.nome}")
@@ -326,7 +353,7 @@ object WhisperNpuSnapshot {
         }
         val identidade = identidadeTurbo(turbo, socModelo)
             ?: return Resultado.Recusa(Tipo.SEM_CONTRATO, "identidade incompleta")
-        val exigidos = contrato.arquivosDe(turbo.versao)
+        val exigidos = artefato.arquivosDe(turbo.versao)
         val porNome = exigidos.associateBy { it.nome }
         val itensModelo = turbo.itens.map { real ->
             val esperado = porNome[real.nome]
@@ -345,6 +372,8 @@ object WhisperNpuSnapshot {
             cachePosicoes = WhisperNpuModelos.POSICOES_CACHE,
             cacheSelfPassado = WhisperNpuModelos.POSICOES_PASSADO,
             itens = itensModelo,
+            soc = turbo.soc,
+            htpArch = turbo.htpArch,
         )
         val depois = Geracao.de(dir)
         if (depois != antes) {
@@ -358,6 +387,8 @@ object WhisperNpuSnapshot {
                 identidade = identidade,
                 shaItens = shaItens,
                 turbo = turbo,
+                variante = artefato.variante,
+                htpArch = artefato.htpArch,
             ),
         )
     }
@@ -373,7 +404,7 @@ object WhisperNpuSnapshot {
         IdentidadeArtefato.de(
             WhisperNpuModelos.TURBO.id,
             manifesto.versao,
-            WhisperOrtNpuPacote.sha256DoPacote(manifesto.versao),
+            WhisperOrtNpuPacote.sha256DoPacote(manifesto.versao, socModelo),
             socModelo,
         )
 }

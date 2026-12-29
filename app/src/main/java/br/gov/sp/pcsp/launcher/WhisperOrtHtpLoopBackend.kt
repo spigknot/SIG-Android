@@ -56,6 +56,9 @@ internal class WhisperOrtHtpLoopBackend(
     /** Limite artificial de passos HTP por janela (teste da volta para a CPU). */
     private val limiteHtp: Int = WhisperOrtHtpContrato.POSICOES_CACHE_SELF,
     private val relogio: () -> Long = { System.nanoTime() },
+    /** Escala/offset dos logits lidos do manifesto verificado (v73 por default). */
+    private val escalaLogits: Double = WhisperOrtHtpContrato.ESCALA_LOGIT,
+    private val offsetLogits: Int = WhisperOrtHtpContrato.OFFSET_LOGIT,
 ) : WhisperOrtBackend {
 
     override val rota: String get() = WhisperOrtHtpAdmissao.ROTA_HTP
@@ -241,7 +244,7 @@ internal class WhisperOrtHtpLoopBackend(
         }
         val inicioLogits = relogio()
         val logits = try {
-            WhisperOrtHtpContrato.logitsParaFloat(bytes)
+            WhisperOrtHtpContrato.logitsParaFloat(bytes, escalaLogits, offsetLogits)
         } catch (failure: Throwable) {
             throw WhisperOrtHtpFalha("logits: ${failure.javaClass.simpleName}: ${failure.message}", failure)
         }

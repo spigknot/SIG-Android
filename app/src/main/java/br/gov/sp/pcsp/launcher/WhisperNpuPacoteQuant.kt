@@ -21,6 +21,12 @@ import org.json.JSONObject
  *   (encoder→projetor e projetor→decoder e cache `_out`→`_in`): com encoding
  *   diferente o backend requantiza, nunca copia bytes crus.
  *
+ * **INT-26 — variante de DOIS grafos (SM8850, `cruzadasNoEncoder=true`):** o
+ * `small` v81 do AI Hub não tem projetor; o encoder devolve as 24 K/V cruzadas
+ * (`k/v_cache_cross_i`) direto ao decoder. O contrato do SoC decide a variante:
+ * no SM8550 o caminho de três grafos fica exatamente como estava; no SM8850 só
+ * o de dois grafos é aceito, e um projetor sobrando é recusado.
+ *
  * Nada aqui abre sessão, baixa ou instala: é leitura e recusa com motivo.
  */
 class PacoteQuant(
@@ -37,9 +43,13 @@ class PacoteQuant(
     val vocab: Int,
     val grafos: List<NpuGrafo>,
     val arquivos: List<NpuArquivo>,
+    /** Versão declarada no manifesto (entra no marcador dos derivados). */
+    val versao: String = "",
+    /** `true` na variante de dois grafos: o encoder entrega as K/V cruzadas. */
+    val cruzadasNoEncoder: Boolean = false,
 ) {
     val encoder: NpuGrafo get() = grafo("encoder")
-    val projetor: NpuGrafo get() = grafo("projetor")
+    val projetor: NpuGrafo? get() = grafos.firstOrNull { it.papel == "projetor" }
     val decoder: NpuGrafo get() = grafo("decoder")
 
     fun grafo(papel: String): NpuGrafo =
@@ -48,12 +58,17 @@ class PacoteQuant(
 
     /** Arquivo do papel pedido, pelo nome que o próprio manifesto declara. */
     fun arquivoDe(papel: String): NpuArquivo =
-        arquivos.firstOrNull { it.papel == papel && !it.nome.contains("-wrapper") }
+        arquivos.firstOrNull { it.papel == papel && it.nome.endsWith(".bin") }
             ?: error("manifesto sem arquivo do papel '$papel'")
 
-    /** Nome do wrapper EPContext do papel (o `-wrapper.onnx` do mesmo `grafo`). */
+    /**
+     * Wrapper EPContext do papel. No SM8550 os wrappers publicados terminam em
+     * `-wrapper.onnx`; no SM8850 (Small do AI Hub) chamam-se `encoder.onnx` e
+     * `decoder.onnx`. A regra é a extensão + o papel do manifesto; o contexto
+     * (`*.bin`) é lido por [arquivoDe], sem ambiguidade de ordem.
+     */
     fun wrapperDe(papel: String): NpuArquivo =
-        arquivos.firstOrNull { it.papel == papel && it.nome.endsWith("-wrapper.onnx") }
+        arquivos.firstOrNull { it.papel == papel && it.nome.endsWith(".onnx") }
             ?: error("manifesto sem wrapper do papel '$papel'")
 
     val entradaMascara: NpuTensor get() = decoder.entrada("attention_mask")
@@ -73,9 +88,18 @@ class PacoteQuant(
                 decoder.entrada(saida.nome.removeSuffix("_out") + "_in")?.let { saida to it }
             }
 
-    /** (saída do projetor, entrada do decoder) de cada K/V cruzada. */
+    /**
+     * (saída de quem produz, entrada do decoder) de cada K/V cruzada: o
+     * projetor no caminho de três grafos; o encoder na variante de dois.
+     */
     val cruzadas: List<Pair<NpuTensor, NpuTensor>>
-        get() = projetor.saidas.mapNotNull { s -> decoder.entrada(s.nome)?.let { s to it } }
+        get() = if (cruzadasNoEncoder) {
+            decoder.entradas
+                .filter { it.nome.startsWith("k_cache_cross_") || it.nome.startsWith("v_cache_cross_") }
+                .mapNotNull { e -> encoder.saida(e.nome)?.let { it to e } }
+        } else {
+            projetor?.saidas.orEmpty().mapNotNull { s -> decoder.entrada(s.nome)?.let { s to it } }
+        }
 
     /** Pares de cache que exigem requantizar (encoding da saída ≠ da entrada). */
     val cachesComRequantizacao: List<String>
@@ -89,7 +113,7 @@ class PacoteQuant(
 
     /** `true` quando os bytes do encoder podem ir direto ao projetor. */
     val encoderProjetorDireto: Boolean
-        get() = WhisperNpuQuant.mesmoEncoding(encoder.saidas[0], projetor.entradas[0])
+        get() = projetor?.let { WhisperNpuQuant.mesmoEncoding(encoder.saidas[0], it.entradas[0]) } ?: false
 
     val resumo: String
         get() = "modelo=$modelo tipo=W8A16 mel=$melBins camadasEnc=$camadasEnc " +
@@ -118,13 +142,31 @@ class PacoteQuant(
          * [WhisperNpuModelos.RecusaManifesto] com motivo estável — o mesmo canal
          * de recusa da política, para a tela e o log não terem dois vocabulários.
          */
-        fun ler(json: String, contrato: WhisperNpuModelos.Contrato): PacoteQuant {
+        fun ler(json: String, contrato: WhisperNpuModelos.Contrato): PacoteQuant =
+            ler(json, contrato, WhisperOrtHtpAdmissao.SOC_SM8550)
+
+        /**
+         * Lê e valida contra o artefato do **SoC**: a variante (2G no SM8850,
+         * 3G no SM8550) vem do contrato do SoC. O manifesto precisa declarar a
+         * mesma variante em `cruzadas_no_encoder`.
+         */
+        fun ler(
+            json: String,
+            contrato: WhisperNpuModelos.Contrato,
+            socModelo: String?,
+        ): PacoteQuant {
+            val artefato = contrato.artefatoParaSoc(socModelo)
+                ?: throw WhisperNpuModelos.RecusaManifesto("soc_sem_artefato:${socModelo.orEmpty()}")
             val raiz = runCatching { JSONObject(json) }
                 .getOrElse { throw WhisperNpuModelos.RecusaManifesto("json_invalido") }
             val schema = raiz.optString("schema")
             if (schema != SCHEMA) throw WhisperNpuModelos.RecusaManifesto("schema:$schema")
             val modelo = raiz.optString("modelo")
             if (modelo != contrato.id) throw WhisperNpuModelos.RecusaManifesto("modelo_trocado:$modelo")
+            val duasFontes = raiz.optBoolean("cruzadas_no_encoder", false)
+            if (duasFontes != artefato.cruzadasNoEncoder) {
+                throw WhisperNpuModelos.RecusaManifesto("variante:$duasFontes!=${artefato.cruzadasNoEncoder}")
+            }
             val melBins = raiz.optInt("mel_bins", -1)
             if (melBins != contrato.melBins) throw WhisperNpuModelos.RecusaManifesto("mel_bins:$melBins")
             val cachePosicoes = raiz.optInt("cache_posicoes", -1)
@@ -180,6 +222,8 @@ class PacoteQuant(
                 vocab = vocab,
                 grafos = grafos,
                 arquivos = arquivos,
+                versao = raiz.optString("versao"),
+                cruzadasNoEncoder = duasFontes,
             )
             pacote.validar()
             return pacote
@@ -219,10 +263,15 @@ class PacoteQuant(
         if (projecoesCruzadas != 2 * camadasDec) recusa("projecoes:$projecoesCruzadas")
         if (cachePosicoes < cacheSelfPassado + 1) recusa("cache_sem_folga")
         val papeis = grafos.map { it.papel }
-        for (exigido in listOf("encoder", "projetor", "decoder")) {
+        // SM8850 2G: projetor é INDESEJADO — a recusa própria vem antes da
+        // checagem genérica de quantidade de grafos.
+        if (cruzadasNoEncoder && "projetor" in papeis) recusa("projetor_indevido")
+        val exigidos = if (cruzadasNoEncoder) listOf("encoder", "decoder") else listOf("encoder", "projetor", "decoder")
+        for (exigido in exigidos) {
             if (exigido !in papeis) recusa("sem_grafo:$exigido")
         }
-        if (papeis.size != 3 || papeis.toSet().size != 3) recusa("grafos_duplicados:$papeis")
+        if (papeis.size != exigidos.size || papeis.toSet().size != exigidos.size) recusa("grafos_duplicados:$papeis")
+        if (cruzadasNoEncoder && projetor != null) recusa("projetor_indevido")
 
         val entradasDec = decoder.entradas.map { it.nome }.toSet()
         if ("input_ids" !in entradasDec) recusa("sem_input_ids")
@@ -266,9 +315,15 @@ class PacoteQuant(
             }
         }
 
-        // K/V cruzadas: projetor → decoder, 8 bits unsigned, offset −128.
+        // K/V cruzadas: produtor (projetor ou encoder) → decoder, 8 bits
+        // unsigned, offset −128. A variante de 2G tira as 24 cruzadas do encoder.
         val cruzadas = cruzadas
-        if (projetor.saidas.size != projecoesCruzadas) recusa("projetor_saidas:${projetor.saidas.size}")
+        if (cruzadasNoEncoder) {
+            if (encoder.saidas.size != projecoesCruzadas) recusa("encoder_saidas:${encoder.saidas.size}")
+        } else {
+            val proj = projetor ?: recusa("sem_grafo:projetor")
+            if (proj.saidas.size != projecoesCruzadas) recusa("projetor_saidas:${proj.saidas.size}")
+        }
         if (cruzadas.size != projecoesCruzadas) recusa("cruzadas:${cruzadas.size}")
         for ((saida, entrada) in cruzadas) {
             if (saida.dtype != "QNN_DATATYPE_UFIXED_POINT_8") recusa("cruzada_dtype:${saida.nome}")
@@ -280,24 +335,36 @@ class PacoteQuant(
             if (!saida.forma.contentEquals(entrada.forma)) recusa("cruzada_forma:${entrada.nome}")
         }
 
-        // Encoder: uma entrada [mel × 3000], uma saída quantizada.
+        // Encoder: uma entrada [mel × 3000]; 3G devolve um hidden, 2G devolve as
+        // 24 K/V cruzadas (todas consumidas pelo decoder).
         if (encoder.entradas.size != 1) recusa("encoder_entradas:${encoder.entradas.size}")
-        if (encoder.saidas.size != 1) recusa("encoder_saidas:${encoder.saidas.size}")
+        if (!cruzadasNoEncoder && encoder.saidas.size != 1) recusa("encoder_saidas:${encoder.saidas.size}")
         val features = encoder.entradas[0]
         if (!features.quantizado) recusa("encoder_sem_encoding")
         if (features.elementos != melBins.toLong() * POSICOES_AUDIO) {
             recusa("encoder:${features.elementos}!=mel*$POSICOES_AUDIO")
         }
-        if (!encoder.saidas[0].quantizado) recusa("encoder_saida_sem_encoding")
-        if (projetor.entradas.size != 1) recusa("projetor_entradas:${projetor.entradas.size}")
-        if (!projetor.entradas[0].quantizado) recusa("projetor_sem_encoding")
+        if (!cruzadasNoEncoder) {
+            if (!encoder.saidas[0].quantizado) recusa("encoder_saida_sem_encoding")
+            val proj = projetor ?: recusa("sem_grafo:projetor")
+            if (proj.entradas.size != 1) recusa("projetor_entradas:${proj.entradas.size}")
+            if (!proj.entradas[0].quantizado) recusa("projetor_sem_encoding")
+        } else {
+            if (encoder.saidas.any { !it.quantizado }) recusa("encoder_saida_sem_encoding")
+            val usadas = cruzadas.map { it.first.nome }.toSet()
+            if (usadas.size != encoder.saidas.size) {
+                recusa("encoder_saidas_nao_usadas:${encoder.saidas.size - usadas.size}")
+            }
+        }
 
         // Os arquivos que o backend abre existem no manifesto.
         if (arquivoDe("encoder").bytes <= 1024) recusa("arquivo_encoder_vazio")
-        if (arquivoDe("projetor").bytes <= 1024) recusa("arquivo_projetor_vazio")
         if (arquivoDe("decoder").bytes <= 1024) recusa("arquivo_decoder_vazio")
         wrapperDe("encoder")
-        wrapperDe("projetor")
         wrapperDe("decoder")
+        if (!cruzadasNoEncoder) {
+            if (arquivoDe("projetor").bytes <= 1024) recusa("arquivo_projetor_vazio")
+            wrapperDe("projetor")
+        }
     }
 }

@@ -51,6 +51,14 @@ object WhisperLocalAndroid {
 
     private val http: OkHttpClient by lazy { OkHttpClient() }
 
+    /** SoC do aparelho; no host JVM (stub) cai no SM8550 para os testes puros. */
+    private fun socAtual(): String =
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+            android.os.Build.SOC_MODEL ?: WhisperOrtHtpAdmissao.SOC_SM8550
+        } else {
+            WhisperOrtHtpAdmissao.SOC_SM8550
+        }
+
     /** Diretório onde os ggml (e `.part`) vivem — o mesmo de `WhisperGgmlDownload`. */
     fun ggmlDir(context: Context): File =
         context.getExternalFilesDir("whisper_models") ?: File(context.filesDir, "whisper_models")
@@ -104,15 +112,23 @@ object WhisperLocalAndroid {
                 }
                 WhisperPackageKind.NPU_MODEL -> {
                     val model = WhisperLocalModel.entries.firstOrNull { "npu-model:${it.ortModel}" == pkg.id }
+                    val soc = socAtual()
                     internal += if (model == WhisperLocalModel.V3TURBO) {
                         // Conta do próprio instalador (ZIP + 987 MB de conteúdo + margem).
-                        runCatching { WhisperOrtNpuPacote.espacoNecessario(qairtInstalado = true, npuInstalado = false) }
+                        runCatching {
+                            WhisperOrtNpuPacote.espacoNecessario(
+                                qairtInstalado = true, npuInstalado = false, socModelo = soc,
+                            )
+                        }
                             .getOrDefault(0L)
                     } else {
-                        val contrato = runCatching { WhisperNpuFloatPacotes.contratoComPacote(model?.ortModel) }.getOrNull()
-                        if (contrato == null) 0L else WhisperNpuPromocao.espacoNecessario(
-                            zipBytes = contrato.zipBytes,
-                            bytesDescompactados = contrato.zipBytes,
+                        val contrato = runCatching {
+                            WhisperNpuFloatPacotes.contratoComPacote(model?.ortModel, soc)
+                        }.getOrNull()
+                        val artefato = contrato?.artefatoParaSoc(soc)
+                        if (contrato == null || artefato == null) 0L else WhisperNpuPromocao.espacoNecessario(
+                            zipBytes = artefato.zipBytes,
+                            bytesDescompactados = artefato.zipBytes,
                             bytesPacoteAnterior = pkg.bytes.coerceAtLeast(0L),
                             margem = WhisperNpuPromocao.MARGEM_BYTES,
                         )
@@ -278,6 +294,7 @@ object WhisperLocalAndroid {
                                         p.fase,
                                     )
                                 },
+                                socModelo = socAtual(),
                             )
                             return out.fold(
                                 onSuccess = { WhisperInstallOrchestrator.StepOutcome.Ok },
@@ -521,13 +538,14 @@ object WhisperLocalAndroid {
     }
 
     private fun removeNpu(app: Context, model: WhisperLocalModel): String? {
+        val soc = socAtual()
         if (model == WhisperLocalModel.V3TURBO) {
-            val root = WhisperOrtNpuPacote.raiz(app)
+            val root = WhisperOrtNpuPacote.raiz(app, soc)
             return apagar(root, root) ?: apagar(File(root, "active"), root)
         }
-        val contrato = WhisperNpuFloatPacotes.contratoComPacote(model.ortModel)
+        val contrato = WhisperNpuFloatPacotes.contratoComPacote(model.ortModel, soc)
             ?: return "modelo sem pacote NPU por modelo: ${model.title}"
-        val raiz = WhisperNpuFloatPacotes.raiz(app, contrato.tipo)
+        val raiz = WhisperNpuFloatPacotes.raiz(app, contrato.tipo, soc)
         val alvo = File(raiz, contrato.id)
         return apagar(alvo, raiz)
     }

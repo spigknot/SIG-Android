@@ -86,6 +86,35 @@ object WhisperModelWarnings {
         card(model, npuCompativel)
 
     /**
+     * INT-26 — avisos do SM8850 (OnePlus 15). As frases com tempos/espaços
+     * medidos no SM8550 (PJA110) NÃO valem aqui: enquanto o app não tiver uma
+     * medida própria no SM8850, o texto não cita número de velocidade. O aviso
+     * continua vermelho e presente nos quatro modelos.
+     */
+    const val BASE_SM8850: String =
+        "Precisão média: confira o texto; nomes, números e termos raros podem sair errados."
+
+    const val SMALL_SM8850: String =
+        "Confira o texto: nomes, números e termos raros podem sair errados."
+
+    const val TURBO_SM8850: String =
+        "Download grande. Confira o texto: nomes, números e termos raros podem sair errados."
+
+    fun cardSm8850(model: WhisperLocalModel): String = when (model) {
+        WhisperLocalModel.TINY -> TINY
+        WhisperLocalModel.BASE -> BASE_SM8850
+        WhisperLocalModel.SMALL -> SMALL_SM8850
+        WhisperLocalModel.V3TURBO -> TURBO_SM8850
+    }
+
+    /**
+     * Linha da rota no SM8850: nenhuma medida de velocidade foi feita no app
+     * ainda, então não há aviso numérico próprio — `null` em todas as rotas.
+     * (O aviso do modelo continua no cartão/detalhe.)
+     */
+    fun routeWarningSm8850(model: WhisperLocalModel, route: PreviewBlockRoute): String? = null
+
+    /**
      * Linha vermelha da rota no detalhe; `null` quando a rota não tem limitação
      * relevante (ou não existe para o modelo).
      */

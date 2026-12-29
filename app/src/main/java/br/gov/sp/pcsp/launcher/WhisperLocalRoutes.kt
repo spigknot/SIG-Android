@@ -178,6 +178,13 @@ object WhisperLocalRoutes {
             return "rota ${screenName(route)} não existe para ${model.displayName} " +
                 "(só para o Large V3 Turbo)"
         }
+        // INT-26 — o híbrido (NPU→CPU) do turbo é SÓ do SM8550; no SM8850 ele
+        // não foi testado e não entra no produto (só o HTP de ponta a ponta).
+        if (route == PreviewBlockRoute.ORT_HYBRID &&
+            WhisperOrtHtpAdmissao.normalizarSoc(facts.socModel) == WhisperOrtHtpAdmissao.SOC_SM8850
+        ) {
+            return "rota híbrida (NPU→CPU) não é oferecida no SM8850"
+        }
         if (facts.abi !in ABI_NATIVAS) {
             return "ABI ${facts.abi.ifBlank { "desconhecida" }} sem componentes nativos do Whisper"
         }

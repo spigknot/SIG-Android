@@ -25,10 +25,13 @@ import org.json.JSONObject
  * - [chaveSessao]/[chavePacote] dão a chave de sessão e de pacote por modelo,
  *   versão/hash e rota.
  *
- * **Rotas por modelo (decisão de produto da R129):** no SM8550 os três menores
- * oferecem **CPU ou NPU**; `NPU→CPU` é rota do turbo (encoder na HTP, decoders na
- * CPU) e **não** é simulada nos menores — pedir `NPU→CPU` para eles é escolha
- * inválida, não um fallback silencioso. Nos demais SoCs a rota é CPU.
+ * **Rotas por modelo (decisão de produto da INT-26):** cada modelo resolve o
+ * artefato pelo par modelo × SoC (tabela [WhisperOrtHtpAdmissao]). No SM8550
+ * (HTP v73) tudo fica como estava: tiny/base/small/turbo oferecem CPU ou NPU e
+ * o turbo aceita `NPU→CPU` (híbrido, pacote v2). No **SM8850 (HTP v81)** os
+ * quatro modelos oferecem CPU ou NPU com pacote próprio do SoC; o **híbrido não
+ * é oferecido** ao turbo no SM8850 (não foi testado). SoC desconhecido segue
+ * em CPU.
  *
  * **Nada aqui baixa, instala ou abre sessão.** Quem faz isso é o chamador Android;
  * este objeto só decide e valida, para o teste JVM provar cada ramo.
@@ -61,6 +64,37 @@ object WhisperNpuModelos {
     data class Arquivo(val papel: String, val extensao: String, val nome: String)
 
     /**
+     * Artefato de UM modelo para UM SoC: arquitetura HTP, família, versão, ZIP
+     * (bytes e SHA-256) e arquivos próprios. A variante entra na identidade.
+     */
+    data class ArtefatoSoc(
+        val soc: String,
+        val htpArch: String,
+        val familia: String,
+        val nomeBase: String,
+        val versao: String,
+        val zipBytes: Long,
+        val zipSha256: String,
+        val arquivos: List<Arquivo>,
+        val rotas: Set<Rota>,
+        val cruzadasNoEncoder: Boolean,
+        val arquivosAnteriores: List<Arquivo> = emptyList(),
+        val versaoAnterior: String? = null,
+    ) {
+        val versaoInt: Int get() = versao.toIntOrNull() ?: 0
+
+        /** Variante estável (entra na identidade do artefato). */
+        val variante: String get() = nomeBase
+
+        /** Arquivos exigidos para a versão do manifesto lido. */
+        fun arquivosDe(versaoLida: String): List<Arquivo> =
+            if (versaoAnterior != null && versaoLida == versaoAnterior) arquivosAnteriores else arquivos
+
+        fun arquivo(papel: String, extensao: String): Arquivo? =
+            arquivos.firstOrNull { it.papel == papel && it.extensao == extensao }
+    }
+
+    /**
      * Contrato de um modelo. [arquivos] descreve a versão corrente; [arquivosAnteriores]
      * existe só no turbo, cujo v2 (encoder + wrapper) continua aceito até o v3 verificar.
      */
@@ -80,10 +114,45 @@ object WhisperNpuModelos {
         val arquivosAnteriores: List<Arquivo> = emptyList(),
         val versaoAnterior: String? = null,
         val cruzadasNoEncoder: Boolean,
+        /** Contrato do MESMO modelo no SM8850 (HTP v81); `null` quando não há. */
+        val sm8850: ArtefatoSoc? = null,
     ) {
         val versaoInt: Int get() = versao.toIntOrNull() ?: 0
 
-        /** Arquivos exigidos para a versão do manifesto lido. */
+        /** Artefato SM8550 (os campos históricos do contrato). */
+        fun artefatoSm8550(): ArtefatoSoc = ArtefatoSoc(
+            soc = WhisperOrtHtpAdmissao.SOC_SM8550,
+            htpArch = "73",
+            familia = familia,
+            nomeBase = nomeBase,
+            versao = versao,
+            zipBytes = zipBytes,
+            zipSha256 = zipSha256,
+            arquivos = arquivos,
+            rotas = rotas,
+            cruzadasNoEncoder = cruzadasNoEncoder,
+            arquivosAnteriores = arquivosAnteriores,
+            versaoAnterior = versaoAnterior,
+        )
+
+        /** Artefato para o SoC já normalizado; `null` para SoC sem contrato próprio. */
+        fun artefatoParaSoc(socModelo: String?): ArtefatoSoc? = when (
+            WhisperOrtHtpAdmissao.normalizarSoc(socModelo)
+        ) {
+            WhisperOrtHtpAdmissao.SOC_SM8550 -> artefatoSm8550()
+            WhisperOrtHtpAdmissao.SOC_SM8850 -> sm8850
+            else -> null
+        }
+
+        /** Artefato do SoC se ele estiver habilitado na tabela; senão `null`. */
+        fun artefatoPara(socModelo: String?): ArtefatoSoc? {
+            val soc = WhisperOrtHtpAdmissao.socDe(socModelo) ?: return null
+            if (!soc.habilitado) return null
+            val artefato = artefatoParaSoc(soc.modelo) ?: return null
+            return artefato.takeIf { it.htpArch == soc.htpArch }
+        }
+
+        /** Arquivos exigidos para a versão do manifesto lido (SM8550). */
         fun arquivosDe(versaoLida: String): List<Arquivo> =
             if (versaoAnterior != null && versaoLida == versaoAnterior) arquivosAnteriores else arquivos
 
@@ -112,6 +181,23 @@ object WhisperNpuModelos {
             par("decoder", "onnx", "decoder-wrapper-f16.onnx"),
         ),
         cruzadasNoEncoder = true,
+        sm8850 = ArtefatoSoc(
+            soc = WhisperOrtHtpAdmissao.SOC_SM8850,
+            htpArch = "81",
+            familia = "npu-float-tiny",
+            nomeBase = "float-tiny",
+            versao = "1",
+            zipBytes = 117_614_416L,
+            zipSha256 = "f854edf6ce6acb540dab803a8bf95894881ee0df845a79d63f7631794589060a",
+            arquivos = listOf(
+                par("encoder", "bin", "encoder.bin"),
+                par("encoder", "onnx", "encoder-wrapper-f16.onnx"),
+                par("decoder", "bin", "decoder.bin"),
+                par("decoder", "onnx", "decoder-wrapper-f16.onnx"),
+            ),
+            rotas = setOf(Rota.CPU, Rota.NPU),
+            cruzadasNoEncoder = true,
+        ),
     )
 
     /** `whisper-base` — FP16, 80 mel, K/V cruzadas saem do encoder (R128). */
@@ -133,6 +219,23 @@ object WhisperNpuModelos {
             par("decoder", "onnx", "decoder-wrapper-f16.onnx"),
         ),
         cruzadasNoEncoder = true,
+        sm8850 = ArtefatoSoc(
+            soc = WhisperOrtHtpAdmissao.SOC_SM8850,
+            htpArch = "81",
+            familia = "npu-float-base",
+            nomeBase = "float-base",
+            versao = "1",
+            zipBytes = 202_113_927L,
+            zipSha256 = "4a736e664afa02eab6723f2833b545ebbc8751f5f75db421ebaee8538e5d44ef",
+            arquivos = listOf(
+                par("encoder", "bin", "encoder.bin"),
+                par("encoder", "onnx", "encoder-wrapper-f16.onnx"),
+                par("decoder", "bin", "decoder.bin"),
+                par("decoder", "onnx", "decoder-wrapper-f16.onnx"),
+            ),
+            rotas = setOf(Rota.CPU, Rota.NPU),
+            cruzadasNoEncoder = true,
+        ),
     )
 
     /** `whisper-small` — W8A16, 80 mel, projetor de K/V cruzadas (R127). */
@@ -156,6 +259,23 @@ object WhisperNpuModelos {
             par("decoder", "onnx", "sig_whisper_small_dec_w8a16-wrapper.onnx"),
         ),
         cruzadasNoEncoder = false,
+        sm8850 = ArtefatoSoc(
+            soc = WhisperOrtHtpAdmissao.SOC_SM8850,
+            htpArch = "81",
+            familia = "npu-w8a16-small-2g",
+            nomeBase = "w8a16-small-2g",
+            versao = "1",
+            zipBytes = 359_221_276L,
+            zipSha256 = "90487d961f9405ef70da8df0d14eb4fb341f4fdb95eb64d0b4393d8dbbb1eecc",
+            arquivos = listOf(
+                par("encoder", "bin", "encoder_qairt_context.bin"),
+                par("encoder", "onnx", "encoder.onnx"),
+                par("decoder", "bin", "decoder_qairt_context.bin"),
+                par("decoder", "onnx", "decoder.onnx"),
+            ),
+            rotas = setOf(Rota.CPU, Rota.NPU),
+            cruzadasNoEncoder = true,
+        ),
     )
 
     /**
@@ -188,6 +308,25 @@ object WhisperNpuModelos {
         ),
         versaoAnterior = "2",
         cruzadasNoEncoder = false,
+        sm8850 = ArtefatoSoc(
+            soc = WhisperOrtHtpAdmissao.SOC_SM8850,
+            htpArch = "81",
+            familia = "npu-w8a16",
+            nomeBase = "w8a16",
+            versao = "3",
+            zipBytes = 988_968_715L,
+            zipSha256 = "03ead8389493faf783f17bc9f7ca44450feca821b8696aa34f00e677ed26710c",
+            arquivos = listOf(
+                par("encoder", "bin", "sig_whisper_enc_w8a16.bin"),
+                par("encoder", "onnx", "sig_whisper_enc_w8a16_i16io.onnx"),
+                par("projetor", "bin", "sig_r112_cross_kv_projector.bin"),
+                par("projetor", "onnx", "sig_r112_cross_kv_projector.onnx"),
+                par("decoder", "bin", "decoder_o3.bin"),
+                par("decoder", "onnx", "sig_whisper_dec_w8a16.onnx"),
+            ),
+            rotas = setOf(Rota.CPU, Rota.NPU),
+            cruzadasNoEncoder = false,
+        ),
     )
 
     /** Todos os contratos, na ordem do menu. */
@@ -210,12 +349,10 @@ object WhisperNpuModelos {
     /** `true` quando o modelo tem rota NPU qualificada nesta versão do produto. */
     fun temNpu(modeloId: String?): Boolean = contratoDe(modeloId)?.rotas?.any { it != Rota.CPU } == true
 
-    /** Rotas oferecidas ao modelo no SoC informado (fora do SM8550: só CPU). */
+    /** Rotas oferecidas ao modelo no SoC informado (artefato do próprio SoC). */
     fun rotasDoModelo(modeloId: String?, socModelo: String?): Set<Rota> {
         val contrato = contratoDe(modeloId) ?: return setOf(Rota.CPU)
-        val soc = WhisperOrtHtpAdmissao.socDe(socModelo)
-        if (soc == null || !soc.habilitado) return setOf(Rota.CPU)
-        return contrato.rotas
+        return contrato.artefatoPara(socModelo)?.rotas ?: setOf(Rota.CPU)
     }
 
     /** Estado do pacote do modelo, como o chamador Android o observa. */
@@ -299,19 +436,23 @@ object WhisperNpuModelos {
             ?: return Admissao(Rota.CPU, Motivo.MODELO_SEM_NPU, "modelo=${modeloId.orEmpty()}")
         val detalheSoc = "modelo=${contrato.id} soc=${WhisperOrtHtpAdmissao.normalizarSoc(socModelo).ifEmpty { "?" }}"
         if (hardwarePedido == Rota.CPU) return Admissao(Rota.CPU, Motivo.CPU_POR_ESCOLHA, detalheSoc)
-        if (hardwarePedido !in contrato.rotas) {
-            return Admissao(Rota.CPU, Motivo.ROTA_NAO_OFERECIDA, "$detalheSoc rota=${hardwarePedido.id}")
-        }
         if (!WhisperOrtHtpAdmissao.fabricanteAdmitido(fabricante)) {
             return Admissao(Rota.CPU, Motivo.FABRICANTE_DIFERENTE, detalheSoc)
         }
         val soc = WhisperOrtHtpAdmissao.socDe(socModelo)
             ?: return Admissao(Rota.CPU, Motivo.SOC_DESCONHECIDO, detalheSoc)
         if (!soc.habilitado) return Admissao(Rota.CPU, Motivo.SOC_DESLIGADO, detalheSoc)
+        // O contrato é resolvido pelo PAR modelo × SoC: arquivos, versão, tamanho,
+        // SHA e rotas vêm do artefato do SoC — nunca de uma arquitetura fixa.
+        val artefato = contrato.artefatoPara(socModelo)
+            ?: return Admissao(Rota.CPU, Motivo.SOC_DESCONHECIDO, detalheSoc)
+        if (hardwarePedido !in artefato.rotas) {
+            return Admissao(Rota.CPU, Motivo.ROTA_NAO_OFERECIDA, "$detalheSoc rota=${hardwarePedido.id}")
+        }
         if (erroDeExecucao != null) {
             return Admissao(Rota.CPU, Motivo.ERRO_EXECUCAO, "$detalheSoc erro=$erroDeExecucao")
         }
-        if (WhisperOrtHtpAdmissao.bloqueadoPorFalhas(memoriaFalhas, contrato.versao)) {
+        if (WhisperOrtHtpAdmissao.bloqueadoPorFalhas(memoriaFalhas, artefato.versao)) {
             return Admissao(
                 Rota.CPU, Motivo.FALHAS_CONSECUTIVAS,
                 "$detalheSoc falhas=${memoriaFalhas.falhas} versao=${memoriaFalhas.versao}",
@@ -327,14 +468,17 @@ object WhisperNpuModelos {
             return Admissao(Rota.CPU, motivo, "$detalheSoc motivo=${estado.motivo.orEmpty()}")
         }
         val versao = estado.versao
-        if (versao != null && versao != contrato.versao && versao != contrato.versaoAnterior) {
+        if (versao != null && versao != artefato.versao && versao != artefato.versaoAnterior) {
             return Admissao(Rota.CPU, Motivo.PACOTE_INVALIDO, "$detalheSoc versao=$versao")
         }
-        // v2 do turbo só serve a rota híbrida; v3 serve as duas.
-        if (contrato.id == TURBO.id && versao == contrato.versaoAnterior && hardwarePedido == Rota.NPU) {
+        // v2 do turbo (SÓ SM8550) serve a rota híbrida; v3 serve as duas. O
+        // artefato SM8850 não tem versão anterior: híbrido é escolha inválida.
+        if (contrato.id == TURBO.id && versao != null && versao == artefato.versaoAnterior &&
+            hardwarePedido == Rota.NPU
+        ) {
             return Admissao(Rota.NPU_CPU, Motivo.ADMITIDO, "$detalheSoc versao=$versao rota=htp-cpu")
         }
-        return Admissao(hardwarePedido, Motivo.ADMITIDO, "$detalheSoc versao=${versao ?: contrato.versao}")
+        return Admissao(hardwarePedido, Motivo.ADMITIDO, "$detalheSoc versao=${versao ?: artefato.versao}")
     }
 
     /**
@@ -343,9 +487,15 @@ object WhisperNpuModelos {
      * e **não** regrava a preferência sem consentimento.
      */
     fun escolhaValida(modeloId: String?, hardware: Rota): Boolean {
-        val contrato = contratoDe(modeloId) ?: return hardware == Rota.CPU
-        return hardware in contrato.rotas
+        return hardware in rotasDoModelo(modeloId, WhisperOrtHtpAdmissao.SOC_SM8550)
     }
+
+    /**
+     * Escolha válida para o par modelo × SoC (INT-26). No SM8850 o turbo não
+     * oferece `NPU→CPU`; o resto mantém a matriz do SoC.
+     */
+    fun escolhaValida(modeloId: String?, hardware: Rota, socModelo: String?): Boolean =
+        hardware in rotasDoModelo(modeloId, socModelo)
 
     // ---------------------------------------------------------------- manifesto
 
@@ -362,6 +512,10 @@ object WhisperNpuModelos {
         val cachePosicoes: Int,
         val cacheSelfPassado: Int,
         val itens: List<ItemManifesto>,
+        /** SoC do manifesto (vazio nos manifestos SM8550 já publicados). */
+        val soc: String = "",
+        /** Arquitetura HTP do manifesto (vazia nos manifestos SM8550 publicados). */
+        val htpArch: String = "",
     ) {
         /** Item do papel e extensão pedidos — nunca "o primeiro do papel". */
         fun item(papel: String, extensao: String): ItemManifesto? =
@@ -388,7 +542,21 @@ object WhisperNpuModelos {
      *   desconhecido recusam; a ordem da lista não importa;
      * - bytes > 0 e SHA-256 de 64 dígitos hexadecimais.
      */
-    fun lerManifesto(texto: String, contrato: Contrato): Manifesto {
+    fun lerManifesto(texto: String, contrato: Contrato): Manifesto =
+        lerManifesto(texto, contrato, WhisperOrtHtpAdmissao.SOC_SM8550)
+
+    /**
+     * Lê e valida o manifesto do pacote contra o artefato do **SoC** informado.
+     *
+     * No SM8850 `soc` e `htp_arch` são OBRIGATÓRIOS e têm de bater com o
+     * contrato (SM8850/81). No SM8550 os manifestos já publicados, sem esses
+     * campos, continuam aceitos; se vierem, têm de ser SM8550/73. Um manifesto
+     * SM8550/v73 nunca é aceito no SM8850 (e vice-versa).
+     */
+    fun lerManifesto(texto: String, contrato: Contrato, socModelo: String?): Manifesto {
+        val artefato = contrato.artefatoPara(socModelo)
+            ?: throw RecusaManifesto("soc_sem_artefato:${socModelo.orEmpty()}")
+        val sm8550 = artefato.soc == WhisperOrtHtpAdmissao.SOC_SM8550
         val raiz = runCatching { JSONObject(texto) }.getOrElse { throw RecusaManifesto("json_invalido") }
         val schema = raiz.optString("schema")
         if (schema != SCHEMA_V1 && schema != SCHEMA_V2) throw RecusaManifesto("schema:$schema")
@@ -405,8 +573,24 @@ object WhisperNpuModelos {
         if (posicoes != POSICOES_CACHE || passado != POSICOES_PASSADO) {
             throw RecusaManifesto("cache:$posicoes/$passado")
         }
-        val versao = raiz.optString("versao").ifBlank { contrato.versao }
-        val exigidos = contrato.arquivosDe(versao)
+        val socLido = raiz.optString("soc")
+        val archLido = raiz.optString("htp_arch")
+        if (sm8550) {
+            if (socLido.isNotBlank() && !socLido.equals(artefato.soc, ignoreCase = true)) {
+                throw RecusaManifesto("soc:$socLido")
+            }
+            if (archLido.isNotBlank() && archLido != artefato.htpArch) {
+                throw RecusaManifesto("htp_arch:$archLido")
+            }
+        } else {
+            if (!socLido.equals(artefato.soc, ignoreCase = true)) throw RecusaManifesto("soc:$socLido")
+            if (archLido != artefato.htpArch) throw RecusaManifesto("htp_arch:$archLido")
+        }
+        val versao = raiz.optString("versao").ifBlank {
+            if (sm8550) artefato.versao else throw RecusaManifesto("versao_ausente")
+        }
+        if (!sm8550 && versao != artefato.versao) throw RecusaManifesto("versao:$versao")
+        val exigidos = artefato.arquivosDe(versao)
         val lista = raiz.optJSONArray("arquivos") ?: throw RecusaManifesto("sem_arquivos")
         val itens = ArrayList<ItemManifesto>(lista.length())
         for (i in 0 until lista.length()) {
@@ -437,7 +621,7 @@ object WhisperNpuModelos {
                 throw RecusaManifesto("papel_desconhecido:${item.papel}/${item.extensao}")
             }
         }
-        return Manifesto(modelo, versao, mel, posicoes, passado, itens)
+        return Manifesto(modelo, versao, mel, posicoes, passado, itens, artefato.soc, artefato.htpArch)
     }
 
     /**
@@ -493,8 +677,17 @@ object WhisperNpuModelos {
 
     // ------------------------------------------------------------- chaves/plano
 
-    /** Chave do pacote: modelo + versão. */
-    fun chavePacote(modeloId: String, versao: String): String = "$modeloId|v$versao"
+    /** Chave do pacote: modelo + versão (SM8550) ou modelo + SoC + versão + variante. */
+    fun chavePacote(
+        modeloId: String,
+        versao: String,
+        socModelo: String? = null,
+        variante: String? = null,
+    ): String {
+        if (socModelo == null) return "$modeloId|v$versao"
+        val base = "$modeloId|${WhisperOrtHtpAdmissao.normalizarSoc(socModelo)}|v$versao"
+        return if (variante.isNullOrBlank()) base else "$base|$variante"
+    }
 
     /** Raiz pública dos objetos (mesma do pacote QAIRT e dos W8A16 publicados). */
     const val BASE_R2 = "https://pub-6476622beda24c82875cb84f11f660ea.r2.dev/"
@@ -503,12 +696,22 @@ object WhisperNpuModelos {
      * Chave do objeto do ZIP do modelo, no padrão já publicado:
      * `packages/<familia>/sm8550/<versao>/sig-whisper-<nomeBase>-sm8550-v<versao>.zip`.
      */
-    fun chaveDoPacote(contrato: Contrato, versao: String = contrato.versao): String =
-        "packages/${contrato.familia}/sm8550/$versao/sig-whisper-${contrato.nomeBase}-sm8550-v$versao.zip"
+    fun chaveDoPacote(
+        contrato: Contrato,
+        versao: String = contrato.versao,
+        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+    ): String {
+        val artefato = contrato.artefatoParaSoc(socModelo) ?: contrato.artefatoSm8550()
+        val soc = artefato.soc.lowercase()
+        return "packages/${artefato.familia}/$soc/$versao/sig-whisper-${artefato.nomeBase}-$soc-v$versao.zip"
+    }
 
     /** URL pública do ZIP do modelo. */
-    fun urlDoPacote(contrato: Contrato, versao: String = contrato.versao): String =
-        BASE_R2 + chaveDoPacote(contrato, versao)
+    fun urlDoPacote(
+        contrato: Contrato,
+        versao: String = contrato.versao,
+        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+    ): String = BASE_R2 + chaveDoPacote(contrato, versao, socModelo)
 
     /**
      * Chave da sessão: modelo + versão + hash do ZIP + rota. Trocar qualquer um
@@ -543,14 +746,16 @@ object WhisperNpuModelos {
         qairtInstalado: Boolean,
         bytesQairt: Long,
         nomeZipQairt: String = "sig-qairt-arm64-v8a-v1.zip",
+        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
     ): Plano {
         val contrato = contratoDe(modeloId) ?: return Plano(emptyList())
+        val artefato = contrato.artefatoParaSoc(socModelo) ?: return Plano(emptyList())
         val itens = ArrayList<ItemDownload>(2)
         itens.add(
             ItemDownload(
-                "sig-whisper-${contrato.nomeBase}-sm8550-v${contrato.versao}.zip",
-                contrato.zipBytes,
-                urlDoPacote(contrato),
+                "sig-whisper-${artefato.nomeBase}-${artefato.soc.lowercase()}-v${artefato.versao}.zip",
+                artefato.zipBytes,
+                urlDoPacote(contrato, artefato.versao, socModelo),
             ),
         )
         if (!qairtInstalado) itens.add(ItemDownload(nomeZipQairt, bytesQairt))

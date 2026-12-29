@@ -90,8 +90,19 @@ class WhisperNpuModelosTest {
     }
 
     @Test
-    fun `rotas do modelo fora do SM8550 sao so CPU`() {
-        assertEquals(setOf(WhisperNpuModelos.Rota.CPU), WhisperNpuModelos.rotasDoModelo("whisper-tiny", "SM8850"))
+    fun `rotas do modelo por SoC`() {
+        // INT-26 — o SM8850 é um SoC admitido com pacote próprio: os quatro
+        // modelos oferecem CPU/NPU; o híbrido (NPU→CPU) continua SÓ no SM8550.
+        assertEquals(
+            setOf(WhisperNpuModelos.Rota.CPU, WhisperNpuModelos.Rota.NPU),
+            WhisperNpuModelos.rotasDoModelo("whisper-tiny", "SM8850"),
+        )
+        assertEquals(
+            setOf(WhisperNpuModelos.Rota.CPU, WhisperNpuModelos.Rota.NPU),
+            WhisperNpuModelos.rotasDoModelo("whisper-large-v3-turbo", "SM8850"),
+        )
+        assertFalse(WhisperNpuModelos.rotasDoModelo("whisper-large-v3-turbo", "SM8850")
+            .contains(WhisperNpuModelos.Rota.NPU_CPU))
         assertEquals(setOf(WhisperNpuModelos.Rota.CPU), WhisperNpuModelos.rotasDoModelo("whisper-tiny", "SM7650"))
         assertEquals(setOf(WhisperNpuModelos.Rota.CPU), WhisperNpuModelos.rotasDoModelo("modelo-que-nao-existe", sM8550))
         assertTrue(WhisperNpuModelos.rotasDoModelo("whisper-tiny", "SM8550").contains(WhisperNpuModelos.Rota.NPU))
@@ -181,7 +192,11 @@ class WhisperNpuModelosTest {
         // tiny/base também executam: os demais impedimentos aparecem neles.
         assertEquals(WhisperNpuModelos.Motivo.MODELO_SEM_NPU, admitir(null).motivo)
         assertEquals(WhisperNpuModelos.Motivo.CPU_POR_ESCOLHA, admitir("whisper-tiny", pedido = WhisperNpuModelos.Rota.CPU).motivo)
-        assertEquals(WhisperNpuModelos.Motivo.SOC_DESLIGADO, admitir("whisper-tiny", soc = "SM8850").motivo)
+        assertEquals(WhisperNpuModelos.Motivo.ADMITIDO, admitir("whisper-tiny", soc = "SM8850").motivo)
+        assertEquals(
+            WhisperNpuModelos.Motivo.ROTA_NAO_OFERECIDA,
+            admitir("whisper-large-v3-turbo", pedido = WhisperNpuModelos.Rota.NPU_CPU, soc = "SM8850").motivo,
+        )
         assertEquals(WhisperNpuModelos.Motivo.SOC_DESCONHECIDO, admitir("whisper-tiny", soc = "SM9999").motivo)
         assertEquals(WhisperNpuModelos.Motivo.QAIRT_AUSENTE, admitir("whisper-tiny", qairt = false).motivo)
         assertEquals(

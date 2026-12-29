@@ -34,8 +34,13 @@ object WhisperNpuDerivados {
 
     const val SCHEMA = "sig-whisper-npu-i16/v1"
 
-    /** Papéis com wrapper EPContext no pacote quantizado. */
-    private val PAPEIS = listOf("encoder", "projetor", "decoder")
+    /**
+     * Papéis com wrapper EPContext no pacote quantizado. Vem dos GRAFOS do
+     * manifesto: três no SM8550 (`encoder`, `projetor`, `decoder`) e dois no
+     * SM8850 (`encoder`, `decoder`) — o Small de dois grafos não tem projetor.
+     */
+    private fun papeis(pacote: PacoteQuant): List<String> =
+        pacote.grafos.map { it.papel }.distinct()
 
     /** Caminho do derivado de um wrapper (ao lado do `.bin` do pacote). */
     fun caminho(dirPacote: File, nomeWrapper: String): File =
@@ -50,7 +55,7 @@ object WhisperNpuDerivados {
      * simétrica, nunca "aceita por omissão".
      */
     internal fun versaoDoPacote(pacote: PacoteQuant): String =
-        WhisperNpuModelos.contratoDe(pacote.modelo)?.versao.orEmpty()
+        pacote.versao.ifBlank { WhisperNpuModelos.contratoDe(pacote.modelo)?.versao.orEmpty() }
 
     /**
      * R133/T02 (N5) — versão gravada no marcador `.i16.json` (`null` quando o
@@ -72,9 +77,9 @@ object WhisperNpuDerivados {
         // Layout anterior (subdiretório `.i16/`) não serve: o EPContext resolve o
         // `.bin` relativo ao wrapper. Limpo o resto antigo, sem tocar no pacote.
         File(dirPacote, ".i16").takeIf { it.isDirectory }?.deleteRecursively()
-        val mapa = LinkedHashMap<String, File>(PAPEIS.size)
-        val registros = ArrayList<Map<String, Any?>>(PAPEIS.size)
-        for (papel in PAPEIS) {
+        val mapa = LinkedHashMap<String, File>(papeis(pacote).size)
+        val registros = ArrayList<Map<String, Any?>>(papeis(pacote).size)
+        for (papel in papeis(pacote)) {
             val nomeOriginal = pacote.wrapperDe(papel).nome
             val original = File(dirPacote, nomeOriginal)
             check(original.isFile) { "wrapper ausente: $nomeOriginal" }
@@ -159,7 +164,7 @@ object WhisperNpuDerivados {
 
     /** Lê o marcador como lista de registros; `null` quando ilegível. */
     internal fun lerMarcador(texto: String): List<Registro>? {
-        val registros = ArrayList<Registro>(PAPEIS.size)
+        val registros = ArrayList<Registro>(4)
         for (linha in texto.lineSequence()) {
             if (!linha.trimStart().startsWith("{")) continue
             val campos = PAR_REGISTRO.findAll(linha).associate { it.groupValues[1] to it.groupValues[2] }
@@ -186,7 +191,7 @@ object WhisperNpuDerivados {
         if (!marcador.isFile) return false
         val texto = runCatching { marcador.readText() }.getOrNull() ?: return false
         if (!texto.contains("\"modelo\": \"${pacote.modelo}\"")) return false
-        for (papel in PAPEIS) {
+        for (papel in papeis(pacote)) {
             val nomeOriginal = runCatching { pacote.wrapperDe(papel).nome }.getOrNull() ?: return false
             val original = File(dirPacote, nomeOriginal)
             if (!original.isFile) return false
@@ -229,7 +234,7 @@ object WhisperNpuDerivados {
             return "marcador i16 de outra versao (esperado '$versaoEsperada')"
         }
         val registros = lerMarcador(texto)?.associateBy { it.papel } ?: return "marcador i16 sem registros"
-        for (papel in PAPEIS) {
+        for (papel in papeis(pacote)) {
             val registro = registros[papel] ?: return "marcador i16 sem o papel $papel"
             val nomeOriginal = runCatching { pacote.wrapperDe(papel).nome }.getOrNull()
                 ?: return "pacote sem wrapper do papel $papel"
@@ -258,7 +263,7 @@ object WhisperNpuDerivados {
 
     /** Derivados do pacote, sem gerar nada (a rota usa depois de [prontos]). */
     fun mapa(dirPacote: File, pacote: PacoteQuant): Map<String, File> = buildMap {
-        for (papel in PAPEIS) {
+        for (papel in papeis(pacote)) {
             val nome = runCatching { pacote.wrapperDe(papel).nome }.getOrNull() ?: continue
             put(papel, caminho(dirPacote, nome))
         }

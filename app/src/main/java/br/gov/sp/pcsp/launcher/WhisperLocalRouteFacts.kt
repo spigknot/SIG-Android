@@ -38,14 +38,14 @@ object WhisperLocalRouteFacts {
         states[WhisperPackageKind.SILERO.id] = sileroState(context)
         states[WhisperPackageKind.QAIRT.id] = qairtState(context)
 
+        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else null
         val models = if (model != null) listOf(model) else WhisperLocalModel.entries
         for (item in models) {
             states[ggmlKey(item)] = ggmlState(context, item)
             states[ortKey(item)] = ortState(context, item)
-            states[npuKey(item)] = npuState(context, item)
+            states[npuKey(item)] = npuState(context, item, socModel)
         }
 
-        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else null
         val socManufacturer =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER else null
         return WhisperRouteFacts(
@@ -84,16 +84,18 @@ object WhisperLocalRouteFacts {
         for (item in WhisperLocalModel.entries) {
             put(ggmlKey(item), item.ggmlBytes)
             put(ortKey(item), runCatching { WhisperOrtModelCatalog.tamanhoPacoteBytes(item.ortModel) }.getOrDefault(0L))
-            put(npuKey(item), npuBytes(item))
+            put(npuKey(item), npuBytes(item, facts.socModel))
         }
         return result
     }
 
-    private fun npuBytes(model: WhisperLocalModel): Long = runCatching {
+    private fun npuBytes(model: WhisperLocalModel, socModelo: String?): Long = runCatching {
         if (model == WhisperLocalModel.V3TURBO) {
-            WhisperOrtNpuPacote.bytesParaBaixar(qairtInstalado = true, npuInstalado = false)
+            WhisperOrtNpuPacote.bytesParaBaixar(qairtInstalado = true, npuInstalado = false, socModelo = socModelo)
         } else {
-            WhisperNpuModelos.planoDeDownload(model.ortModel, qairtInstalado = true, bytesQairt = 0L).totalBytes
+            WhisperNpuModelos.planoDeDownload(
+                model.ortModel, qairtInstalado = true, bytesQairt = 0L, socModelo = socModelo,
+            ).totalBytes
         }
     }.getOrDefault(0L)
 
@@ -174,10 +176,14 @@ object WhisperLocalRouteFacts {
             }
         }.getOrDefault(WhisperPackageState.CORROMPIDO)
 
-    private fun npuState(context: Context, model: WhisperLocalModel): WhisperPackageState {
+    private fun npuState(
+        context: Context,
+        model: WhisperLocalModel,
+        socModelo: String?,
+    ): WhisperPackageState {
         if (model == WhisperLocalModel.V3TURBO) {
             return runCatching {
-                when (val check = WhisperOrtNpuPacote.conferenciaRapida(context)) {
+                when (val check = WhisperOrtNpuPacote.conferenciaRapida(context, socModelo)) {
                     is WhisperOrtNpuPacote.Conferencia.Ok -> WhisperPackageState.PRESENTE
                     is WhisperOrtNpuPacote.Conferencia.Reverificar ->
                         if (check.motivo == "marcador_ausente") {
@@ -190,10 +196,10 @@ object WhisperLocalRouteFacts {
             }.getOrDefault(WhisperPackageState.CORROMPIDO)
         }
         return runCatching {
-            val dir = WhisperNpuFloatPacotes.dirDoModelo(context, model.ortModel)
+            val dir = WhisperNpuFloatPacotes.dirDoModelo(context, model.ortModel, socModelo)
             if (dir == null || !dir.isDirectory) {
                 WhisperPackageState.AUSENTE
-            } else if (WhisperNpuFloatPacotes.prontoRapido(context, model.ortModel)) {
+            } else if (WhisperNpuFloatPacotes.prontoRapido(context, model.ortModel, socModelo)) {
                 WhisperPackageState.PRESENTE
             } else {
                 WhisperPackageState.CORROMPIDO

@@ -143,7 +143,8 @@ object WhisperOrtHtpRota {
      */
     private fun conferirPacote(ctx: Context) {
         val inicio = System.nanoTime()
-        val resultado = runCatching { WhisperOrtNpuPacote.conferenciaRapida(ctx) }.getOrNull()
+        val soc = socModelo()
+        val resultado = runCatching { WhisperOrtNpuPacote.conferenciaRapida(ctx, soc) }.getOrNull()
         conferenciaMs = (System.nanoTime() - inicio) / 1_000_000
         when (resultado) {
             is WhisperOrtNpuPacote.Conferencia.Ok -> {
@@ -157,13 +158,13 @@ object WhisperOrtHtpRota {
                 if (resultado.legado) {
                     // Marcador do formato anterior: já foi admitido este processo
                     // e a verificação completa só grava a impressão de disco.
-                    runCatching { WhisperOrtNpuPacote.verificarEmSegundoPlano(ctx) }
+                    runCatching { WhisperOrtNpuPacote.verificarEmSegundoPlano(ctx, soc) }
                 }
             }
             is WhisperOrtNpuPacote.Conferencia.Reverificar -> {
                 detalheConferencia = "reverificar:" + resultado.motivo
                 pacoteIndisponivel("verificacao:" + resultado.motivo)
-                runCatching { WhisperOrtNpuPacote.verificarEmSegundoPlano(ctx) }
+                runCatching { WhisperOrtNpuPacote.verificarEmSegundoPlano(ctx, soc) }
                     .onFailure { android.util.Log.w(TAG, "verificacao do pacote falhou: ${it.message}") }
             }
             is WhisperOrtNpuPacote.Conferencia.Recusar -> {
@@ -181,14 +182,14 @@ object WhisperOrtHtpRota {
                 // entrada fixa ("Verificar novamente" ou "Reinstalar"). Sem isso,
                 // cada abertura da tela varreria 646 MiB e readmitiria sozinha.
                 if (!resultado.motivo.startsWith("corrompido:")) {
-                    runCatching { WhisperOrtNpuPacote.verificarEmSegundoPlano(ctx) }
+                    runCatching { WhisperOrtNpuPacote.verificarEmSegundoPlano(ctx, soc) }
                         .onFailure { android.util.Log.w(TAG, "revalidacao do pacote falhou: ${it.message}") }
                 }
             }
             null -> {
                 detalheConferencia = "erro:conferencia"
                 pacoteIndisponivel("verificacao:conferencia_falhou")
-                runCatching { WhisperOrtNpuPacote.verificarEmSegundoPlano(ctx) }
+                runCatching { WhisperOrtNpuPacote.verificarEmSegundoPlano(ctx, soc) }
             }
         }
     }
@@ -206,7 +207,11 @@ object WhisperOrtHtpRota {
      * "wrapper ausente" e a transcrição caía para a CPU sem aceleração.
      */
     fun pacoteVerificado(manifesto: WhisperOrtNpuPacote.Manifesto) {
-        pacoteVerificadoEm(app?.let { WhisperOrtNpuPacote.raiz(it) }, manifesto)
+        // O turbo é o único pacote gerenciado por WhisperOrtNpuPacote; o SoC
+        // vem do próprio manifesto verificado (SM8550/73 ou SM8850/81).
+        val soc = WhisperOrtHtpAdmissao.normalizarSoc(manifesto.soc)
+            .ifBlank { WhisperOrtHtpAdmissao.normalizarSoc(socModelo()) }
+        pacoteVerificadoEm(app?.let { WhisperOrtNpuPacote.raiz(it, soc) }, manifesto)
         // R133/T02 (B1) — a verificação do caminho REAL (instalação/verificação
         // completa do pacote) congela o snapshot que a chave e a abertura usam.
         val resultado = capturarSnapshot()
@@ -231,7 +236,7 @@ object WhisperOrtHtpRota {
      */
     @VisibleForTesting
     internal fun capturarSnapshot(
-        raiz: File? = app?.let { WhisperOrtNpuPacote.raiz(it) },
+        raiz: File? = app?.let { WhisperOrtNpuPacote.raiz(it, socModelo()) },
         modelo: String? = WhisperNpuModelos.TURBO.id,
         hash: (File) -> String = { WhisperNpuSnapshot.hashComMemo(it) },
     ): WhisperNpuSnapshot.Resultado? {
@@ -356,7 +361,7 @@ object WhisperOrtHtpRota {
      * de falhas (v2 e v3 compartilhavam histórico).
      */
     fun shaDoPacoteAtivo(): String =
-        WhisperOrtNpuPacote.sha256DoPacote(versaoPacote())
+        WhisperOrtNpuPacote.sha256DoPacote(versaoPacote(), socModelo())
 
     /**
      * Identidade NPU do turbo (modelo|SoC|versão|SHA do pacote VERIFICADO).
@@ -383,7 +388,7 @@ object WhisperOrtHtpRota {
      */
     fun identidadeTurboCompleta(): String = runCatching {
         val ctx = app ?: return@runCatching identidadeTurbo()
-        val pronto = WhisperOrtNpuPacote.estado(ctx) as? WhisperOrtNpuPacote.Estado.Pronto
+        val pronto = WhisperOrtNpuPacote.estado(ctx, socModelo()) as? WhisperOrtNpuPacote.Estado.Pronto
             ?: return@runCatching identidadeTurbo()
         WhisperNpuSnapshot.identidadeTurbo(pronto.manifesto, socModelo())?.chave ?: identidadeTurbo()
     }.getOrElse { identidadeTurbo() }
@@ -396,11 +401,12 @@ object WhisperOrtHtpRota {
         val ctx = app ?: return null
         val contrato = WhisperNpuModelos.contratoDe(modelo) ?: return null
         if (contrato.id == WhisperNpuModelos.TURBO.id) return identidadeTurboCompleta()
-        val pronto = runCatching { WhisperNpuFloatPacotes.estado(ctx, contrato.id) }
+        val pronto = runCatching { WhisperNpuFloatPacotes.estado(ctx, contrato.id, socModelo = socModelo()) }
             .getOrNull() as? WhisperNpuFloatPacotes.Estado.Pronto ?: return null
+        val artefato = contrato.artefatoPara(socModelo()) ?: return null
         // R132/T02 — SHA inteiro (chave interna); a forma curta é só apresentação.
         return WhisperNpuSnapshot.IdentidadeArtefato
-            .de(contrato.id, pronto.versao, contrato.zipSha256, socModelo())?.chave
+            .de(contrato.id, pronto.versao, artefato.zipSha256, socModelo())?.chave
     }
 
     /** Alguma identidade está desligada neste processo (ou o runtime compartilhado). */
@@ -427,7 +433,7 @@ object WhisperOrtHtpRota {
             return rotaDoPedidoModelo(ctx, contrato)
         }
         val presente = runCatching {
-            WhisperOrtNpuPacote.estado(ctx) is WhisperOrtNpuPacote.Estado.Pronto
+            WhisperOrtNpuPacote.estado(ctx, socModelo()) is WhisperOrtNpuPacote.Estado.Pronto
         }.getOrDefault(false)
         val identidade = identidadeTurbo()
         val decisao = WhisperOrtHtpAdmissao.decidir(
@@ -447,15 +453,16 @@ object WhisperOrtHtpRota {
 
     /** Decisão de rota de um modelo com pacote por modelo (`tiny`/`base`/`small`). */
     private fun rotaDoPedidoModelo(ctx: Context, contrato: WhisperNpuModelos.Contrato): String {
-        val estado = runCatching { WhisperNpuFloatPacotes.estado(ctx, contrato.id) }
+        val estado = runCatching { WhisperNpuFloatPacotes.estado(ctx, contrato.id, socModelo = socModelo()) }
             .getOrElse { WhisperNpuFloatPacotes.Estado.Invalido("estado:${it.message}") }
         val pronto = estado as? WhisperNpuFloatPacotes.Estado.Pronto
         // R132/T02 — a ADMISSÃO usa o SHA inteiro. Antes esta função derivava a
         // chave com 12 dígitos, então a decisão de rota consultava um contador
         // diferente do que a abertura e o produtor gravavam.
         val identidade = pronto?.let {
+            val artefato = contrato.artefatoPara(socModelo()) ?: return@let null
             WhisperNpuSnapshot.IdentidadeArtefato
-                .de(contrato.id, it.versao, contrato.zipSha256, socModelo())?.chave
+                .de(contrato.id, it.versao, artefato.zipSha256, socModelo())?.chave
         }.orEmpty()
         // R134/T02 (B1) — congela o snapshot do menor admitido; sem ele a
         // abertura não tem de onde abrir (`abrirFloat`/`abrirSmall` recusam).
@@ -503,7 +510,7 @@ object WhisperOrtHtpRota {
         val ctx = app ?: throw Recusa("sem contexto")
         val identidade = identidadeTurboCompleta()
         val decisao = try {
-            val presente = WhisperOrtNpuPacote.estado(ctx) is WhisperOrtNpuPacote.Estado.Pronto
+            val presente = WhisperOrtNpuPacote.estado(ctx, socModelo()) is WhisperOrtNpuPacote.Estado.Pronto
             WhisperOrtHtpAdmissao.decidir(
                 socModelo = socModelo(),
                 fabricante = socFabricante(),
@@ -520,12 +527,19 @@ object WhisperOrtHtpRota {
         if (!decisao.usarHtp) throw Recusa(decisao.motivo.name + ":" + decisao.detalhe)
 
         val pacote = manifesto ?: runCatching {
-            val estado = WhisperOrtNpuPacote.estado(ctx)
+            val estado = WhisperOrtNpuPacote.estado(ctx, socModelo())
             (estado as? WhisperOrtNpuPacote.Estado.Pronto)?.manifesto
         }.getOrNull() ?: throw Recusa("pacote sem manifesto")
         val archEsperada = WhisperOrtHtpAdmissao.socDe(socModelo())?.htpArch
         if (archEsperada == null || pacote.htpArch != archEsperada) {
             throw Recusa("arch do pacote ${pacote.htpArch} != SoC ${archEsperada ?: "?"}")
+        }
+        // INT-26: a rota híbrida (encoder HTP + decoders CPU) do turbo é SÓ do
+        // SM8550; no SM8850 o turbo oferece exclusivamente HTP de ponta a ponta.
+        if (rota == WhisperOrtHtpAdmissao.ROTA_HTP_CPU &&
+            WhisperOrtHtpAdmissao.normalizarSoc(socModelo()) != WhisperOrtHtpAdmissao.SOC_SM8550
+        ) {
+            throw Recusa("rota htp-cpu nao oferecida no SoC ${WhisperOrtHtpAdmissao.normalizarSoc(socModelo())}")
         }
 
         // R134/T02 (B1) — sem snapshot não há abertura: cair para
@@ -552,7 +566,15 @@ object WhisperOrtHtpRota {
             val backend = try {
                 carregarOrt(ctx)
                 carregarQnnQairt(ctx, pacote.htpArch)
-                abrirPontaAPonta(dir, qairt, pacote.htpArch, encoder, decoder, past, threads, geracaoEsperada)
+                val logitsContrato = pacote.contrato?.optJSONObject("logits")
+                val escalaLogits = logitsContrato?.optDouble("escala", -1.0)
+                    ?.takeIf { it.isFinite() && it > 0.0 } ?: WhisperOrtHtpContrato.ESCALA_LOGIT
+                val offsetLogits = logitsContrato?.optInt("offset", WhisperOrtHtpContrato.OFFSET_LOGIT)
+                    ?: WhisperOrtHtpContrato.OFFSET_LOGIT
+                abrirPontaAPonta(
+                    dir, qairt, pacote.htpArch, encoder, decoder, past, threads, geracaoEsperada,
+                    escalaLogits, offsetLogits,
+                )
             } catch (falha: RecusaIdentidade) {
                 // R132/T02 — o diretório não é mais o verificado: recusa TIPADA,
                 // sem contar falha do HTP (o produtor replaneja para a CPU).
@@ -633,6 +655,8 @@ object WhisperOrtHtpRota {
         past: File,
         threads: Int,
         geracaoEsperada: WhisperNpuSnapshot.Geracao? = null,
+        escalaLogits: Double = WhisperOrtHtpContrato.ESCALA_LOGIT,
+        offsetLogits: Int = WhisperOrtHtpContrato.OFFSET_LOGIT,
     ): WhisperOrtBackend {
         // R132/T02 — a barreira de teste roda AQUI: entre a chave derivada e a
         // abertura dos grafos. A conferência abaixo recusa se o diretório mudou.
@@ -667,6 +691,8 @@ object WhisperOrtHtpRota {
             projetor = WhisperOrtHtpSessoesOrt.projetor(env, sessaoProjetor),
             decoder = WhisperOrtHtpSessoesOrt.decoder(env, sessaoDecoder),
             limiteHtp = limiteHtpParaTeste ?: WhisperOrtHtpContrato.POSICOES_CACHE_SELF,
+            escalaLogits = escalaLogits,
+            offsetLogits = offsetLogits,
             decodersCpu = {
                 WhisperOrtSession(encoder, decoder, past, threads).also { cpu ->
                     cpu.openDecodersOnly(
@@ -713,12 +739,12 @@ object WhisperOrtHtpRota {
         motivoIndisponivel = "falha:" + motivo
         val ctx = app ?: return
         if (runtime) {
-            runCatching { WhisperOrtNpuPacote.marcarParaReverificacao(WhisperOrtNpuPacote.raiz(ctx)) }
+            runCatching { WhisperOrtNpuPacote.marcarParaReverificacao(WhisperOrtNpuPacote.raiz(ctx, socModelo())) }
         } else {
             val modelo = chave.substringBefore('|')
             runCatching { WhisperNpuFloatPacotes.esquecer(modelo) }
             if (modelo == WhisperNpuModelos.TURBO.id) {
-                runCatching { WhisperOrtNpuPacote.marcarParaReverificacao(WhisperOrtNpuPacote.raiz(ctx)) }
+                runCatching { WhisperOrtNpuPacote.marcarParaReverificacao(WhisperOrtNpuPacote.raiz(ctx, socModelo())) }
             }
         }
         val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -818,7 +844,7 @@ object WhisperOrtHtpRota {
         WhisperNpuSnapshot.IdentidadeArtefato.de(
             WhisperNpuModelos.TURBO.id,
             versao,
-            WhisperOrtNpuPacote.sha256DoPacote(versao),
+            WhisperOrtNpuPacote.sha256DoPacote(versao, socModelo()),
             socModelo(),
         )?.chave
 
@@ -826,7 +852,7 @@ object WhisperOrtHtpRota {
     @VisibleForTesting
     internal var migrarContadorParaTeste: Boolean = true
 
-    private fun socModelo(): String? =
+    internal fun socModelo(): String? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else null
 
     private fun socFabricante(): String? =
@@ -877,14 +903,14 @@ object WhisperOrtHtpRota {
     /** Pacote float do modelo pronto neste processo? (`false` sem contexto). */
     internal fun temPacoteFloat(modelo: String?): Boolean {
         val ctx = app ?: return false
-        return WhisperNpuFloatPacotes.estado(ctx, modelo) is WhisperNpuFloatPacotes.Estado.Pronto
+        return WhisperNpuFloatPacotes.estado(ctx, modelo, socModelo = socModelo()) is WhisperNpuFloatPacotes.Estado.Pronto
     }
 
     /** Consulta usada pelos ensaios da rota já inicializada, não pelo seletor. */
     @VisibleForTesting
     internal fun temPacoteFloatRapido(modelo: String?): Boolean {
         val ctx = app ?: return false
-        return WhisperNpuFloatPacotes.prontoRapido(ctx, modelo)
+        return WhisperNpuFloatPacotes.prontoRapido(ctx, modelo, socModelo())
     }
 
     /**
@@ -912,6 +938,9 @@ object WhisperOrtHtpRota {
         val ctx = app ?: throw Recusa("sem contexto")
         val contrato = WhisperNpuFloatPacotes.contratoFloat(modelo)
             ?: throw Recusa("modelo sem contrato float: ${modelo.orEmpty()}")
+        val soc = socModelo()
+        val artefato = contrato.artefatoPara(soc)
+            ?: throw Recusa("SoC ${WhisperOrtHtpAdmissao.normalizarSoc(soc).ifEmpty { "?" }} sem artefato float")
         // R134/T02 (B1) — a abertura usa o SNAPSHOT da admissão, nunca o
         // diretório ativo: divergência vira replanejamento, sem contar falha.
         val efetivo = snapshot ?: snapshotsMenores[contrato.id]
@@ -921,15 +950,16 @@ object WhisperOrtHtpRota {
                 "snapshot:geracao:${efetivo.dir.name}:${efetivo.geracao.assinatura.take(12)}",
             )
         }
-        val pronto = WhisperNpuFloatPacotes.estado(ctx, contrato.id) as? WhisperNpuFloatPacotes.Estado.Pronto
-            ?: throw Recusa("pacote float indisponivel: ${WhisperNpuFloatPacotes.estado(ctx, contrato.id)}")
+        val pronto = WhisperNpuFloatPacotes.estado(ctx, contrato.id, socModelo = soc)
+            as? WhisperNpuFloatPacotes.Estado.Pronto
+            ?: throw Recusa("pacote float indisponivel: ${WhisperNpuFloatPacotes.estado(ctx, contrato.id, socModelo = soc)}")
             // R132/T02 — SHA inteiro também na ABERTURA por modelo: a chave do
             // lease, do cache e do contador é a mesma da admissão e do produtor.
             val identidade = WhisperNpuSnapshot.IdentidadeArtefato
-                .de(contrato.id, pronto.versao, contrato.zipSha256, socModelo())?.chave
+                .de(contrato.id, pronto.versao, artefato.zipSha256, soc)?.chave
             ?: throw Recusa("identidade NPU incompleta: ${contrato.id}")
         if (desligadoNoProcesso(identidade)) throw Recusa("identidade desligada neste processo: $identidade")
-        val arch = WhisperOrtHtpAdmissao.socDe(socModelo())?.htpArch
+        val arch = WhisperOrtHtpAdmissao.socDe(soc)?.htpArch
             ?: throw Recusa("SoC sem arch HTP")
         try {
             carregarOrt(ctx)
@@ -942,8 +972,8 @@ object WhisperOrtHtpRota {
             throw Recusa("runtime: ${falha.message ?: falha.javaClass.simpleName}")
         }
         val dir = efetivo.dir
-        val wrapperEncoder = File(dir, requireNotNull(contrato.arquivo("encoder", "onnx")).nome)
-        val wrapperDecoder = File(dir, requireNotNull(contrato.arquivo("decoder", "onnx")).nome)
+        val wrapperEncoder = File(dir, requireNotNull(artefato.arquivo("encoder", "onnx")).nome)
+        val wrapperDecoder = File(dir, requireNotNull(artefato.arquivo("decoder", "onnx")).nome)
         val backend = try {
             WhisperOrtHtpFloatBackend(
                 pacote = pronto.pacote,
@@ -985,6 +1015,9 @@ object WhisperOrtHtpRota {
         val contrato = WhisperNpuModelos.contratoDe(modelo)
             ?: throw Recusa("modelo sem contrato: ${modelo.orEmpty()}")
         if (contrato.id == WhisperNpuModelos.TURBO.id) throw Recusa("abrirSmall nao atende o turbo")
+        val soc = socModelo()
+        val artefato = contrato.artefatoPara(soc)
+            ?: throw Recusa("SoC ${WhisperOrtHtpAdmissao.normalizarSoc(soc).ifEmpty { "?" }} sem artefato W8A16")
         // R134/T02 (B1) — a abertura usa o SNAPSHOT da admissão, nunca o
         // diretório ativo: divergência vira replanejamento, sem contar falha.
         val efetivo = snapshot ?: snapshotsMenores[contrato.id]
@@ -994,17 +1027,18 @@ object WhisperOrtHtpRota {
                 "snapshot:geracao:${efetivo.dir.name}:${efetivo.geracao.assinatura.take(12)}",
             )
         }
-        val pronto = WhisperNpuFloatPacotes.estado(ctx, contrato.id) as? WhisperNpuFloatPacotes.Estado.Pronto
-            ?: throw Recusa("pacote ${contrato.id} indisponivel: ${WhisperNpuFloatPacotes.estado(ctx, contrato.id)}")
+        val pronto = WhisperNpuFloatPacotes.estado(ctx, contrato.id, socModelo = soc)
+            as? WhisperNpuFloatPacotes.Estado.Pronto
+            ?: throw Recusa("pacote ${contrato.id} indisponivel: ${WhisperNpuFloatPacotes.estado(ctx, contrato.id, socModelo = soc)}")
         val quant = pronto.quant
             ?: throw Recusa("pacote de ${contrato.id} nao e W8A16")
             // R132/T02 — SHA inteiro também na ABERTURA por modelo: a chave do
             // lease, do cache e do contador é a mesma da admissão e do produtor.
             val identidade = WhisperNpuSnapshot.IdentidadeArtefato
-                .de(contrato.id, pronto.versao, contrato.zipSha256, socModelo())?.chave
+                .de(contrato.id, pronto.versao, artefato.zipSha256, soc)?.chave
             ?: throw Recusa("identidade NPU incompleta: ${contrato.id}")
         if (desligadoNoProcesso(identidade)) throw Recusa("identidade desligada neste processo: $identidade")
-        val arch = WhisperOrtHtpAdmissao.socDe(socModelo())?.htpArch
+        val arch = WhisperOrtHtpAdmissao.socDe(soc)?.htpArch
             ?: throw Recusa("SoC sem arch HTP")
         try {
             carregarOrt(ctx)
@@ -1032,10 +1066,15 @@ object WhisperOrtHtpRota {
             throw Recusa("derivados i16: ${falha.message ?: falha.javaClass.simpleName}")
         }
         val backend = try {
+            val wrapperProjetor = if (artefato.cruzadasNoEncoder) {
+                null
+            } else {
+                requireNotNull(derivados["projetor"])
+            }
             WhisperOrtHtpSmallBackend(
                 pacote = quant,
                 wrapperEncoder = requireNotNull(derivados["encoder"]),
-                wrapperProjetor = requireNotNull(derivados["projetor"]),
+                wrapperProjetor = wrapperProjetor,
                 wrapperDecoder = requireNotNull(derivados["decoder"]),
                 dirQairt = QairtDependencyManager.packageDir(ctx),
                 arco = arch,
@@ -1050,6 +1089,7 @@ object WhisperOrtHtpRota {
         android.util.Log.i(
             TAG,
             "rota=htp-w8a16 modelo=${contrato.id} versao=${pronto.versao} mel=${quant.melBins} " +
+                "variante=${artefato.variante} cruzadasNoEncoder=${artefato.cruzadasNoEncoder} " +
                 "identidade=$identidade threads=$threads snapshot=ok",
         )
         return backend

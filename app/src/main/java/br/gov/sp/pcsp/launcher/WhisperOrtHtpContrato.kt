@@ -86,10 +86,18 @@ object WhisperOrtHtpContrato {
     fun codigoEm(bytes: ByteArray, i: Int): Int =
         (bytes[2 * i].toInt() and 0xFF) or ((bytes[2 * i + 1].toInt() and 0xFF) shl 8)
 
-    /** bytes little-endian dos logits uint16 → float. */
-    fun logitsParaFloat(bytes: ByteArray): FloatArray {
+    /**
+     * bytes little-endian dos logits uint16 → float. [escala] e [offset] vêm do
+     * contrato do manifesto verificado (no SM8850 o v81 difere do pino v73 em
+     * ~6e-9 relativo); os defaults são o pino do SM8550.
+     */
+    fun logitsParaFloat(
+        bytes: ByteArray,
+        escala: Double = ESCALA_LOGIT,
+        offset: Int = OFFSET_LOGIT,
+    ): FloatArray {
         require(bytes.size % 2 == 0) { "logits com tamanho ímpar: ${bytes.size}" }
-        return FloatArray(bytes.size / 2) { i -> codigoParaLogit(codigoEm(bytes, i)) }
+        return FloatArray(bytes.size / 2) { i -> ((codigoEm(bytes, i) - offset) * escala).toFloat() }
     }
 
     /** Máscara zerada: todas as posições valem −100,0. */

@@ -39,11 +39,18 @@ import java.nio.ByteOrder
  * posições o backend lança [WhisperOrtCapacidadeExcedida] — uma falha de
  * CAPACIDADE, não de HTP. O produtor usa isso para refazer o pedido na CPU com
  * recibo próprio, sem desligar a NPU dos outros modelos (defeito da R129).
+ *
+ * **INT-26 — variante de dois grafos (SM8850):** `pacote.cruzadasNoEncoder`
+ * quando o encoder W8A16 devolve as 24 K/V cruzadas (`k/v_cache_cross_i`) e o
+ * decoder as consome direto; não há sessão de projetor. As escalas/offsets
+ * continuam vindo dos tensores do manifesto (`WhisperNpuQuant`). A variante de
+ * três grafos do SM8550 continua pelo caminho de sempre (encoder → projetor →
+ * decoder).
  */
 class WhisperOrtHtpSmallBackend(
     private val pacote: PacoteQuant,
     private val wrapperEncoder: File,
-    private val wrapperProjetor: File,
+    private val wrapperProjetor: File?,
     private val wrapperDecoder: File,
     private val dirQairt: File,
     private val arco: String,
@@ -83,7 +90,9 @@ class WhisperOrtHtpSmallBackend(
         }
     }
     private val sessaoProjetor: OrtSession by lazy {
-        WhisperOrtHtpSessoesOrt.abrir(env, wrapperProjetor, dirQairt, arco).also {
+        val arquivo = wrapperProjetor
+            ?: throw WhisperOrtHtpFalha("small: variante de dois grafos nao tem projetor")
+        WhisperOrtHtpSessoesOrt.abrir(env, arquivo, dirQairt, arco).also {
             nomeEntradaProjetor = it.inputNames.firstOrNull()
             projetorAberta = true
         }
@@ -119,6 +128,8 @@ class WhisperOrtHtpSmallBackend(
 
     private var resultadoAnterior: OrtSession.Result? = null
     private var codigos: ByteArray? = null
+    /** Saídas do encoder por nome na variante de dois grafos (24 K/V cruzadas). */
+    private val cruzadasDoEncoder = LinkedHashMap<String, ByteArray>()
     private var hiddenJanela: FloatArray? = null
     private var posicao = 0
     private val tokensGerados = ArrayList<Int>(256)
@@ -182,11 +193,12 @@ class WhisperOrtHtpSmallBackend(
         val buffer = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.LITTLE_ENDIAN)
         buffer.put(bytes)
         buffer.rewind()
-        val saida = try {
+        val saidas: Map<String, ByteArray> = try {
             criarTensor(nome, buffer, forma, tipo).use { tensor ->
                 sessao.run(mapOf(nome to tensor)).use { resultado ->
-                    val t = resultado.get(0) as OnnxTensor
-                    bytesDe(t)
+                    val mapa = LinkedHashMap<String, ByteArray>()
+                    for (saida in resultado) mapa[saida.key] = bytesDe(saida.value as OnnxTensor)
+                    mapa
                 }
             }
         } catch (falha: Throwable) {
@@ -194,6 +206,26 @@ class WhisperOrtHtpSmallBackend(
                 "small: encoder: ${falha.javaClass.simpleName}: ${falha.message}", falha,
             )
         }
+        encodes += 1
+        nsEncoder += relogio() - inicio
+        if (pacote.cruzadasNoEncoder) {
+            // Variante de dois grafos (SM8850): o encoder É o projetor — devolve
+            // as 24 K/V cruzadas por nome, que vão direto ao decoder.
+            val esperadas = pacote.cruzadas.map { it.second.nome }.toSet()
+            if (saidas.keys != esperadas) {
+                throw WhisperOrtHtpFalha(
+                    "small: encoder devolveu ${saidas.size} saidas, esperadas ${esperadas.size} K/V cruzadas",
+                )
+            }
+            cruzadasDoEncoder.clear()
+            cruzadasDoEncoder.putAll(saidas)
+            codigos = null
+            hiddenJanela = null
+            return FloatArray(0)
+        }
+        val scriptHidden = pacote.encoder.saidas[0].nome
+        val saida = saidas[scriptHidden]
+            ?: throw WhisperOrtHtpFalha("small: encoder nao devolveu $scriptHidden")
         codigos = saida
         val hidden = try {
             WhisperNpuQuant.desquantizar(pacote.encoder.saidas[0], saida)
@@ -201,8 +233,6 @@ class WhisperOrtHtpSmallBackend(
             throw WhisperOrtHtpFalha("small: saida do encoder: ${falha.message}", falha)
         }
         hiddenJanela = hidden
-        encodes += 1
-        nsEncoder += relogio() - inicio
         return hidden
     }
 
@@ -231,35 +261,56 @@ class WhisperOrtHtpSmallBackend(
         return rodarPasso(token, prompt = false)
     }
 
-    /** Abre a janela: projetor, K/V cruzadas, caches zerados e máscara. */
+    /**
+     * Abre a janela: K/V cruzadas (do projetor no SM8550; direto do encoder na
+     * variante de dois grafos do SM8850), caches zerados e máscara.
+     */
     private fun prepararJanela() {
         sessaoDecoder
         resultadoAnterior?.let { runCatching { it.close() } }
         resultadoAnterior = null
         usarPingB = false
 
-        val crus = codigos
-        val saidaEnc = pacote.encoder.saidas[0]
-        val entradaProj = pacote.projetor.entradas[0]
-        val bytes = if (crus != null && WhisperNpuQuant.mesmoEncoding(saidaEnc, entradaProj)) {
-            crus
+        val cruzadas: Map<String, ByteArray>
+        val origemDaCruzada: (String) -> NpuTensor
+        if (pacote.cruzadasNoEncoder) {
+            cruzadas = cruzadasDoEncoder
+            origemDaCruzada = { nome ->
+                pacote.encoder.saida(nome)
+                    ?: throw WhisperOrtHtpFalha("small: encoder sem a cruzada $nome")
+            }
         } else {
-            // Encoding diferente: requantiza o hidden do encoder (a R127 mediu
-            // que copiar bytes crus aqui é numericamente errado no tiny/base).
-            val hidden = hiddenJanela
-                ?: throw WhisperOrtHtpFalha("small: projetor sem hidden do encoder")
-            WhisperNpuQuant.quantizarSePossivel(hidden, entradaProj)
+            val crus = codigos
+            val saidaEnc = pacote.encoder.saidas[0]
+            val proj = pacote.projetor
+                ?: throw WhisperOrtHtpFalha("small: pacote de tres grafos sem projetor")
+            val entradaProj = proj.entradas[0]
+            val bytes = if (crus != null && WhisperNpuQuant.mesmoEncoding(saidaEnc, entradaProj)) {
+                crus
+            } else {
+                // Encoding diferente: requantiza o hidden do encoder.
+                val hidden = hiddenJanela
+                    ?: throw WhisperOrtHtpFalha("small: projetor sem hidden do encoder")
+                WhisperNpuQuant.quantizarSePossivel(hidden, entradaProj)
+            }
+            val inicio = relogio()
+            val doProjetor = try {
+                rodarProjetor(bytes)
+            } catch (falha: Throwable) {
+                throw WhisperOrtHtpFalha("small: projetor: ${falha.javaClass.simpleName}: ${falha.message}", falha)
+            }
+            projecoes += 1
+            nsProjetor += relogio() - inicio
+            cruzadas = doProjetor
+            origemDaCruzada = { nome ->
+                proj.saida(nome) ?: throw WhisperOrtHtpFalha("small: projetor sem $nome")
+            }
         }
-        val inicio = relogio()
-        val cruzadas = try {
-            rodarProjetor(bytes)
-        } catch (falha: Throwable) {
-            throw WhisperOrtHtpFalha("small: projetor: ${falha.javaClass.simpleName}: ${falha.message}", falha)
-        }
-        projecoes += 1
-        nsProjetor += relogio() - inicio
         if (cruzadas.size != pacote.projecoesCruzadas) {
-            throw WhisperOrtHtpFalha("small: projetor devolveu ${cruzadas.size} tensores")
+            throw WhisperOrtHtpFalha(
+                "small: ${if (pacote.cruzadasNoEncoder) "encoder" else "projetor"} " +
+                    "devolveu ${cruzadas.size} tensores (esperado ${pacote.projecoesCruzadas})",
+            )
         }
         val inicioCruzadas = relogio()
         for ((nome, valor) in cruzadas) {
@@ -267,9 +318,8 @@ class WhisperOrtHtpSmallBackend(
                 ?: throw WhisperOrtHtpFalha("small: decoder nao tem entrada $nome")
             val metaEntrada = pacote.decoder.entrada(nome)
                 ?: throw WhisperOrtHtpFalha("small: manifesto sem $nome")
-            val metaProjetor = pacote.projetor.saida(nome)
-                ?: throw WhisperOrtHtpFalha("small: projetor sem $nome")
-            if (WhisperNpuQuant.mesmoEncoding(metaProjetor, metaEntrada)) {
+            val metaOrigem = origemDaCruzada(nome)
+            if (WhisperNpuQuant.mesmoEncoding(metaOrigem, metaEntrada)) {
                 if (valor.size != entrada.capacidade) {
                     throw WhisperOrtHtpFalha("small: $nome com ${valor.size} B != ${entrada.capacidade} B")
                 }
@@ -277,7 +327,7 @@ class WhisperOrtHtpSmallBackend(
                 entrada.buffer.put(valor)
                 entrada.buffer.rewind()
             } else {
-                requantizar(valor, metaProjetor, metaEntrada, entrada.buffer)
+                requantizar(valor, metaOrigem, metaEntrada, entrada.buffer)
                 cruzadasRequantizadas += 1
             }
         }
@@ -296,8 +346,10 @@ class WhisperOrtHtpSmallBackend(
             val forma = formaDoTensor(sessao, nome)
             entradas[nome] = alocar(nome, meta, tipo, forma)
         }
-        // Toca o projetor ANTES de usar o nome da entrada dele (lição da R113).
-        sessaoProjetor
+        if (!pacote.cruzadasNoEncoder) {
+            // Toca o projetor ANTES de usar o nome da entrada dele (lição da R113).
+            sessaoProjetor
+        }
         cachesSelf.clear()
         for (saida in sessao.outputNames) {
             if (!saida.endsWith("_out")) continue
@@ -344,17 +396,22 @@ class WhisperOrtHtpSmallBackend(
                 Entrada(e.nome, buffer, e.forma, e.tipo, e.bytesPorElemento),
             )
         }
-        if (sessaoProjetor.outputNames.size != pacote.projecoesCruzadas) {
-            throw WhisperOrtHtpFalha("small: projetor com ${sessaoProjetor.outputNames.size} saidas")
-        }
-        for (saida in sessaoProjetor.outputNames) {
-            if (saida !in entradas) throw WhisperOrtHtpFalha("small: projetor devolve $saida, que o decoder nao consome")
+        if (!pacote.cruzadasNoEncoder) {
+            val proj = sessaoProjetor
+            if (proj.outputNames.size != pacote.projecoesCruzadas) {
+                throw WhisperOrtHtpFalha("small: projetor com ${proj.outputNames.size} saidas")
+            }
+            for (saida in proj.outputNames) {
+                if (saida !in entradas) {
+                    throw WhisperOrtHtpFalha("small: projetor devolve $saida, que o decoder nao consome")
+                }
+            }
         }
     }
 
     private fun rodarProjetor(bytes: ByteArray): Map<String, ByteArray> {
         val nome = nomeEntradaProjetor ?: error("projetor sem entrada")
-        val meta = pacote.projetor.entradas[0]
+        val meta = (pacote.projetor ?: throw WhisperOrtHtpFalha("small: pacote sem projetor")).entradas[0]
         val tipo = tipoDoTensor(meta, tipoOnnx(sessaoProjetor, nome))
         val forma = formaDoTensor(sessaoProjetor, nome)
         val buffer = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.LITTLE_ENDIAN)

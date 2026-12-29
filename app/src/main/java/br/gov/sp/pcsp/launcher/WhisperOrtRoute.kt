@@ -589,7 +589,25 @@ object WhisperOrtRoute {
         if (hardware == WhisperSelectors.Hardware.CPU) return WhisperOrtHtpAdmissao.ROTA_CPU
         if (modelo == WhisperOrtModelCatalog.MODEL) {
             val admitida = WhisperOrtHtpRota.rotaDoPedido()
-            return if (WhisperOrtHtpAdmissao.isHtp(admitida)) hardware?.route ?: admitida else admitida
+            if (!WhisperOrtHtpAdmissao.isHtp(admitida)) return admitida
+            val pedida = hardware?.route ?: admitida
+            // INT-26 — o híbrido NPU→CPU do turbo só existe no SM8550. No
+            // SM8850 é escolha inválida: recusa com log e CPU, como nos menores;
+            // nunca troca NPU por CPU em silêncio nem grava preferência.
+            if (pedida == WhisperOrtHtpAdmissao.ROTA_HTP_CPU) {
+                val soc = WhisperOrtHtpRota.socModelo()
+                if (WhisperNpuModelos.Rota.NPU_CPU !in
+                    WhisperNpuModelos.rotasDoModelo(WhisperNpuModelos.TURBO.id, soc)
+                ) {
+                    android.util.Log.i(
+                        TAG,
+                        "rota de $modelo recusada: NPU->CPU nao existe no SoC " +
+                            "${WhisperOrtHtpAdmissao.normalizarSoc(soc).ifEmpty { "?" }}",
+                    )
+                    return WhisperOrtHtpAdmissao.ROTA_CPU
+                }
+            }
+            return pedida
         }
         val contrato = WhisperNpuModelos.contratoDe(modelo)
         if (contrato != null && contrato.id != WhisperNpuModelos.TURBO.id) {

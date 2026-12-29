@@ -3,9 +3,9 @@ package br.gov.sp.pcsp.launcher
 /**
  * R100 §2.2 — ADMISSÃO da rota HTP do PRODUTO, em regra PURA.
  *
- * A tabela de SoC é a decisão de produto desta rodada: **SM8550 liga** a rota
- * HTP com o contexto e as libs V73; **SM8850 está na tabela e desligado** até a
- * aprovação da M4; qualquer outro SoC usa CPU. A leitura de
+ * A tabela de SoC é a decisão de produto: **SM8550 (HTP v73)** e **SM8850
+ * (HTP v81)** ligam a rota HTP com o pacote do próprio SoC; qualquer outro SoC
+ * usa CPU. A leitura de
  * `Build.SOC_MANUFACTURER`/`Build.SOC_MODEL` acontece no chamador Android — aqui
  * só entram os valores, para o teste JVM poder provar cada ramo.
  *
@@ -15,10 +15,10 @@ package br.gov.sp.pcsp.launcher
  */
 object WhisperOrtHtpAdmissao {
 
-    /** SoC admitido nesta rodada (OnePlus 11 / PJA110). */
+    /** SoC SM8550 (OnePlus 11 / PJA110), HTP v73. */
     const val SOC_SM8550 = "SM8550"
 
-    /** SoC presente na tabela, **desligado** até a M4 (R99). */
+    /** SoC SM8850 (OnePlus 15 / CPH2747), HTP v81 (INT-26). */
     const val SOC_SM8850 = "SM8850"
 
     const val FABRICANTE_QTI = "QTI"
@@ -31,13 +31,13 @@ object WhisperOrtHtpAdmissao {
     data class Soc(val modelo: String, val htpArch: String, val habilitado: Boolean)
 
     /**
-     * Tabela de SoC desta versão. SM8850 fica com `habilitado = false`: a
-     * cobertura só entra depois da M4, e a entrada existir aqui evita que o
-     * aparelho caia em "SoC desconhecido" (o motivo reportado é `SOC_DESLIGADO`).
+     * Tabela de SoC desta versão. INT-26 liga o SM8850 (HTP v81) com os pacotes
+     * próprios do SoC; o SM8550 (v73) continua exatamente como estava. A
+     * arquitetura vem daqui — nunca de [QairtDependencyManager.htpArchitecture].
      */
     private val TABELA = listOf(
         Soc(SOC_SM8550, htpArch = "73", habilitado = true),
-        Soc(SOC_SM8850, htpArch = "81", habilitado = false),
+        Soc(SOC_SM8850, htpArch = "81", habilitado = true),
     )
 
     /** Motivo tipado — vai para log/resumo, nunca texto de usuário. */
@@ -120,8 +120,9 @@ object WhisperOrtHtpAdmissao {
         identidade: String,
         falhasParaDesligar: Int = FALHAS_PARA_DESLIGAR,
     ): MemoriaFalhas {
-        val partes = identidade.split('|')
-        if (partes.size != 4) return MemoriaFalhas(0, identidade)
+        // Identidade com variante (INT-26): modelo|soc|vversao|variante|sha64.
+        // A forma histórica de 4 campos (sem variante) continua legível.
+        val alvo = partesDaIdentidade(identidade) ?: return MemoriaFalhas(0, identidade)
         // A chave atual é AUTORITATIVA quando existe, inclusive quando vale zero:
         // um contador zerado por sucesso não pode "ressuscitar" de uma chave
         // abreviada antiga da mesma identidade.
@@ -129,22 +130,41 @@ object WhisperOrtHtpAdmissao {
             val contagem = valores.getValue(identidade).coerceAtMost(falhasParaDesligar)
             return MemoriaFalhas(contagem, identidade)
         }
-        val (modelo, soc, versao, sha) = partes
-        if (sha.length != 64) return MemoriaFalhas(0, identidade)
+        if (alvo.sha.length != 64) return MemoriaFalhas(0, identidade)
         var migrada = 0
         for ((chave, contagem) in valores) {
-            val p = chave.split('|')
-            if (p.size != 4) continue
-            if (p[0] != modelo || p[1] != soc || p[2] != versao) continue
+            val p = partesDaIdentidade(chave) ?: continue
+            if (p.modelo != alvo.modelo || p.soc != alvo.soc || p.versao != alvo.versao) continue
+            // Variante diferente nunca migra (a v1 de 3 grafos não é a 2G); a
+            // chave histórica sem variante da MESMA identidade pode migrar.
+            if (p.variante.isNotEmpty() && p.variante != alvo.variante) continue
             // R133/T02 (N2) — a forma abreviada LEGADA tem EXATAMENTE 12 dígitos
             // (era `take(12)` na R130). Antes um prefixo de 1 caractere casava
             // (`sha.startsWith("a")`) e uma chave estranha migrava para a
             // identidade de qualquer pacote que começasse com aquela letra.
-            if (p[3].length != 12) continue
-            if (!sha.startsWith(p[3].lowercase())) continue
+            if (p.sha.length != 12) continue
+            if (!alvo.sha.startsWith(p.sha.lowercase())) continue
             if (contagem > migrada) migrada = contagem
         }
         return MemoriaFalhas(migrada.coerceAtMost(falhasParaDesligar), identidade)
+    }
+
+    /** Partes de uma identidade de artefato (4 campos históricos ou 5 com variante). */
+    private data class PartesIdentidade(
+        val modelo: String,
+        val soc: String,
+        val versao: String,
+        val variante: String,
+        val sha: String,
+    )
+
+    private fun partesDaIdentidade(identidade: String): PartesIdentidade? {
+        val p = identidade.split('|')
+        return when (p.size) {
+            4 -> PartesIdentidade(p[0], p[1], p[2], "", p[3])
+            5 -> PartesIdentidade(p[0], p[1], p[2], p[3], p[4])
+            else -> null
+        }
     }
 
 
@@ -194,8 +214,8 @@ object WhisperOrtHtpAdmissao {
         val versao = solta.versao.trim()
         if (solta.falhas <= 0 || versao.isBlank()) return null
         val alvo = identidadeDaVersao(versao) ?: return null
-        val partes = alvo.split('|')
-        if (partes.size != 4 || partes[3].length != 64) return null
+        val partes = partesDaIdentidade(alvo)
+        if (partes == null || partes.sha.length != 64) return null
         if (valores.containsKey(alvo)) {
             return MemoriaFalhas(valores.getValue(alvo).coerceAtMost(falhasParaDesligar), alvo)
         }

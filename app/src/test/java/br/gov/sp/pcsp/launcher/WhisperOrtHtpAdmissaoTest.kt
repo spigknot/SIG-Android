@@ -8,7 +8,7 @@ import org.junit.Test
 /**
  * R100 §5.1 — admissão da rota HTP por SoC, sem aparelho.
  *
- * Cobre o que a ordem exige: SM8550 admitido, SM8850 presente e DESLIGADO,
+ * Cobre o que a ordem exige: SM8550 admitido (v73) e SM8850 admitido (v81),
  * qualquer outro em CPU, fabricante diferente, pacote ausente/não verificado,
  * desligamento no processo e as três falhas consecutivas entre processos.
  */
@@ -49,13 +49,14 @@ class WhisperOrtHtpAdmissaoTest {
     }
 
     @Test
-    fun `SM8850 esta na tabela e desligado ate a M4`() {
+    fun `SM8850 esta na tabela e admitido com HTP v81`() {
         val d = decidir(soc = "SM8850")
-        assertFalse(d.usarHtp)
-        assertEquals(WhisperOrtHtpAdmissao.Motivo.SOC_DESLIGADO, d.motivo)
-        // A entrada existe (não é "desconhecido") e já tem arch, mas não liga.
+        // INT-26 — o SM8850 deixou de ficar desligado: o HTP v81 é ligado
+        // (pacote próprio do SoC) e a arquitetura vem da tabela.
+        assertTrue(d.usarHtp)
+        assertEquals(WhisperOrtHtpAdmissao.Motivo.ADMITIDO, d.motivo)
         assertEquals("81", WhisperOrtHtpAdmissao.socDe("SM8850")?.htpArch)
-        assertFalse(WhisperOrtHtpAdmissao.socDe("SM8850")!!.habilitado)
+        assertTrue(WhisperOrtHtpAdmissao.socDe("SM8850")!!.habilitado)
     }
 
     @Test

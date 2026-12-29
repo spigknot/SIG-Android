@@ -212,14 +212,22 @@ class WhisperLocalRoutesTest {
     }
 
     @Test
-    fun incompativelPorSocDesligadoDesconhecidoOuSdkAntigo() {
+    fun incompativelPorSocDesconhecidoOuSdkAntigoEHybridoRecusadoNoSm8850() {
         val all = allPresentFor(WhisperLocalModel.V3TURBO, PreviewBlockRoute.ORT_NPU)
         val sm8850 = WhisperLocalRoutes.decide(
             WhisperLocalModel.V3TURBO, PreviewBlockRoute.ORT_NPU,
             facts(all, soc = "SM8850", mfr = "QTI"),
         )
-        assertEquals(WhisperRouteStatus.INCOMPATIVEL, sm8850.status)
-        assertTrue(sm8850.reason.contains("desligado"))
+        // INT-26 — SM8850 deixou de ser "desligado": o pacote próprio (v81)
+        // torna a rota NPU pronta quando todos os pacotes estão presentes.
+        assertEquals(WhisperRouteStatus.PRONTA, sm8850.status)
+        // A rota híbrida NPU→CPU do turbo NÃO entra no SM8850.
+        val hibrido = WhisperLocalRoutes.decide(
+            WhisperLocalModel.V3TURBO, PreviewBlockRoute.ORT_HYBRID,
+            facts(all, soc = "SM8850", mfr = "QTI"),
+        )
+        assertEquals(WhisperRouteStatus.INCOMPATIVEL, hibrido.status)
+        assertTrue(hibrido.reason.contains("híbrida"))
         val desconhecido = WhisperLocalRoutes.decide(
             WhisperLocalModel.V3TURBO, PreviewBlockRoute.ORT_NPU,
             facts(all, soc = "XYZ999", mfr = "QTI"),

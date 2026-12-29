@@ -108,13 +108,76 @@ object WhisperOrtNpuPacote {
         "ec25399a3c4ea2911b5142399cee792dc3e6cb5a86a6c1140930b8983bda5a2c"
 
     /**
+     * INT-26 — contrato do pacote turbo por **SoC**. O SM8550 continua com os
+     * mesmos pinos (v3/v2, 73); o SM8850 tem pacote próprio (v3, 81) com bytes,
+     * SHA e URL próprios, e **não** oferece a versão anterior nem a rota híbrida.
+     */
+    data class EspecSoc(
+        val soc: String,
+        val htpArch: String,
+        val versao: String,
+        val versaoAnterior: String?,
+        val urlPacote: String,
+        val nomeZip: String,
+        val sha256Zip: String,
+        val bytesZip: Long,
+        val bytesConteudo: Long,
+        val nomeZipAnterior: String? = null,
+        val sha256ZipAnterior: String? = null,
+        val bytesZipAnterior: Long = 0L,
+        val bytesConteudoAnterior: Long = 0L,
+    )
+
+    private val ESPEC_SM8550 = EspecSoc(
+        soc = WhisperOrtHtpAdmissao.SOC_SM8550,
+        htpArch = HTP_ARCH,
+        versao = VERSAO,
+        versaoAnterior = VERSAO_ANTERIOR,
+        urlPacote = URL_PACOTE,
+        nomeZip = "sig-whisper-w8a16-sm8550-v$VERSAO.zip",
+        sha256Zip = SHA256_ZIP,
+        bytesZip = BYTES_ZIP,
+        bytesConteudo = BYTES_CONTEUDO,
+        nomeZipAnterior = NOME_ZIP_ANTERIOR,
+        sha256ZipAnterior = SHA256_ZIP_ANTERIOR,
+        bytesZipAnterior = BYTES_ZIP_ANTERIOR,
+        bytesConteudoAnterior = BYTES_CONTEUDO_ANTERIOR,
+    )
+
+    private val ESPEC_SM8850 = EspecSoc(
+        soc = WhisperOrtHtpAdmissao.SOC_SM8850,
+        htpArch = "81",
+        versao = "3",
+        versaoAnterior = null,
+        urlPacote = "https://pub-6476622beda24c82875cb84f11f660ea.r2.dev/" +
+            "packages/npu-w8a16/sm8850/3/sig-whisper-w8a16-sm8850-v3.zip",
+        nomeZip = "sig-whisper-w8a16-sm8850-v3.zip",
+        sha256Zip = "03ead8389493faf783f17bc9f7ca44450feca821b8696aa34f00e677ed26710c",
+        bytesZip = 988_968_715L,
+        bytesConteudo = 988_956_292L,
+    )
+
+    /** Especificação do turbo para o SoC (null quando o SoC não tem pacote turbo). */
+    fun especDoSoc(socModelo: String?): EspecSoc? = when (WhisperOrtHtpAdmissao.normalizarSoc(socModelo)) {
+        WhisperOrtHtpAdmissao.SOC_SM8550 -> ESPEC_SM8550
+        WhisperOrtHtpAdmissao.SOC_SM8850 -> ESPEC_SM8850
+        else -> null
+    }
+
+    /**
      * SHA-256 do ZIP da versão [versao] — v2 e v3 têm pinos DISTINTOS.
      *
      * Versão fora dos dois pinos cai no v3 somente porque [estado] já recusou
      * qualquer outra; a chave de identidade nunca é montada com SHA emprestado.
      */
-    fun sha256DoPacote(versao: String): String =
-        if (versao == VERSAO_ANTERIOR) SHA256_ZIP_ANTERIOR else SHA256_ZIP
+    fun sha256DoPacote(versao: String, socModelo: String? = SOC): String {
+        val espec = especDoSoc(socModelo) ?: return SHA256_ZIP
+        return if (espec.versaoAnterior != null && versao == espec.versaoAnterior) {
+            espec.sha256ZipAnterior ?: espec.sha256Zip
+        } else {
+            espec.sha256Zip
+        }
+    }
 
     /** Nome do objeto QAIRT no R2 — só para o plano de download da tela. */
     const val NOME_ZIP_QAIRT = "sig-qairt-arm64-v8a-v1.zip"
@@ -143,9 +206,11 @@ object WhisperOrtNpuPacote {
     /** Conteúdo do pacote v2 (encoder apenas). */
     val ARQUIVOS_ANTERIOR: List<String> = listOf(CONTEXTO, WRAPPER)
 
-    /** Arquivos exigidos por versão — o manifesto é recusado se não bater. */
-    fun arquivosDe(versao: String): List<String> =
-        if (versao == VERSAO_ANTERIOR) ARQUIVOS_ANTERIOR else ARQUIVOS
+    /** Arquivos exigidos por versão/SoC — o manifesto é recusado se não bater. */
+    fun arquivosDe(versao: String, socModelo: String? = SOC): List<String> {
+        val espec = especDoSoc(socModelo)
+        return if (espec?.versaoAnterior != null && versao == espec.versaoAnterior) ARQUIVOS_ANTERIOR else ARQUIVOS
+    }
 
     private const val SCHEMA = "sig-whisper-npu-pacote/v1"
     private const val TAG = "WhisperOrtNpu"
@@ -189,8 +254,18 @@ object WhisperOrtNpuPacote {
     @VisibleForTesting
     internal var raizParaTeste: File? = null
 
-    fun raiz(context: Context): File =
-        raizParaTeste ?: File(context.noBackupFilesDir, "whisper-npu")
+    /**
+     * Raiz do pacote turbo: `whisper-npu` no SM8550 (inalterada) e
+     * `whisper-npu/SM8850` no SM8850 — o pacote de outro SoC nunca é lido.
+     */
+    fun raiz(context: Context, socModelo: String? = SOC): File {
+        val base = raizParaTeste ?: File(context.noBackupFilesDir, "whisper-npu")
+        return if (WhisperOrtHtpAdmissao.normalizarSoc(socModelo) == WhisperOrtHtpAdmissao.SOC_SM8850) {
+            File(base, WhisperOrtHtpAdmissao.SOC_SM8850)
+        } else {
+            base
+        }
+    }
 
     /**
      * R117 §T01 — diretório da versão do manifesto **VERIFICADO**.
@@ -203,7 +278,8 @@ object WhisperOrtNpuPacote {
      */
     fun dirDoManifesto(raiz: File, manifesto: Manifesto): File = File(raiz, manifesto.versao)
 
-    fun dirDaVersao(context: Context, versao: String): File = File(raiz(context), versao)
+    fun dirDaVersao(context: Context, versao: String, socModelo: String? = SOC): File =
+        File(raiz(context, socModelo), versao)
 
     /**
      * Diretório da versão ATIVA (R115 §T02.3): a v3 quando ela tem manifesto em
@@ -228,7 +304,16 @@ object WhisperOrtNpuPacote {
      * máscara, entrada do projetor, 8 escalas de K/V cruzadas e o cache de 200):
      * um v3 sem contrato não autoriza a rota de ponta a ponta.
      */
-    fun lerManifesto(texto: String): Manifesto? = runCatching {
+    fun lerManifesto(texto: String): Manifesto? = lerManifesto(texto, SOC)
+
+    /**
+     * Lê o manifesto do pacote turbo para o **SoC** informado. O SoC e a
+     * arquitetura declarados no manifesto têm de bater com o contrato do SoC
+     * (SM8550/73 ou SM8850/81); um pacote de outro SoC é recusado aqui, antes de
+     * qualquer abertura de sessão.
+     */
+    fun lerManifesto(texto: String, socModelo: String?): Manifesto? = runCatching {
+        val espec = especDoSoc(socModelo) ?: return null
         val raiz = JSONObject(texto)
         if (raiz.optString("schema") != SCHEMA) return null
         val versao = raiz.optString("versao")
@@ -237,9 +322,10 @@ object WhisperOrtNpuPacote {
         // Tabela fechada: "i16" (publicado) -> DTYPE canônico; qualquer outro
         // valor, inclusive o dtype canônico escrito direto, é recusado.
         val dtype = DTYPE_PUBLICADO_PARA_CONVERSAO[raiz.optString("dtype")] ?: return null
-        if (versao != VERSAO && versao != VERSAO_ANTERIOR) return null
-        if (soc != SOC || arch != HTP_ARCH) return null
-        val exigidos = arquivosDe(versao)
+        val versoesAceitas = listOfNotNull(espec.versao, espec.versaoAnterior)
+        if (versao !in versoesAceitas) return null
+        if (soc != espec.soc || arch != espec.htpArch) return null
+        val exigidos = arquivosDe(versao, socModelo)
         val lista = raiz.optJSONArray("arquivos") ?: return null
         val itens = ArrayList<Item>(lista.length())
         for (i in 0 until lista.length()) {
@@ -255,9 +341,9 @@ object WhisperOrtNpuPacote {
         if (!nomes.containsAll(exigidos)) return null
         if (itens.size != exigidos.size) return null
         val contrato = raiz.optJSONObject("contrato")
-        if (versao == VERSAO) {
+        if (versao == espec.versao) {
             if (raiz.optInt("cache_posicoes", 0) != WhisperOrtHtpContrato.TAMANHO_MASCARA) return null
-            if (!contratoConfere(contrato)) return null
+            if (!contratoConfere(contrato, socModelo)) return null
         }
         Manifesto(versao, soc, arch, dtype, itens, contrato)
     }.getOrNull()
@@ -268,10 +354,21 @@ object WhisperOrtNpuPacote {
      * escalas das K/V cruzadas. É o que o teste JVM confere no manifesto
      * publicado e o que separa "v3 de verdade" de "ZIP com nome v3".
      */
-    fun contratoConfere(contrato: JSONObject?): Boolean {
+    fun contratoConfere(contrato: JSONObject?, socModelo: String? = SOC): Boolean {
         if (contrato == null) return false
         val logits = contrato.optJSONObject("logits") ?: return false
-        if (logits.optDouble("escala", -1.0) != WhisperOrtHtpContrato.ESCALA_LOGIT) return false
+        val escalaLogits = logits.optDouble("escala", -1.0)
+        // O v81 (SM8850) declara a escala do PRÓPRIO contexto: difere do pino
+        // v73 em ~6e-9 relativo (mesmo arredondamento do export). Em vez de
+        // exigir igualdade bit a bit do v73, aceita a tolerância de 1e-9
+        // absoluto — o valor continua vindo do manifesto e o backend o usa.
+        val sm8850 = WhisperOrtHtpAdmissao.normalizarSoc(socModelo) == WhisperOrtHtpAdmissao.SOC_SM8850
+        val escalaOk = if (sm8850) {
+            kotlin.math.abs(escalaLogits - WhisperOrtHtpContrato.ESCALA_LOGIT) <= 1e-9
+        } else {
+            escalaLogits == WhisperOrtHtpContrato.ESCALA_LOGIT
+        }
+        if (!escalaOk) return false
         if (logits.optInt("offset", Int.MIN_VALUE) != WhisperOrtHtpContrato.OFFSET_LOGIT) return false
         val mascara = contrato.optJSONObject("mascara") ?: return false
         if (mascara.optInt("valido", -1) != WhisperOrtHtpContrato.MASCARA_VALIDO) return false
@@ -393,7 +490,8 @@ object WhisperOrtNpuPacote {
         .takeIf { it.isFile }
         ?.let { runCatching { it.readText() }.getOrNull()?.trim() }
 
-    fun corrompido(context: Context): String? = corrompido(raiz(context))
+    fun corrompido(context: Context, socModelo: String? = SOC): String? =
+        corrompido(raiz(context, socModelo))
 
     /** Grava (atomicamente) o sinal de corrompido com o motivo da verificação. */
     internal fun marcarCorrompido(raiz: File, motivo: String) {
@@ -410,7 +508,8 @@ object WhisperOrtNpuPacote {
      * marcador não confere com o manifesto ou quando tamanho/data divergem. A UI
      * usa este estado para "NPU ativa" — por isso ele nunca hasheia.
      */
-    fun estado(context: Context): Estado = estadoEm(dirAtivo(raiz(context)))
+    fun estado(context: Context, socModelo: String? = SOC): Estado =
+        estadoEm(dirAtivo(raiz(context, socModelo)), socModelo)
 
     /** Texto canônico do marcador: versão + hash do manifesto (sem tocar em arquivos). */
     fun textoMarcadorEsperado(manifesto: Manifesto): String =
@@ -514,24 +613,24 @@ object WhisperOrtNpuPacote {
      * Conferência rápida de um diretório instalado, com a raiz onde vive o sinal
      * de reverificação. É o seam sem `Context` do que roda em cada processo.
      */
-    internal fun conferenciaEm(raiz: File, dir: File): Conferencia {
+    internal fun conferenciaEm(raiz: File, dir: File, socModelo: String? = SOC): Conferencia {
         // Falha de sessão no processo anterior: o SHA decide antes de nova rota.
         if (File(raiz, REVERIFICAR).isFile) return Conferencia.Reverificar("sessao_anterior")
         // R106 — pacote já marcado como corrompido pela verificação completa: a
         // conferência rápida NÃO readmite (nem com marcador e data em ordem); a
         // rota volta pelo botão "Verificar novamente" ou por uma reinstalação.
         corrompido(raiz)?.let { return Conferencia.Recusar("corrompido:$it") }
-        return conferenciaMarcador(dir)
+        return conferenciaMarcador(dir, socModelo)
     }
 
     /** Conferência do marcador contra o disco (sem o sinal de reverificação). */
-    internal fun conferenciaMarcador(dir: File): Conferencia {
+    internal fun conferenciaMarcador(dir: File, socModelo: String? = SOC): Conferencia {
         val marcador = File(dir, MARCADOR)
         if (!marcador.isFile) return Conferencia.Reverificar("marcador_ausente")
         val lido = runCatching { lerMarcador(marcador.readText()) }.getOrNull()
             ?: return Conferencia.Reverificar("marcador_ilegivel")
         val manifesto = runCatching {
-            lerManifesto(File(dir, NOME_MANIFESTO).readText())
+            lerManifesto(File(dir, NOME_MANIFESTO).readText(), socModelo)
         }.getOrNull() ?: return Conferencia.Reverificar("manifesto_ilegivel")
         if (lido.assinatura != textoMarcadorEsperado(manifesto)) {
             return Conferencia.Reverificar("marcador_divergente")
@@ -566,9 +665,9 @@ object WhisperOrtNpuPacote {
     }
 
     /** Conferência rápida do pacote instalado, no padrão de cada processo. */
-    fun conferenciaRapida(context: Context): Conferencia {
-        val raiz = raiz(context)
-        return conferenciaEm(raiz, dirAtivo(raiz))
+    fun conferenciaRapida(context: Context, socModelo: String? = SOC): Conferencia {
+        val raiz = raiz(context, socModelo)
+        return conferenciaEm(raiz, dirAtivo(raiz), socModelo)
     }
 
     /**
@@ -596,9 +695,10 @@ object WhisperOrtNpuPacote {
         raiz: File,
         dir: File,
         hash: (File) -> String = this::sha256,
+        socModelo: String? = SOC,
     ): Estado {
         val textoManifesto = File(dir, NOME_MANIFESTO)
-        val manifesto = runCatching { lerManifesto(textoManifesto.readText()) }.getOrNull()
+        val manifesto = runCatching { lerManifesto(textoManifesto.readText(), socModelo) }.getOrNull()
         return when {
             manifesto == null && !textoManifesto.isFile -> Estado.Ausente("sem manifesto em $dir")
             manifesto == null -> {
@@ -630,9 +730,13 @@ object WhisperOrtNpuPacote {
 
     /** Verificação COMPLETA (todos os SHA) do pacote instalado. */
     @VisibleForTesting
-    internal fun verificarCompleto(context: Context, hash: (File) -> String = this::sha256): Estado {
-        val raiz = raiz(context)
-        return verificarCompletoEm(raiz, dirAtivo(raiz), hash)
+    internal fun verificarCompleto(
+        context: Context,
+        hash: (File) -> String = this::sha256,
+        socModelo: String? = SOC,
+    ): Estado {
+        val raiz = raiz(context, socModelo)
+        return verificarCompletoEm(raiz, dirAtivo(raiz), hash, socModelo)
     }
 
     /**
@@ -649,8 +753,8 @@ object WhisperOrtNpuPacote {
      *
      * Nunca lança e nunca bloqueia quem chamou.
      */
-    fun verificarEmSegundoPlano(context: Context): Boolean =
-        verificacaoDoProcesso.agendar { iniciarVerificacao(context, "automatica", null) }
+    fun verificarEmSegundoPlano(context: Context, socModelo: String? = SOC): Boolean =
+        verificacaoDoProcesso.agendar { iniciarVerificacao(context, "automatica", null, socModelo) }
 
     /**
      * Verificação completa pedida pelo USUÁRIO ("Verificar novamente"), sem
@@ -658,22 +762,23 @@ object WhisperOrtNpuPacote {
      * é uma ação explícita e pode ser repetida. O resultado é devolvido na
      * thread chamadora (a de fundo criada aqui), para a tela atualizar o rótulo.
      */
-    fun verificarAgora(context: Context, aoTerminar: (Estado) -> Unit = {}) {
-        iniciarVerificacao(context, "manual", aoTerminar)
+    fun verificarAgora(context: Context, aoTerminar: (Estado) -> Unit = {}, socModelo: String? = SOC) {
+        iniciarVerificacao(context, "manual", aoTerminar, socModelo)
     }
 
     private fun iniciarVerificacao(
         context: Context,
         origem: String,
         aoTerminar: ((Estado) -> Unit)?,
+        socModelo: String? = SOC,
     ) {
         if (!emAndamento.compareAndSet(false, true)) return
         val app = context.applicationContext
-        val raiz = raiz(app)
+        val raiz = raiz(app, socModelo)
         Thread({
             var estado: Estado = Estado.Invalido("interno")
             try {
-                val atual = verificarCompletoEm(raiz, dirAtivo(raiz))
+                val atual = verificarCompletoEm(raiz, dirAtivo(raiz), socModelo = socModelo)
                 estado = atual
                 when (atual) {
                     is Estado.Pronto ->
@@ -721,24 +826,34 @@ object WhisperOrtNpuPacote {
      * O QAIRT só entra na lista quando ainda não está instalado: o usuário vê
      * exatamente o que vai baixar, e o pacote da NPU nunca repete as bibliotecas.
      */
-    fun planoDeDownload(qairtInstalado: Boolean, atualizacao: Boolean = false): DownloadSizeFormat.Plano {
+    fun planoDeDownload(
+        qairtInstalado: Boolean,
+        atualizacao: Boolean = false,
+        socModelo: String? = SOC,
+    ): DownloadSizeFormat.Plano {
+        val espec = especDoSoc(socModelo) ?: return DownloadSizeFormat.Plano(rotulo = "", arquivos = emptyList())
         val itens = ArrayList<DownloadSizeFormat.Arquivo>(2)
-        itens.add(DownloadSizeFormat.Arquivo("sig-whisper-w8a16-sm8550-v$VERSAO.zip", BYTES_ZIP))
+        itens.add(DownloadSizeFormat.Arquivo(espec.nomeZip, espec.bytesZip))
         if (!qairtInstalado) {
             itens.add(DownloadSizeFormat.Arquivo(NOME_ZIP_QAIRT, QairtDependencyManager.downloadSize()))
         }
         // R115 §T02.4 — quem já tem o v2 lê "Atualizar aceleração NPU (~990 MB)".
-        val rotulo = if (atualizacao) {
-            "Atualizar aceleração NPU (~990 MB)"
-        } else {
-            "Aceleração NPU (SM8550)"
+        val rotulo = when {
+            espec.soc != WhisperOrtHtpAdmissao.SOC_SM8550 -> "Aceleração NPU (${espec.soc})"
+            atualizacao -> "Atualizar aceleração NPU (~990 MB)"
+            else -> "Aceleração NPU (${espec.soc})"
         }
         return DownloadSizeFormat.Plano(rotulo = rotulo, arquivos = itens)
     }
 
     /** Bytes que a ação vai baixar, considerando o que já está instalado. */
-    fun bytesParaBaixar(qairtInstalado: Boolean, npuInstalado: Boolean): Long {
-        val npu = if (npuInstalado) 0L else BYTES_ZIP
+    fun bytesParaBaixar(
+        qairtInstalado: Boolean,
+        npuInstalado: Boolean,
+        socModelo: String? = SOC,
+    ): Long {
+        val espec = especDoSoc(socModelo) ?: return 0L
+        val npu = if (npuInstalado) 0L else espec.bytesZip
         return npu + if (qairtInstalado) 0L else QairtDependencyManager.downloadSize()
     }
 
@@ -750,9 +865,16 @@ object WhisperOrtNpuPacote {
      * A folga de 64 MiB cobre staging e cabeçalhos — o `install` confere de novo
      * antes de cada etapa, então esta conta é a promessa feita ao usuário.
      */
-    fun espacoNecessario(qairtInstalado: Boolean, npuInstalado: Boolean): Long {
+    fun espacoNecessario(
+        qairtInstalado: Boolean,
+        npuInstalado: Boolean,
+        socModelo: String? = SOC,
+    ): Long {
+        val espec = especDoSoc(socModelo)
         var total = 0L
-        if (!npuInstalado) total += BYTES_ZIP + BYTES_CONTEUDO + 64L * 1024 * 1024
+        if (!npuInstalado && espec != null) {
+            total += espec.bytesZip + espec.bytesConteudo + 64L * 1024 * 1024
+        }
         if (!qairtInstalado) {
             total += QairtDependencyManager.downloadSize() + 148L * 1024 * 1024 + 64L * 1024 * 1024
         }
@@ -789,18 +911,22 @@ object WhisperOrtNpuPacote {
         context: Context,
         cancelado: () -> Boolean = { false },
         onProgresso: (Progresso) -> Unit = { },
+        socModelo: String? = SOC,
     ): Result<Unit> = runCatching {
-        val raiz = raiz(context)
-        val dir = File(raiz, VERSAO)
+        val espec = especDoSoc(socModelo) ?: error("SoC sem pacote turbo: ${socModelo.orEmpty()}")
+        val raiz = raiz(context, socModelo)
+        val dir = File(raiz, espec.versao)
         // R105/T01 — o SHA completo é conferido NA INSTALAÇÃO e na troca de versão.
         // Pacote já extraído e íntegro NÃO é baixado de novo: a verificação
         // completa reescreve o marcador (inclusive o de formato anterior) e libera
         // a rota. Só conteúdo divergente volta ao download.
-        when (val completo = verificarCompletoEm(raiz, dir)) {
+        when (val completo = verificarCompletoEm(raiz, dir, socModelo = socModelo)) {
             is Estado.Pronto -> {
                 WhisperOrtHtpRota.pacoteVerificado(completo.manifesto)
                 // v3 já verificado: o v2 não tem mais razão de ocupar ~677 MB.
-                if (completo.manifesto.versao == VERSAO) removerVersaoAnterior(raiz)
+                if (completo.manifesto.versao == espec.versao && espec.versaoAnterior != null) {
+                    removerVersaoAnterior(raiz, espec.versaoAnterior)
+                }
                 return@runCatching
             }
             else -> Unit
@@ -810,6 +936,7 @@ object WhisperOrtNpuPacote {
             raiz = raiz,
             cancelado = cancelado,
             onProgresso = onProgresso,
+            socModelo = socModelo,
         ).getOrThrow()
     }
 
@@ -822,18 +949,23 @@ object WhisperOrtNpuPacote {
     internal fun instalarEm(
         cacheDir: File,
         raiz: File,
-        urlPacote: String = URL_PACOTE,
+        urlPacote: String? = null,
         cancelado: () -> Boolean = { false },
         onProgresso: (Progresso) -> Unit = { },
         aoMarcarVerificado: (Manifesto) -> Unit = { WhisperOrtHtpRota.pacoteVerificado(it) },
+        socModelo: String? = SOC,
+        /** Seam de teste: ZIP já em disco, sem rede (caminho de staging igual). */
+        zipLocal: File? = null,
     ): Result<Unit> = runCatching {
-        check(SHA256_ZIP.length == 64 && SHA256_ZIP.any { it != '0' }) {
+        val espec = especDoSoc(socModelo) ?: error("SoC sem pacote turbo: ${socModelo.orEmpty()}")
+        val urls = urlPacote ?: espec.urlPacote
+        check(espec.sha256Zip.length == 64 && espec.sha256Zip.any { it != '0' }) {
             "SHA-256 do pacote NPU nao configurado"
         }
-        val zipBytes = if (BYTES_ZIP > 0L) BYTES_ZIP else 0L
+        val zipBytes = if (espec.bytesZip > 0L) espec.bytesZip else 0L
         raiz.mkdirs()
-        val destino = File(raiz, VERSAO)
-        val arquivoZip = File(cacheDir, "whisper-npu-v$VERSAO.zip.download")
+        val destino = File(raiz, espec.versao)
+        val arquivoZip = File(cacheDir, "whisper-npu-${espec.soc.lowercase()}-v${espec.versao}.zip.download")
 
         if (zipBytes > 0L && cacheDir.usableSpace < zipBytes + 32L * 1024 * 1024) {
             error("espaco insuficiente para baixar ${zipBytes / 1_048_576} MB")
@@ -844,21 +976,27 @@ object WhisperOrtNpuPacote {
         // saída (sucesso, SHA divergente, cancelamento, espaço, extração) apaga
         // o .zip.download do cache.
         try {
-            baixar(arquivoZip, urlPacote, cancelado, onProgresso)
+            if (zipLocal != null) {
+                check(zipLocal.isFile) { "ZIP local ausente: $zipLocal" }
+                zipLocal.copyTo(arquivoZip, overwrite = true)
+                onProgresso(Progresso(arquivoZip.length(), zipBytes, "baixando"))
+            } else {
+                baixar(arquivoZip, urls, cancelado, onProgresso)
+            }
             if (cancelado()) throw Cancelado()
             onProgresso(Progresso(arquivoZip.length(), arquivoZip.length(), "validando"))
-            check(sha256(arquivoZip).equals(SHA256_ZIP, ignoreCase = true)) {
+            check(sha256(arquivoZip).equals(espec.sha256Zip, ignoreCase = true)) {
                 "SHA-256 do pacote NPU nao confere"
             }
             onProgresso(Progresso(arquivoZip.length(), arquivoZip.length(), "instalando"))
             staging.mkdirs()
-            val estimado = maxOf(arquivoZip.length(), BYTES_ZIP) + 96L * 1024 * 1024
+            val estimado = maxOf(arquivoZip.length(), espec.bytesZip) + 96L * 1024 * 1024
             check(raiz.usableSpace >= estimado) {
                 "espaco insuficiente para extrair: precisa ${estimado / 1_048_576} MB"
             }
             extrairZip(arquivoZip, staging, cancelado)
             val manifesto = runCatching {
-                lerManifesto(File(staging, NOME_MANIFESTO).readText())
+                lerManifesto(File(staging, NOME_MANIFESTO).readText(), socModelo)
             }.getOrNull() ?: error("manifesto ausente/invalido no pacote")
             val precisa = manifesto.bytesDescompactados() + 64L * 1024 * 1024
             check(raiz.usableSpace >= precisa) {
@@ -884,7 +1022,7 @@ object WhisperOrtNpuPacote {
             check(gravarMarcador(destino, montarMarcador(manifesto, destino))) {
                 "marcador do pacote NPU nao gravado"
             }
-            check(estadoEm(destino) is Estado.Pronto) { "pacote NPU nao ficou ativo" }
+            check(estadoEm(destino, socModelo) is Estado.Pronto) { "pacote NPU nao ficou ativo" }
             anterior.deleteRecursively()
             // R106 — instalação nova e conferida: nenhum sinal de corrupção vale.
             runCatching { File(raiz, CORROMPIDO).delete() }
@@ -892,7 +1030,9 @@ object WhisperOrtNpuPacote {
             // Instalado E conferido por SHA: só agora a rota pode pedir HTP.
             aoMarcarVerificado(manifesto)
             // R115 §T02.4 — e só DEPOIS disso o v2 sai do disco, de forma atômica.
-            if (manifesto.versao == VERSAO) removerVersaoAnterior(raiz)
+            if (manifesto.versao == espec.versao && espec.versaoAnterior != null) {
+                removerVersaoAnterior(raiz, espec.versaoAnterior)
+            }
         } finally {
             staging.deleteRecursively()
             arquivoZip.delete()
@@ -906,7 +1046,8 @@ object WhisperOrtNpuPacote {
      * `Ausente` (a UI oferece a instalação), divergência de tamanho ou de data
      * vira `Invalido` (a rota é CPU e a tela não diz "NPU ativa").
      */
-    internal fun estadoEm(destino: File): Estado = when (val c = conferenciaMarcador(destino)) {
+    internal fun estadoEm(destino: File, socModelo: String? = SOC): Estado =
+        when (val c = conferenciaMarcador(destino, socModelo)) {
         is Conferencia.Ok -> Estado.Pronto(destino, c.manifesto)
         is Conferencia.Reverificar -> when (c.motivo) {
             "marcador_ausente" -> Estado.Ausente("sem marcador em $destino")

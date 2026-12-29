@@ -130,7 +130,12 @@ class WhisperLocalModelActivity : AppCompatActivity() {
      */
     private fun applyModelWarning(model: WhisperLocalModel) {
         val warning = findViewById<TextView>(R.id.whisper_detail_precision_warning)
-        warning.text = WhisperModelWarnings.detailHeader(model, npuCompativel())
+        val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else null
+        warning.text = if (WhisperOrtHtpAdmissao.normalizarSoc(soc) == WhisperOrtHtpAdmissao.SOC_SM8850) {
+            WhisperModelWarnings.cardSm8850(model)
+        } else {
+            WhisperModelWarnings.detailHeader(model, npuCompativel())
+        }
         warning.visibility = if (warning.text.isNotBlank()) View.VISIBLE else View.GONE
     }
 
@@ -240,7 +245,11 @@ class WhisperLocalModelActivity : AppCompatActivity() {
             // INT-11 §4 — linha vermelha própria da rota com limitação
             // importante; rota sem limitação relevante fica sem linha.
             row.findViewById<TextView>(R.id.route_warning).apply {
-                val aviso = WhisperModelWarnings.routeWarning(model, route, npuCompativel())
+                val aviso = if (WhisperOrtHtpAdmissao.normalizarSoc(f.socModel) == WhisperOrtHtpAdmissao.SOC_SM8850) {
+                    WhisperModelWarnings.routeWarningSm8850(model, route)
+                } else {
+                    WhisperModelWarnings.routeWarning(model, route, npuCompativel())
+                }
                 text = aviso.orEmpty()
                 visibility = if (aviso.isNullOrBlank()) View.GONE else View.VISIBLE
             }
@@ -341,6 +350,9 @@ class WhisperLocalModelActivity : AppCompatActivity() {
             append("ABI: ${f.abi}\n")
             append("Android API: ${f.sdkInt}\n")
             append("SoC: ${f.socManufacturer ?: "?"} ${f.socModel ?: "?"}\n")
+            // INT-26 — o pacote NPU DO APARELHO: SoC, tamanho e estado do que
+            // está em disco (o mesmo tamanho que o plano de download usa).
+            npuPackageSummary(f)?.let { append(it) }
             append("Arquivo ggml: ${model.ggmlFileName} (${model.ggmlBytes} bytes)\n")
             append("SHA-256 ggml: ${model.ggmlSha256}\n")
             append("Pacote Onnx RT (${model.ortModel}):\n")
@@ -687,6 +699,32 @@ class WhisperLocalModelActivity : AppCompatActivity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    /** Tamanho e estado do pacote NPU do modelo no SoC do aparelho. */
+    private fun npuPackageSummary(f: WhisperRouteFacts): String? {
+        val model = model ?: return null
+        val soc = f.socModel
+        val pacote: Triple<String, Long, String> = (when (model) {
+            WhisperLocalModel.V3TURBO -> WhisperOrtNpuPacote.especDoSoc(soc)?.let {
+                Triple(it.soc, it.bytesZip, it.nomeZip)
+            }
+            else -> WhisperNpuModelos.contratoDe(model.ortModel)?.artefatoPara(soc)?.let {
+                Triple(
+                    it.soc,
+                    it.zipBytes,
+                    "sig-whisper-${it.nomeBase}-${it.soc.lowercase()}-v${it.versao}.zip",
+                )
+            }
+        }) ?: return null
+        val estado = packageFacts["npu-model:${model.ortModel}"]?.state ?: WhisperPackageState.AUSENTE
+        val estadoTexto = when (estado) {
+            WhisperPackageState.PRESENTE -> "presente e verificado"
+            WhisperPackageState.CORROMPIDO -> "presente, inválido/corrompido"
+            WhisperPackageState.AUSENTE -> "ausente"
+        }
+        return "Pacote NPU do aparelho (${pacote.first}): ${pacote.third} — " +
+            "${DownloadSizeFormat.legivel(pacote.second)} — $estadoTexto\n"
+    }
 
     companion object {
         const val EXTRA_MODEL_ID: String = "modelId"

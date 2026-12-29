@@ -70,9 +70,27 @@ object WhisperNpuFloatPacotes {
         data class Invalido(val motivo: String) : Estado()
     }
 
-    /** Raiz dos pacotes por TIPO (FP16 x W8A16). */
-    fun raiz(context: Context, tipo: WhisperNpuModelos.TipoPacote): File =
-        File(context.noBackupFilesDir, if (tipo == WhisperNpuModelos.TipoPacote.FLOAT_FP16) ROOT_FLOAT else ROOT_QUANT)
+    /**
+     * Raiz dos pacotes por TIPO (FP16 x W8A16) e **SoC**. O SM8550 mantém
+     * exatamente as pastas já publicadas (`whisper-npu-float/...`,
+     * `whisper-npu-w8a16/...`); o SM8850 ganha um nível `SM8850` para nunca
+     * colidir com o pacote do outro SoC.
+     */
+    fun raizParaSoc(noBackupDir: File, tipo: WhisperNpuModelos.TipoPacote, socModelo: String?): File {
+        val base = File(noBackupDir, if (tipo == WhisperNpuModelos.TipoPacote.FLOAT_FP16) ROOT_FLOAT else ROOT_QUANT)
+        return if (WhisperOrtHtpAdmissao.normalizarSoc(socModelo) == WhisperOrtHtpAdmissao.SOC_SM8850) {
+            File(base, WhisperOrtHtpAdmissao.SOC_SM8850)
+        } else {
+            base
+        }
+    }
+
+    /** Raiz dos pacotes por TIPO e SoC para um `Context`. */
+    fun raiz(
+        context: Context,
+        tipo: WhisperNpuModelos.TipoPacote,
+        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+    ): File = raizParaSoc(context.noBackupFilesDir, tipo, socModelo)
 
     /** Raiz FP16 (compatibilidade com a R129). */
     fun raiz(context: Context): File = raiz(context, WhisperNpuModelos.TipoPacote.FLOAT_FP16)
@@ -80,13 +98,16 @@ object WhisperNpuFloatPacotes {
     /** Resultado do último [estado] por modelo, para não rehashar a cada job. */
     private val verificados = ConcurrentHashMap<String, Estado>()
 
+    private fun chaveMemo(modelo: String, socModelo: String?): String =
+        "$modelo|${WhisperOrtHtpAdmissao.normalizarSoc(socModelo)}"
+
     /** Limpa o memo do processo (teste/instrumentação). */
     @VisibleForTesting
     internal fun reiniciarParaTeste() = verificados.clear()
 
     /** Esquece a verificação de um modelo (depois de instalar/reinstalar). */
     internal fun esquecer(modelo: String) {
-        verificados.remove(modelo)
+        verificados.keys.removeIf { it == modelo || it.startsWith("$modelo|") }
     }
 
     /**
@@ -102,13 +123,29 @@ object WhisperNpuFloatPacotes {
      * `small`. O `turbo` fica de fora de propósito — ele tem gerenciador próprio
      * e o pacote dele não é reempacotado nesta rodada.
      */
-    fun contratoComPacote(modelo: String?): WhisperNpuModelos.Contrato? =
-        WhisperNpuModelos.contratoDe(modelo)?.takeIf { it.id != WhisperNpuModelos.TURBO.id }
+    fun contratoComPacote(
+        modelo: String?,
+        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+    ): WhisperNpuModelos.Contrato? =
+        WhisperNpuModelos.contratoDe(modelo)?.takeIf {
+            it.id != WhisperNpuModelos.TURBO.id && it.artefatoParaSoc(socModelo) != null
+        }
 
     /** Diretório do pacote do modelo para a versão corrente do contrato. */
-    fun dirDoModelo(context: Context, modelo: String): File? {
-        val contrato = contratoComPacote(modelo) ?: return null
-        return File(WhisperNpuInstalador.dirDoPacote(raiz(context, contrato.tipo).absolutePath, contrato.id, contrato.versao))
+    fun dirDoModelo(
+        context: Context,
+        modelo: String,
+        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+    ): File? {
+        val contrato = contratoComPacote(modelo, socModelo) ?: return null
+        val artefato = contrato.artefatoParaSoc(socModelo) ?: return null
+        return File(
+            WhisperNpuInstalador.dirDoPacote(
+                raiz(context, contrato.tipo, socModelo).absolutePath,
+                contrato.id,
+                artefato.versao,
+            ),
+        )
     }
 
     /**
@@ -119,11 +156,14 @@ object WhisperNpuFloatPacotes {
         context: Context,
         modelo: String?,
         hash: (File) -> String = { sha256(it) },
+        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
     ): Estado {
-        val contrato = contratoComPacote(modelo) ?: return Estado.Ausente("modelo sem pacote por modelo: $modelo")
-        verificados[contrato.id]?.let { return it }
-        val estado = estadoEm(dirDoModelo(context, contrato.id), contrato, hash)
-        verificados[contrato.id] = estado
+        val contrato = contratoComPacote(modelo, socModelo)
+            ?: return Estado.Ausente("modelo sem pacote por modelo neste SoC: $modelo ($socModelo)")
+        val memo = chaveMemo(contrato.id, socModelo)
+        verificados[memo]?.let { return it }
+        val estado = estadoEm(dirDoModelo(context, contrato.id, socModelo), contrato, hash, socModelo)
+        verificados[memo] = estado
         return estado
     }
 
@@ -144,12 +184,13 @@ object WhisperNpuFloatPacotes {
         dir: File?,
         contrato: WhisperNpuModelos.Contrato,
         hash: (File) -> String = { sha256(it) },
+        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
     ): Estado {
         if (dir == null || !dir.isDirectory) return Estado.Ausente("sem diretorio em $dir")
         val textoManifesto = runCatching {
             File(dir, WhisperNpuInstalador.NOME_MANIFESTO).readText()
         }.getOrElse { return Estado.Invalido("manifesto: ${it.message}") }
-        val manifesto = runCatching { WhisperNpuModelos.lerManifesto(textoManifesto, contrato) }
+        val manifesto = runCatching { WhisperNpuModelos.lerManifesto(textoManifesto, contrato, socModelo) }
             .getOrElse { return Estado.Invalido("manifesto: ${it.message}") }
         // R133/T02 (B2) — marcador de instalação promovida, com a versão do
         // manifesto: o diretório só é `Pronto` se veio do staging verificado.
@@ -177,7 +218,7 @@ object WhisperNpuFloatPacotes {
                 .getOrElse { return Estado.Invalido("pacote: ${it.message}") }
             return Estado.Pronto(dir, manifesto.versao, float = pacote)
         }
-        val quant = runCatching { PacoteQuant.ler(textoManifesto, contrato) }
+        val quant = runCatching { PacoteQuant.ler(textoManifesto, contrato, socModelo) }
             .getOrElse { return Estado.Invalido("pacote: ${it.message}") }
         // R133/T02 (B2) — SHA de CADA derivado `-i16`: é o derivado que o HTP abre.
         WhisperNpuDerivados.verificar(dir, quant) { nome -> shaItens[nome] }?.let {
@@ -188,7 +229,11 @@ object WhisperNpuFloatPacotes {
     }
 
     /** `true` quando o pacote do modelo está pronto neste processo. */
-    fun pronto(context: Context, modelo: String?): Boolean = estado(context, modelo) is Estado.Pronto
+    fun pronto(
+        context: Context,
+        modelo: String?,
+        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+    ): Boolean = estado(context, modelo, socModelo = socModelo) is Estado.Pronto
 
     /**
      * Conferência BARATA para a tela: manifesto do contrato, marcador
@@ -199,16 +244,24 @@ object WhisperNpuFloatPacotes {
      * R133/T02 (B2) — `prontoRapido` nunca admite sem `.installed`: um diretório
      * extraído direto no destino (sem promoção por staging) não é pacote pronto.
      */
-    fun prontoRapido(context: Context, modelo: String?): Boolean {
-        val contrato = contratoComPacote(modelo) ?: return false
-        return prontoRapidoEm(dirDoModelo(context, contrato.id), contrato)
+    fun prontoRapido(
+        context: Context,
+        modelo: String?,
+        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+    ): Boolean {
+        val contrato = contratoComPacote(modelo, socModelo) ?: return false
+        return prontoRapidoEm(dirDoModelo(context, contrato.id, socModelo), contrato, socModelo)
     }
 
     /** Seam sem Android do [prontoRapido] (mesmas regras). */
-    internal fun prontoRapidoEm(dir: File?, contrato: WhisperNpuModelos.Contrato): Boolean {
+    internal fun prontoRapidoEm(
+        dir: File?,
+        contrato: WhisperNpuModelos.Contrato,
+        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+    ): Boolean {
         if (dir == null || !dir.isDirectory) return false
         val manifesto = runCatching {
-            WhisperNpuModelos.lerManifesto(File(dir, WhisperNpuInstalador.NOME_MANIFESTO).readText(), contrato)
+            WhisperNpuModelos.lerManifesto(File(dir, WhisperNpuInstalador.NOME_MANIFESTO).readText(), contrato, socModelo)
         }.getOrNull() ?: return false
         val marcador = File(dir, WhisperNpuInstalador.MARCADOR)
         if (!marcador.isFile) return false
@@ -225,15 +278,19 @@ object WhisperNpuFloatPacotes {
         // No `small` a rota abre os derivados: sem os três (e sem `.i16.json`) não
         // há o que abrir — e não é a tela que deve regravá-los.
         val quant = runCatching {
-            PacoteQuant.ler(File(dir, WhisperNpuInstalador.NOME_MANIFESTO).readText(), contrato)
+            PacoteQuant.ler(File(dir, WhisperNpuInstalador.NOME_MANIFESTO).readText(), contrato, socModelo)
         }.getOrNull() ?: return false
         if (!WhisperNpuDerivados.prontos(dir, quant)) return false
         return WhisperNpuDerivados.mapa(dir, quant).values.all { it.isFile && it.length() > 0 }
     }
 
     /** Bytes já ocupados pelo pacote do modelo em disco (0 quando inexistente). */
-    fun bytesEmDisco(context: Context, modelo: String?): Long {
-        val dir = contratoComPacote(modelo)?.let { dirDoModelo(context, it.id) } ?: return 0L
+    fun bytesEmDisco(
+        context: Context,
+        modelo: String?,
+        socModelo: String? = WhisperOrtHtpAdmissao.SOC_SM8550,
+    ): Long {
+        val dir = contratoComPacote(modelo, socModelo)?.let { dirDoModelo(context, it.id, socModelo) } ?: return 0L
         if (!dir.isDirectory) return 0L
         return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
