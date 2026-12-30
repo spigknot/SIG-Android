@@ -15,6 +15,13 @@ class WhisperOrtFakeBackend(
     private val controlSpike: Int? = null,
     /** Quantas chamadas de `encode` falham antes de passar (0 = nunca). */
     private var failEncodeTimes: Int = 0,
+    /**
+     * Logit de todos os tokens fora do alvo roteirizado. O default `-1f` é o
+     * dos testes antigos; a reprodução da INT-32 precisa de um piso mais baixo
+     * (`-30f`) para que a massa de timestamps permitidos (sobretudo logo depois
+     * de um token de texto) não supere o token TEXTO gravado.
+     */
+    private val baseline: Float = -1f,
 ) : WhisperOrtBackend {
 
     /** Quantas vezes `encode` foi chamado (uma por janela). */
@@ -65,7 +72,7 @@ class WhisperOrtFakeBackend(
     }
 
     private fun logitsFor(position: Int): FloatArray {
-        val logits = FloatArray(vocabSize) { -1f }
+        val logits = FloatArray(vocabSize) { baseline }
         val script = scripts.getOrNull(window) ?: emptyList()
         val target = script.getOrNull(position) ?: WhisperOrtPrompt.END_OF_TEXT
         logits[target] = 5f

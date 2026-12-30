@@ -76,3 +76,6 @@ node_modules/
 docs/especialista/LIMPEZA-PLANO-EXECUCAO.json
 docs/especialista/RELATORIO-LIMPEZA-EXECUTADA.json
 docs/especialista/RELATORIO-LIMPEZA-SIG-READONLY.json
+
+# 4d. INT-32 — fixture JVM com os tokens gravados na INT-31 (dado de maquina >= 200 KB).
+app/src/test/resources/int32/cortes-int32.json

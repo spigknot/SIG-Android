@@ -80,6 +80,12 @@ internal sealed class WhisperOfflineChunk {
         val coveredSamples: Int? = null,
         /** Motivo do parcial (sem texto). */
         val partialReason: String? = null,
+        /**
+         * INT-32 — o parcial veio de uma janela com repetição cortada
+         * (`LOOP_ABORTED`), não de limite de tokens ou de outro motivo. Pausa
+         * saltada só por causa dessa retomada é silêncio, não perda.
+         */
+        val loopAbortado: Boolean = false,
     ) : WhisperOfflineChunk()
 
     data class Failure(
@@ -257,6 +263,9 @@ class WhisperOfflineEngine internal constructor(
         val total = info.samples
         val partialNotes = ArrayList<String>()
         var hadPartial = false
+        // INT-32 — quantas retomadas seguidas um parcial já provocou sem um
+        // bloco limpo no meio. Número MÁXIMO fixado antes de medir: 3.
+        var retomadasRegiao = 0
         try {
             while (start < total) {
                 if (cancel()) return TranscriptionOutcome.cancelled()
@@ -318,19 +327,49 @@ class WhisperOfflineEngine internal constructor(
                         }
                         decisions += WhisperOfflineChunkDecision(chunks, result.route, result.replay)
                         var advance = cut
+                        if (!result.partial) retomadasRegiao = 0
                         if (result.partial) {
-                            hadPartial = true
                             val covered = (result.coveredSamples ?: cut).coerceIn(0, cut)
                             val motivo = result.partialReason?.takeIf { it.isNotBlank() } ?: "resultado parcial"
                             if (covered < cut) {
-                                val proxima = WhisperSilenceCut.nextPauseEnd(chunk, covered) ?: cut
-                                val resume = if (proxima in (covered + 1)..cut) proxima else cut
+                                // INT-32 — cobertura verdadeira: retoma em nova janela
+                                // NESSE ponto (fim do último tempo fechado), não no fim
+                                // da janela. Se o ponto cai numa pausa, vai ao fim dela
+                                // (atrás só fica silêncio).
+                                var resume = WhisperSilenceCut.resumeAfterPause(chunk, covered)
+                                var forcado = false
+                                if (retomadasRegiao >= MAX_TENTATIVAS_REGIAO) {
+                                    // a repetição voltou vezes demais: sai da região pela
+                                    // próxima pausa (ou pelo fim do bloco) e avisa o
+                                    // intervalo que de fato ficou sem transcrição.
+                                    val proxima = WhisperSilenceCut.nextPauseEnd(chunk, covered) ?: cut
+                                    resume = if (proxima in (covered + 1)..cut) proxima else cut
+                                    retomadasRegiao = 0
+                                    forcado = true
+                                } else {
+                                    retomadasRegiao++
+                                }
                                 advance = resume
-                                val iniMs = (start + covered) * 1000L / 16_000L
-                                val fimMs = (start + resume) * 1000L / 16_000L
-                                partialNotes += "trecho $chunks parcial na rota ${result.route} " +
-                                    "($motivo; sem transcrição $iniMs-$fimMs ms)"
+                                if (resume > covered) {
+                                    // Saltar só a pausa até o seu fim (retomada de uma
+                                    // repetição cortada) não deixa fala para trás:
+                                    // silêncio não é perda. Qualquer outro salto — ou a
+                                    // saída forçada depois do teto de tentativas — é
+                                    // avisado com o intervalo REAL.
+                                    val soSilencio = result.loopAbortado && !forcado
+                                    if (!soSilencio) {
+                                        hadPartial = true
+                                        val iniMs = (start + covered) * 1000L / 16_000L
+                                        val fimMs = (start + resume) * 1000L / 16_000L
+                                        partialNotes += "trecho $chunks parcial na rota ${result.route} " +
+                                            "($motivo; sem transcrição $iniMs-$fimMs ms)"
+                                    }
+                                }
+                                // resume == covered: nada ficou de fora — a janela nova
+                                // reexamina o áudio a partir da cobertura. Se a fala for
+                                // recuperada, o resultado NÃO é marcado como incompleto.
                             } else {
+                                hadPartial = true
                                 partialNotes += "trecho $chunks parcial na rota ${result.route} ($motivo)"
                             }
                         }
@@ -383,6 +422,14 @@ class WhisperOfflineEngine internal constructor(
         const val DEFAULT_MAX_CHUNK_SAMPLES: Int = 20 * 60 * 16_000
         /** Blocos menores que 30 s não são fatiados (produção usa 20 min). */
         private const val MIN_SPLIT_SAMPLES = 30 * 16_000
+        /**
+         * INT-32 — tentativas de retomada por região, fixadas ANTES de medir.
+         * Cada parcial com cobertura verdadeira < fim do bloco gera uma nova
+         * janela no ponto coberto; depois de 3 sem bloco limpo, a retomada
+         * passa a ser a próxima pausa (ou o fim do bloco), com aviso do
+         * intervalo real. Nunca é um laço: toda passagem avança o início.
+         */
+        internal const val MAX_TENTATIVAS_REGIAO: Int = 3
 
         private fun joinText(a: String, b: String): String =
             listOf(a.trim(), b.trim()).filter { it.isNotEmpty() }.joinToString(" ")
@@ -514,6 +561,30 @@ internal object WhisperSilenceCut {
             if (endSample > fromSample) return endSample.coerceAtMost(pcm.size)
         }
         return null
+    }
+
+    /**
+     * INT-32 — ponto de retomada: se [fromSample] cai numa pausa (>=300 ms) —
+     * inclusive exatamente no seu início — devolve o fim dessa pausa; senão
+     * devolve o próprio ponto. Nunca pula fala: só o silêncio até o fim da
+     * pausa fica atrás.
+     */
+    fun resumeAfterPause(pcm: FloatArray, fromSample: Int): Int {
+        val endFrame = pcm.size / FRAME
+        if (endFrame <= 0 || fromSample >= pcm.size) return fromSample.coerceAtMost(pcm.size)
+        val startFrame = (fromSample / FRAME).coerceIn(0, endFrame - 1)
+        val dbs = frameDbs(pcm, startFrame, endFrame)
+        val thr = limiar(dbs)
+        val quiet = BooleanArray(dbs.size) { dbs[it] <= thr }
+        for (r in runs(quiet, MIN_PAUSE_FRAMES)) {
+            if (r[0] == 0) {
+                val endSample = (startFrame + r[1]) * FRAME
+                return endSample.coerceAtMost(pcm.size)
+            }
+            // a primeira pausa daqui não começa no ponto: ele está em fala.
+            return fromSample
+        }
+        return fromSample
     }
 }
 
@@ -787,9 +858,13 @@ internal class OrtOfflineBackend(
                         phase = "transcricao",
                     )
                     WhisperOrtOutcome.PARTIAL -> {
-                        val cobertas = t.windows.lastOrNull()?.let {
-                            it.window.offsetSamples + it.window.usableSamples
-                        }
+                        // INT-32 — cobertura VERDADEIRA: o fim do último trecho
+                        // fechado por tempo que o texto mantido sustenta. Antes era
+                        // o fim da última janela (mesmo com o texto parado antes),
+                        // e o motor pulava a fala perdida como se coberta fosse.
+                        val cobertas = Math.round(
+                            t.coveredSeconds * WhisperOrtFrontend.SAMPLE_RATE,
+                        ).toInt().coerceIn(0, pcm.size)
                         val motivo = t.error ?: t.loopMotivo ?: when (t.stop) {
                             WhisperOrtStopReason.MAX_TOKENS -> "limite de tokens"
                             WhisperOrtStopReason.LOOP_ABORTED -> "loop repetido"
@@ -802,6 +877,7 @@ internal class OrtOfflineBackend(
                             partial = true,
                             coveredSamples = cobertas,
                             partialReason = motivo,
+                            loopAbortado = t.loopAbortado,
                         )
                     }
                     WhisperOrtOutcome.NO_SPEECH, WhisperOrtOutcome.NO_AUDIO -> WhisperOfflineChunk.Text(

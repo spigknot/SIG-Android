@@ -160,6 +160,45 @@ object WhisperOrtSegments {
     }
 
     /**
+     * INT-32 — segmentos CONFIRMADOS por tempo de uma janela interrompida por
+     * repetição (`LOOP_ABORTED`).
+     *
+     * A [retrieve] normal aceita, sem fronteira fechada, o decode inteiro como
+     * um segmento que consome a janela (regra da referência para janela
+     * completa). Com o gerador ABORTADO no meio da repetição essa regra não
+     * vale: o texto mantido pode terminar em token de texto, sem timestamp que
+     * o feche, e não sustenta cobertura nenhuma. Aqui só entra o que está
+     * fechado por PAR de timestamps ou por um timestamp final explícito; a
+     * cauda aberta é descartada e fica para a nova janela, que recomeça no
+     * último tempo fechado. O fim de um segmento nunca é o fim da janela por
+     * conveniência.
+     */
+    fun fechadosPorTempo(
+        tokens: List<Int>,
+        noTimestampsTokenId: Int,
+        vocabSize: Int,
+        windowOffsetSeconds: Double,
+        windowDurationSeconds: Double,
+        decode: (IntArray) -> String,
+    ): List<Segment> {
+        if (tokens.isEmpty()) return emptyList()
+        val r = retrieve(
+            tokens, noTimestampsTokenId, vocabSize,
+            windowOffsetSeconds, windowDurationSeconds, decode,
+        )
+        if (r.closedBoundaries > 0) return r.segments
+        if (!r.singleTimestampEnding) return emptyList()
+        // Sem par, mas terminou com timestamp: o timestamp final fecha o
+        // trecho. O limite é o tempo dele, nunca o fim da janela.
+        val fim = windowOffsetSeconds + seconds(tokens.last(), noTimestampsTokenId)
+        val limite = windowOffsetSeconds + windowDurationSeconds
+        if (fim <= windowOffsetSeconds) return emptyList()
+        val texto = decode(tokens.toIntArray()).trim()
+        if (texto.isEmpty()) return emptyList()
+        return listOf(Segment(windowOffsetSeconds, fim.coerceAtMost(limite), texto))
+    }
+
+    /**
      * Junta segmentos de várias janelas por TEMPO ABSOLUTO.
      *
      * Sem alinhamento lexical: um segmento entra se o FIM for depois do já

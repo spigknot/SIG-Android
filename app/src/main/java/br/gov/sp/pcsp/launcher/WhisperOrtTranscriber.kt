@@ -125,10 +125,11 @@ class WhisperOrtTranscriber(
         while (offset < pcm.size) {
             if (results.size >= maxJanelas) {
                 return assemble(pcm, results, WhisperOrtOutcome.PARTIAL, texto, startedAt, featuresMillis,
-                    "limite de janelas atingido")
+                    "limite de janelas atingido", coveredSeconds = fim)
             }
             if (isCancelled()) {
-                return assemble(pcm, results, WhisperOrtOutcome.CANCELLED, texto, startedAt, featuresMillis, null)
+                return assemble(pcm, results, WhisperOrtOutcome.CANCELLED, texto, startedAt, featuresMillis, null,
+                    coveredSeconds = fim)
             }
             val usable = minOf(WhisperOrtFrontend.N_SAMPLES, pcm.size - offset)
             val janela = WhisperOrtWindow(offset, usable, WhisperOrtFrontend.N_SAMPLES)
@@ -162,12 +163,27 @@ class WhisperOrtTranscriber(
                 windowOffsetSeconds = offset.toDouble() / WhisperOrtFrontend.SAMPLE_RATE,
                 windowDurationSeconds = usable.toDouble() / WhisperOrtFrontend.SAMPLE_RATE,
             ) { ids -> tokenizer.decode(ids) }
-            val textoJanela = retrieval.segments.joinToString(" ") { it.text }
+            // INT-32 — repetição cortada no ARQUIVO: só o que está fechado por
+            // tempo sustenta texto e cobertura. A cauda aberta (que o detector
+            // interrompeu no meio) não é publicada; a janela nova recomeça no
+            // último tempo fechado (o motor usa `coveredSeconds`). O ao vivo
+            // mantém exatamente a regra de antes.
+            val abortada = !aoVivo && generation.stopReason == WhisperOrtStopReason.LOOP_ABORTED
+            val segmentos = if (abortada) {
+                WhisperOrtSegments.fechadosPorTempo(
+                    tokens = generation.tokens,
+                    noTimestampsTokenId = policy.config.noTimestampsTokenId,
+                    vocabSize = tokenizer.vocabSize,
+                    windowOffsetSeconds = offset.toDouble() / WhisperOrtFrontend.SAMPLE_RATE,
+                    windowDurationSeconds = usable.toDouble() / WhisperOrtFrontend.SAMPLE_RATE,
+                ) { ids -> tokenizer.decode(ids) }
+            } else retrieval.segments
+            val textoJanela = segmentos.joinToString(" ") { it.text }
             if (pendente.isNotBlank()) {
                 // Tolerância de 0,30 s (15 passos de timestamp): o modelo quantiza
                 // em 0,02 s e pode deslocar o início; a contraprova de repetição
                 // legítima (a em 0..1 s e em 28..29 s) está a 27 s de distância.
-                val cobreOrigem = retrieval.segments.any { it.startSeconds <= pendenteOrigem + 0.30 }
+                val cobreOrigem = segmentos.any { it.startSeconds <= pendenteOrigem + 0.30 }
                 val contemTexto = textoJanela.contains(pendente.trim())
                 if (!cobreOrigem || !contemTexto) {
                     // Sem cobertura, a janela seguinte nem reexaminou o trecho; sem o
@@ -178,15 +194,17 @@ class WhisperOrtTranscriber(
             }
             pendente = retrieval.pendingText
             pendenteOrigem = retrieval.pendingFromSeconds
-            val (novoTexto, novoFim) = WhisperOrtSegments.join(texto, fim, retrieval.segments)
+            val (novoTexto, novoFim) = WhisperOrtSegments.join(texto, fim, segmentos)
             texto = novoTexto
             fim = novoFim
             results += WhisperOrtWindowResult(janela, generation, retrieval = retrieval)
             if (generation.stopReason == WhisperOrtStopReason.ERROR) {
-                return assemble(pcm, results, WhisperOrtOutcome.ERROR, texto, startedAt, featuresMillis, generation.error)
+                return assemble(pcm, results, WhisperOrtOutcome.ERROR, texto, startedAt, featuresMillis,
+                    generation.error, coveredSeconds = fim)
             }
             if (generation.stopReason == WhisperOrtStopReason.CANCELLED) {
-                return assemble(pcm, results, WhisperOrtOutcome.CANCELLED, texto, startedAt, featuresMillis, null)
+                return assemble(pcm, results, WhisperOrtOutcome.CANCELLED, texto, startedAt, featuresMillis, null,
+                    coveredSeconds = fim)
             }
             // ASW5F §2.2 — loop do decoder abortado no teto de 4 repetições:
             // devolve o texto até o início da repetição, PARCIAL/truncado, e
@@ -194,6 +212,7 @@ class WhisperOrtTranscriber(
             if (generation.stopReason == WhisperOrtStopReason.LOOP_ABORTED) {
                 return assemble(
                     pcm, results, WhisperOrtOutcome.PARTIAL, texto, startedAt, featuresMillis, null,
+                    coveredSeconds = fim,
                 )
             }
             // Avanço: o seek é absoluto (segundos). Nunca para trás.
@@ -204,7 +223,8 @@ class WhisperOrtTranscriber(
                 // Repetir o mesmo trecho não ajuda (mesma entrada, mesmo resultado),
                 // então encerra PARTIAL com diagnóstico e texto preservado.
                 return assemble(pcm, results, WhisperOrtOutcome.PARTIAL, texto, startedAt, featuresMillis,
-                    "seek não avançou (${retrieval.seekSeconds}s em offset ${offset / WhisperOrtFrontend.SAMPLE_RATE}s)")
+                    "seek não avançou (${retrieval.seekSeconds}s em offset ${offset / WhisperOrtFrontend.SAMPLE_RATE}s)",
+                    coveredSeconds = fim)
             } else {
                 semProgresso = 0
                 offset = proximo
@@ -216,7 +236,8 @@ class WhisperOrtTranscriber(
             } else {
                 "cauda final sem confirmacao (texto preservado)"
             }
-            return assemble(pcm, results, WhisperOrtOutcome.PARTIAL, texto, startedAt, featuresMillis, motivo)
+            return assemble(pcm, results, WhisperOrtOutcome.PARTIAL, texto, startedAt, featuresMillis, motivo,
+                coveredSeconds = fim)
         }
         val parcial = results.any { it.generation.stopReason == WhisperOrtStopReason.MAX_TOKENS }
         val desfecho = when {
@@ -225,7 +246,7 @@ class WhisperOrtTranscriber(
             texto.isBlank() -> WhisperOrtOutcome.NO_SPEECH
             else -> WhisperOrtOutcome.SUCCESS
         }
-        return assemble(pcm, results, desfecho, texto, startedAt, featuresMillis, null)
+        return assemble(pcm, results, desfecho, texto, startedAt, featuresMillis, null, coveredSeconds = fim)
     }
 
     /** Caminho legado: hop fixo + junção por repetição exata. */
@@ -299,6 +320,7 @@ class WhisperOrtTranscriber(
         startedAt: Long,
         featuresMillis: Long,
         error: String?,
+        coveredSeconds: Double = 0.0,
     ): WhisperOrtTranscript {
         // Coerência: fala produzida e montagem vazia é falha de junção, não
         // "sem fala". Preserva o texto das janelas e marca ERROR.
@@ -330,6 +352,7 @@ class WhisperOrtTranscriber(
             loopAbortado = loopAbort != null,
             loopMotivo = loopAbort?.motivo,
             loopTokensDescartados = results.sumOf { it.generation.loopAbort?.descartados ?: 0 },
+            coveredSeconds = coveredSeconds,
         )
     }
 
@@ -357,6 +380,12 @@ data class WhisperOrtTranscript(
     val loopAbortado: Boolean = false,
     val loopMotivo: String? = null,
     val loopTokensDescartados: Int = 0,
+    /**
+     * INT-32 — fim, em segundos (dentro do PCM desta chamada), do último trecho
+     * confirmado por tempo FECHADO. É a cobertura verdadeira: o motor de
+     * arquivo recomeça a próxima janela nela, nunca no fim da janela.
+     */
+    val coveredSeconds: Double = 0.0,
 ) {
     /** RTF = tempo de parede / tempo de áudio. */
     val realTimeFactor: Double get() = if (audioMillis <= 0) 0.0 else totalMillis.toDouble() / audioMillis
