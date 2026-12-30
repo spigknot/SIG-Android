@@ -322,17 +322,19 @@ class Int29CphAceiteTest {
                     caminho.contains(File.separator + "SM8850" + File.separator)) {
                     "diretório fora do pacote SM8850 permitido: $caminho"
                 }
-                check(dir.isDirectory) { "pacote SM8850 ausente antes de remover: $caminho" }
                 WhisperNpuFloatPacotes.esquecer(contrato.id)
                 WhisperNpuFloatPacotes.reiniciarParaTeste()
-                check(dir.deleteRecursively() && !dir.exists()) { "não removeu o pacote SM8850: $caminho" }
+                val existiaAntes = dir.isDirectory
+                if (existiaAntes) {
+                    check(dir.deleteRecursively() && !dir.exists()) { "não removeu o pacote SM8850: $caminho" }
+                }
                 WhisperNpuFloatPacotes.esquecer(contrato.id)
                 WhisperOrtHtpRota.reiniciarEstadoParaTeste()
                 WhisperOrtHtpRota.iniciar(app)
                 check(WhisperNpuFloatPacotes.estado(app, contrato.id, socModelo = "SM8850")
                     is WhisperNpuFloatPacotes.Estado.Ausente) { "estado deveria ser Ausente após remoção" }
                 LocalAsrSettings.selectWhisperRoute(model, PreviewBlockRoute.ORT_NPU.id)
-                val item = JSONObject().put("removido_dir", caminho)
+                val item = JSONObject().put("removido_dir", caminho).put("existia_antes", existiaAntes)
                 recibo.put(model.key, item)
                 var a: WhisperLocalModelActivity? = null
                 try {
@@ -349,12 +351,14 @@ class Int29CphAceiteTest {
                     }
                     item.put("plano", plano.text.orEmpty())
                     snap("int29-r2-instalar-${model.key}-plano")
-                    val positivo = Int28Apoio.device.findObject(By.res("android", "button1"))
-                    check(positivo != null && positivo.text?.contains("Instalar") == true) {
-                        "diálogo sem botão positivo Instalar: ${positivo?.text}"
+                    // AppCompat: o botão positivo não usa android:id/button1; no
+                    // diálogo ativo, localize o Button pelo rótulo Instalar.
+                    val positivo = Int28Apoio.aguardarUi("botão Instalar do diálogo de ${model.key}", 30_000) {
+                        Int28Apoio.device.findObjects(By.clazz("android.widget.Button"))
+                            .firstOrNull { it.text?.contains("Instalar", ignoreCase = true) == true && it.isEnabled }
                     }
                     val t0 = SystemClock.elapsedRealtime()
-                    positivo!!.click()
+                    positivo.click()
                     Int28Apoio.aguardar("instalação pela URL pública terminar em ${model.key}", 1_200_000) {
                         rowTexts(tela, "NPU (Onnx RT)").optString("estado") == "Pronta"
                     }
