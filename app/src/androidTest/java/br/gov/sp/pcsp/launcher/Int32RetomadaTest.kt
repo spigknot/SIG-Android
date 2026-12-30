@@ -70,11 +70,19 @@ class Int32RetomadaTest {
         else sidsArg.split(",").map { it.trim() }.filter { it.isNotEmpty() }
         val tag = args.getString("int32_tag")
             ?: ((Build.SOC_MODEL ?: "soc").lowercase() + "-" + hwName + "-" + modelo.key)
-        val rootExt = requireNotNull(app.getExternalFilesDir(null)) { "armazenamento externo indisponível" }
-        val audioDir = File(rootExt, "int32/audio")
-        val outDir = File(rootExt, "int32/resultados").apply { mkdirs() }
+        // PJA110 (Android 13): uma pasta criada por `adb shell` no Android/data
+        // fica com owner shell e o app NÃO a lê (EACCES). Se a pasta externa
+        // não for legível pelo app, usa a interna (files/int32), alimentada por
+        // `run-as`; CPH2747 continua na externa (compatível com a INT-31).
+        val rootExt = app.getExternalFilesDir(null)
+        val extBase = rootExt?.let { File(it, "int32") }
+        val base = if (extBase != null && File(extBase, "audio").isDirectory &&
+            File(extBase, "audio").canRead()
+        ) extBase else File(app.filesDir, "int32").apply { mkdirs() }
+        val audioDir = File(base, "audio")
+        val outDir = File(base, "resultados").apply { mkdirs() }
         val threads = WhisperOrtRoute.threadsEfetivos(app)
-        Log.i(TAG, "INICIO tag=$tag modelo=${modelo.key} hw=$hwName rota=${route.id} threads=$threads sids=${sids.joinToString(",")}")
+        Log.i(TAG, "INICIO tag=$tag modelo=${modelo.key} hw=$hwName rota=${route.id} threads=$threads base=$base sids=${sids.joinToString(",")}")
 
         WhisperOrtRoute.setEnabled(app, true)
         val resumo = JSONObject()
