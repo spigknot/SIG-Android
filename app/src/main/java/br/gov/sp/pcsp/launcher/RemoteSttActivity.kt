@@ -1558,7 +1558,7 @@ class RemoteSttActivity : AppCompatActivity() {
             val model = LocalAsrCatalog.whisperModelFor(modelId)
             val warn = model?.let { m ->
                 val facts = runCatching {
-                    WhisperLocalRouteFacts.collect(applicationContext, m)
+                    WhisperLocalRouteFacts.collectTela(applicationContext, m)
                 }.getOrNull()
                 val route = facts?.let { f ->
                     when (val c = WhisperSelectorPolicy.choice(
@@ -1702,7 +1702,7 @@ class RemoteSttActivity : AppCompatActivity() {
             } else if (whisperModel == null) {
                 whisperRouteError = "Modelo Whisper local desconhecido: $modelId"
             } else {
-                val facts = runCatching { WhisperLocalRouteFacts.collect(app, whisperModel) }.getOrNull()
+                val facts = runCatching { WhisperLocalRouteFacts.collectTela(app, whisperModel) }.getOrNull()
                 if (facts == null) {
                     whisperRouteError = "fatos do aparelho indisponíveis"
                 } else {
@@ -2290,7 +2290,7 @@ class RemoteSttActivity : AppCompatActivity() {
             status.text = "Falha na rota: $reason"
             return
         }
-        val facts = runCatching { WhisperLocalRouteFacts.collect(applicationContext, model) }.getOrNull()
+        val facts = runCatching { WhisperLocalRouteFacts.collectTela(applicationContext, model) }.getOrNull()
         val retry = if (facts == null) {
             WhisperSelectorPolicy.CpuRetry.None
         } else {
@@ -2439,7 +2439,7 @@ class RemoteSttActivity : AppCompatActivity() {
         reason: String,
     ) {
         if (isFinishing || isDestroyed) return
-        val facts = runCatching { WhisperLocalRouteFacts.collect(applicationContext, model) }.getOrNull()
+        val facts = runCatching { WhisperLocalRouteFacts.collectTela(applicationContext, model) }.getOrNull()
         val retry = if (facts == null) {
             WhisperSelectorPolicy.CpuRetry.None
         } else {
@@ -2620,7 +2620,7 @@ class RemoteSttActivity : AppCompatActivity() {
         if (enabled) {
             for (modelId in modelIds.distinct()) {
                 val model = LocalAsrCatalog.whisperModelFor(modelId) ?: continue
-                val facts = runCatching { WhisperLocalRouteFacts.collect(this, model) }.getOrNull()
+                val facts = runCatching { WhisperLocalRouteFacts.collectTela(this, model) }.getOrNull()
                 if (facts == null) {
                     errors[model.key] = "fatos do aparelho indisponíveis"
                     continue
@@ -6276,7 +6276,7 @@ class RemoteSttActivity : AppCompatActivity() {
         val enabled = LocalAsrCatalog.runtimeEnabled(packageName)
         val readyWhisper = if (enabled) {
             WhisperLocalModel.entries.filter { model ->
-                val facts = runCatching { WhisperLocalRouteFacts.collect(this, model) }.getOrNull()
+                val facts = runCatching { WhisperLocalRouteFacts.collectTela(this, model) }.getOrNull()
                 facts != null && WhisperLocalRoutes.decideAll(model, facts)
                     .any { it.status == WhisperRouteStatus.PRONTA }
             }.toSet()
@@ -6476,7 +6476,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 else -> null
             }
         } ?: "falha na rota NPU"
-        val facts = runCatching { WhisperLocalRouteFacts.collect(applicationContext, whisper) }.getOrNull()
+        val facts = runCatching { WhisperLocalRouteFacts.collectTela(applicationContext, whisper) }.getOrNull()
         val retry = if (facts == null) {
             WhisperSelectorPolicy.CpuRetry.None
         } else {

@@ -5,6 +5,7 @@ import androidx.annotation.VisibleForTesting
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 /**
  * R130/T03 — pacote NPU **por modelo** instalado no produto (`tiny`, `base` e
@@ -95,16 +96,105 @@ object WhisperNpuFloatPacotes {
     /** Resultado do último [estado] por modelo, para não rehashar a cada job. */
     private val verificados = ConcurrentHashMap<String, Estado>()
 
+    /**
+     * INT-29 — estado para a TELA. É decidido só pelo resultado já verificado
+     * neste processo ou pela conferência rápida; nunca dispara hash na thread
+     * chamadora. A verificação completa é agendada em segundo plano em
+     * [verificarEmSegundoPlano] e grava o resultado em [verificados].
+     */
+    internal enum class EstadoTela { PRESENTE, AUSENTE, CORROMPIDO }
+
+    private val telaLock = Any()
+    private val verificacoesTela = HashMap<String, Any>()
+    private val telaExecutor = Executors.newSingleThreadExecutor { tarefa ->
+        Thread(tarefa, "whisper-npu-tela-verificar").apply { isDaemon = true }
+    }
+
     private fun chaveMemo(modelo: String, socModelo: String?): String =
         "$modelo|${WhisperOrtHtpAdmissao.normalizarSoc(socModelo)}"
 
     /** Limpa o memo do processo (teste/instrumentação). */
     @VisibleForTesting
-    internal fun reiniciarParaTeste() = verificados.clear()
+    internal fun reiniciarParaTeste() {
+        synchronized(telaLock) {
+            verificados.clear()
+            verificacoesTela.clear()
+        }
+    }
 
     /** Esquece a verificação de um modelo (depois de instalar/reinstalar). */
     internal fun esquecer(modelo: String) {
-        verificados.keys.removeIf { it == modelo || it.startsWith("$modelo|") }
+        synchronized(telaLock) {
+            verificados.keys.removeIf { it == modelo || it.startsWith("$modelo|") }
+            verificacoesTela.keys.removeIf { it == modelo || it.startsWith("$modelo|") }
+        }
+    }
+
+    /** Resultado completo já verificado neste processo, se houver. Não hasheia. */
+    fun estadoJaVerificado(context: Context, modelo: String?, socModelo: String?): Estado? {
+        val contrato = contratoComPacote(modelo, socModelo) ?: return null
+        val memo = chaveMemo(contrato.id, socModelo)
+        return synchronized(telaLock) { verificados[memo] }
+    }
+
+    /**
+     * INT-29 — decisão pura da tela. Resultado completo já conhecido manda
+     * (inclusive `Invalido`, para um pacote reprovado continuar corrompido);
+     * sem ele, vale a conferência rápida. Nunca recebe nem lê hash.
+     */
+    internal fun estadoTela(
+        jaVerificado: Estado?,
+        diretorioExiste: Boolean,
+        rapido: Boolean,
+    ): EstadoTela = when (jaVerificado) {
+        is Estado.Pronto -> EstadoTela.PRESENTE
+        is Estado.Ausente -> EstadoTela.AUSENTE
+        is Estado.Invalido -> EstadoTela.CORROMPIDO
+        null -> when {
+            !diretorioExiste -> EstadoTela.AUSENTE
+            rapido -> EstadoTela.PRESENTE
+            else -> EstadoTela.CORROMPIDO
+        }
+    }
+
+    /**
+     * INT-29 — agenda UMA verificação completa por modelo/processo, sem nunca
+     * bloquear quem chamou. O resultado (Pronto ou Invalido) fica em
+     * [verificados] e passa a valer para a próxima leitura de tela; um
+     * `Invalido` nunca é sobrescrito pela conferência rápida.
+     */
+    internal fun verificarEmSegundoPlano(
+        context: Context,
+        modelo: String?,
+        socModelo: String?,
+    ): Boolean {
+        val contrato = contratoComPacote(modelo, socModelo) ?: return false
+        val memo = chaveMemo(contrato.id, socModelo)
+        val token = Any()
+        synchronized(telaLock) {
+            if (verificados.containsKey(memo) || verificacoesTela.containsKey(memo)) return false
+            verificacoesTela[memo] = token
+        }
+        val ctx = context.applicationContext ?: context
+        val agendou = runCatching {
+            telaExecutor.execute {
+                val estado = runCatching {
+                    estadoEm(dirDoModelo(ctx, contrato.id, socModelo), contrato, socModelo = socModelo)
+                }.getOrNull()
+                synchronized(telaLock) {
+                    if (verificacoesTela[memo] === token) {
+                        if (estado != null) verificados[memo] = estado
+                        verificacoesTela.remove(memo)
+                    }
+                }
+            }
+        }.isSuccess
+        if (!agendou) {
+            synchronized(telaLock) {
+                if (verificacoesTela[memo] === token) verificacoesTela.remove(memo)
+            }
+        }
+        return agendou
     }
 
     /**
@@ -158,10 +248,11 @@ object WhisperNpuFloatPacotes {
         val contrato = contratoComPacote(modelo, socModelo)
             ?: return Estado.Ausente("modelo sem pacote por modelo neste SoC: $modelo ($socModelo)")
         val memo = chaveMemo(contrato.id, socModelo)
-        verificados[memo]?.let { return it }
+        synchronized(telaLock) { verificados[memo]?.let { return it } }
         val estado = estadoEm(dirDoModelo(context, contrato.id, socModelo), contrato, hash, socModelo)
-        verificados[memo] = estado
-        return estado
+        return synchronized(telaLock) {
+            verificados.putIfAbsent(memo, estado) ?: estado
+        }
     }
 
     /**
