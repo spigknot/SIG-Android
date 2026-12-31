@@ -197,7 +197,9 @@ class WhisperOrtTranscriber(
             val (novoTexto, novoFim) = WhisperOrtSegments.join(texto, fim, segmentos)
             texto = novoTexto
             fim = novoFim
-            results += WhisperOrtWindowResult(janela, generation, retrieval = retrieval)
+            results += WhisperOrtWindowResult(
+                janela, generation, retrieval = retrieval, publishedSegments = segmentos,
+            )
             if (generation.stopReason == WhisperOrtStopReason.ERROR) {
                 return assemble(pcm, results, WhisperOrtOutcome.ERROR, texto, startedAt, featuresMillis,
                     generation.error, coveredSeconds = fim)
@@ -410,6 +412,8 @@ data class WhisperOrtWindowResult(
     val window: WhisperOrtWindow,
     val generation: WhisperOrtGeneration,
     val retrieval: WhisperOrtSegments.Retrieval? = null,
+    /** INT-34 — segmentos que realmente entraram no texto desta janela. */
+    val publishedSegments: List<WhisperOrtSegments.Segment> = emptyList(),
     val attempts: Int = 1,
     val firstFault: WhisperOrtFault? = null,
 )

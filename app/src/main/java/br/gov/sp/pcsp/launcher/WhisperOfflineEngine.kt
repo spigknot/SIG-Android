@@ -44,6 +44,12 @@ data class WhisperOfflineRedo(
     val outcome: String,
 )
 
+/** INT-34 — uma janela de retomada em que a reescuta inicial foi descartada (sem texto). */
+data class WhisperOfflineDescarte(
+    val trecho: Int,
+    val palavras: Int,
+)
+
 /**
  * Relatório de uma transcrição de ARQUIVO, sem texto nem áudio. É o "recibo"
  * do motor novo: rota efetiva, parâmetros, divisões e replays de capacidade.
@@ -67,6 +73,8 @@ data class WhisperOfflineReport(
     val partialShrank: Boolean = false,
     /** Notas dos cortes de bloco (pausa/mais silencioso), sem texto. */
     val cutNotes: List<String> = emptyList(),
+    /** INT-34 — descartes da reescuta na retomada, sem texto. */
+    val dedupeDescartes: List<WhisperOfflineDescarte> = emptyList(),
 )
 
 internal sealed class WhisperOfflineChunk {
@@ -84,8 +92,11 @@ internal sealed class WhisperOfflineChunk {
          * INT-32 — o parcial veio de uma janela com repetição cortada
          * (`LOOP_ABORTED`), não de limite de tokens ou de outro motivo. Pausa
          * saltada só por causa dessa retomada é silêncio, não perda.
+         * INT-34 — [wordEndMs] traz o fim estimado de cada palavra do texto,
+         * relativo ao início da janela (null = estimativa proporcional).
          */
         val loopAbortado: Boolean = false,
+        val wordEndMs: List<Long>? = null,
     ) : WhisperOfflineChunk()
 
     data class Failure(
@@ -231,6 +242,7 @@ class WhisperOfflineEngine internal constructor(
         val decisions = ArrayList<WhisperOfflineChunkDecision>()
         val capacityNotes = ArrayList<String>()
         val cutNotes = ArrayList<String>()
+        val dedupeDescartes = ArrayList<WhisperOfflineDescarte>()
         var forcedCuts = 0
         var lastProgress = -1
         fun emitProgress(p: Int) {
@@ -251,6 +263,7 @@ class WhisperOfflineEngine internal constructor(
                 redone = d?.redone ?: emptyList(),
                 partialShrank = partialShrank,
                 cutNotes = cutNotes.toList(),
+                dedupeDescartes = dedupeDescartes.toList(),
             )
         }
         emitProgress(0)
@@ -354,21 +367,48 @@ class WhisperOfflineEngine internal constructor(
                         }
                     }
                     is WhisperOfflineChunk.Text -> {
-                        if (!(result.noSpeech || result.text.isBlank())) {
-                            allNoSpeech = false
-                            if (accumulated.isNotEmpty()) accumulated.append(' ')
-                            accumulated.append(result.text.trim())
+                        val retomadaDeLoop = pendenciaLoop != null
+                        val textoBruto = result.text
+                        val covDeclarada = if (result.partial) {
+                            (result.coveredSamples ?: cut).coerceIn(0, cut)
+                        } else {
+                            cut
                         }
+                        // Só é "vazia" a janela que se apresentaria como coberta
+                        // (parcial que declara o fim do bloco, ou resultado sem
+                        // parcial). Um parcial que já informa cobertura menor
+                        // continua no caminho da INT-33, com o motivo original.
+                        val janelaVaziaSuspeita = retomadaDeLoop && textoBruto.isBlank() &&
+                            covDeclarada >= cut && !WhisperSilenceCut.isOnlySilence(chunk, 0, cut)
                         result.replay?.let { motivo ->
                             capacityNotes += "trecho $chunks: $motivo"
                         }
                         decisions += WhisperOfflineChunkDecision(chunks, result.route, result.replay)
                         val winStart = start
                         val winEnd = start + cut
-                        val covRel = if (result.partial) {
-                            (result.coveredSamples ?: cut).coerceIn(0, cut)
-                        } else {
-                            cut
+                        val covRel = when {
+                            janelaVaziaSuspeita -> 0
+                            else -> covDeclarada
+                        }
+                        // INT-34 — a reescuta só pode ser descontada do texto NOVO
+                        // da janela que retoma uma repetição. Texto vazio de uma
+                        // janela de retomada com fala não paga cobertura (abaixo).
+                        val dedupe = if (retomadaDeLoop && textoBruto.isNotBlank()) {
+                            WhisperRetomadaDedupe.aplicar(
+                                textoAnterior = accumulated.toString(),
+                                textoNovo = textoBruto,
+                                temposFimMs = result.wordEndMs,
+                                duracaoCobertaMs = covRel.toLong() * 1000L / 16_000L,
+                            )
+                        } else null
+                        if (dedupe?.encontrou == true) {
+                            dedupeDescartes += WhisperOfflineDescarte(chunks, dedupe.palavrasDescartadas)
+                        }
+                        val textoNovo = dedupe?.textoNovo ?: textoBruto.trim()
+                        if (!result.noSpeech && textoNovo.isNotEmpty()) {
+                            allNoSpeech = false
+                            if (accumulated.isNotEmpty()) accumulated.append(' ')
+                            accumulated.append(textoNovo)
                         }
                         val covAbs = winStart + covRel
                         // A cobertura desta janela primeiro paga o que já estava
@@ -381,16 +421,21 @@ class WhisperOfflineEngine internal constructor(
                             }
                         }
                         var advance = cut
-                        if (result.partial) {
-                            val motivo = result.partialReason?.takeIf { it.isNotBlank() } ?: "resultado parcial"
-                            if (covAbs > regiaoCobertaAbs) {
+                        if (result.partial || janelaVaziaSuspeita) {
+                            val motivo = result.partialReason?.takeIf { it.isNotBlank() }
+                                ?: if (janelaVaziaSuspeita) "retomada sem texto" else "resultado parcial"
+                            // Uma retomada vazia com fala é recuperável como a
+                            // repetição cortada: a dívida continua e só o fluxo
+                            // limitado de nova tentativa/aviso pode encerrá-la.
+                            val recuperavel = result.loopAbortado || janelaVaziaSuspeita
+                            if (!janelaVaziaSuspeita && covAbs > regiaoCobertaAbs) {
                                 regiaoCobertaAbs = covAbs
                                 retomadasRegiao = 0
                             }
                             // INT-33 — só a repetição cortada é recuperável. Os
                             // outros motivos têm o aviso da base preservado mesmo
                             // quando a retomada reexamina todo o áudio.
-                            if (!result.loopAbortado) {
+                            if (!recuperavel) {
                                 hadPartial = true
                                 if (covRel < cut) {
                                     val baseFim = WhisperSilenceCut.nextPauseEnd(chunk, covRel) ?: cut
@@ -455,7 +500,7 @@ class WhisperOfflineEngine internal constructor(
                                             limiteJanelaAbs = winStart + janelaMenor!!
                                             advance = 0
                                         }
-                                        if (result.loopAbortado) {
+                                        if (recuperavel) {
                                             // Dívida recuperável: só a repetição
                                             // cortada pode deixar de ser parcial,
                                             // e só quando uma janela posterior
@@ -498,7 +543,7 @@ class WhisperOfflineEngine internal constructor(
                                                 p.inicioAbs = skipAbs
                                             }
                                         }
-                                        if (result.loopAbortado && skipRel < cut &&
+                                        if (recuperavel && skipRel < cut &&
                                             !WhisperSilenceCut.isOnlySilence(chunk, skipRel, cut)
                                         ) {
                                             val existente = pendenciaLoop
@@ -1080,6 +1125,7 @@ internal class OrtOfflineBackend(
         return when (val r = producer.transcribe(pkg, request)) {
             is WhisperOrtTranscriptionProducer.Outcome.Done -> {
                 val t = r.transcript
+                val temposFimMs = WhisperRetomadaDedupe.temposFimMs(t.text, t.windows)
                 when (t.outcome) {
                     WhisperOrtOutcome.CANCELLED -> WhisperOfflineChunk.Cancelled()
                     WhisperOrtOutcome.ERROR -> WhisperOfflineChunk.Failure(
@@ -1107,6 +1153,7 @@ internal class OrtOfflineBackend(
                             coveredSamples = cobertas,
                             partialReason = motivo,
                             loopAbortado = t.loopAbortado,
+                            wordEndMs = temposFimMs,
                         )
                     }
                     WhisperOrtOutcome.NO_SPEECH, WhisperOrtOutcome.NO_AUDIO -> WhisperOfflineChunk.Text(
@@ -1119,6 +1166,7 @@ internal class OrtOfflineBackend(
                         text = t.text,
                         route = r.rotaEfetiva,
                         replay = r.replay,
+                        wordEndMs = temposFimMs,
                     )
                 }
             }

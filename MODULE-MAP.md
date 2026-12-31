@@ -128,6 +128,7 @@ também é bloqueado.
 |---|---|
 | `FfmpegPreviewSeekQueue.kt` | Destino mais recente, debounce e serialização das buscas da prévia. |
 | `WhisperPartialText.kt` | INT-12 §3: regra única do texto visível de resultado parcial do Whisper (`classificar`/`resultado`/`falhaDoMotor`) — faltou texto, só não confirmadas, desconhecido e a frase de "Refinar gravação" só quando o botão é oferecido; o detalhe técnico fica no outcome/recibo/log. |
+| `WhisperRetomadaDedupe.kt` | INT-34: junção da retomada após repetição — corta do texto novo a reescuta do maior sufixo de ≥4 palavras dentro dos primeiros 16 tokens e 8,0 s; estima tempos de palavra dos segmentos fechados do ORT; puro, sem texto em log. |
 | `SttResponseParsers.kt` | Parsing das respostas STT (REST, SSE e WS). |
 | `GeminiSttProtocol.kt` | Contratos puros Files/Interactions/Live do Gemini Transcribe. |
 | `SttRequestBuilders.kt` | Contratos de requisição REST/WS por provedor (URL, header, form). |

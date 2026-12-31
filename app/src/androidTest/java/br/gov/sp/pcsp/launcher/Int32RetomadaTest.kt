@@ -161,6 +161,10 @@ class Int32RetomadaTest {
                     }
                     val params = JSONObject()
                     for ((k, v) in rep.params) params.put(k, v ?: JSONObject.NULL)
+                    val descartes = JSONArray()
+                    for (d in rep.dedupeDescartes) {
+                        descartes.put(JSONObject().put("trecho", d.trecho).put("palavras", d.palavras))
+                    }
                     recibo.put("report", JSONObject()
                         .put("modelId", rep.modelId).put("routeId", rep.routeId)
                         .put("language", rep.language).put("elapsedMs", rep.elapsedMs)
@@ -170,7 +174,8 @@ class Int32RetomadaTest {
                         .put("params", params)
                         .put("chunks", chunks)
                         .put("segments", rep.segments.size).put("gaps", rep.gaps.size)
-                        .put("redone", rep.redone.size))
+                        .put("redone", rep.redone.size)
+                        .put("dedupeDescartes", descartes))
                 }
                 recibo.put("status", "DONE")
             } catch (t: Throwable) {
