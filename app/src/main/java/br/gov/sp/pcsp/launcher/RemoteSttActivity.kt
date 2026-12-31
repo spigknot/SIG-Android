@@ -66,6 +66,7 @@ import br.gov.sp.pcsp.launcher.livestream.LiveServerUpload
 import br.gov.sp.pcsp.launcher.livestream.LiveServerUploadKind
 import br.gov.sp.pcsp.launcher.livestream.LiveServerUploadResult
 import br.gov.sp.pcsp.launcher.livestream.LiveServerSpeechProbe
+import br.gov.sp.pcsp.launcher.livestream.LiveServerSpeechVerdict
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockFilterVadGate
 import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechGate
 import okhttp3.Call
@@ -407,6 +408,8 @@ class RemoteSttActivity : AppCompatActivity() {
     private val liveServerCalls = HashMap<Long, Call>()
     @Volatile private var liveServerPreviewCall: Call? = null
     private var liveServerPreviewCallId = -1L
+    /** INT-38 — veredito/tempo de cada checagem de resposta vazia, no recibo. */
+    private val liveServerSpeechChecks = ArrayList<JSONObject>()
     /** Replay só do APK de aceite (sem microfone): lido em runLiveMicLoop. */
     @Volatile private var liveServerReplay: ShortArray? = null
     @Volatile internal var liveServerReplaySamples = 0
@@ -3082,6 +3085,7 @@ class RemoteSttActivity : AppCompatActivity() {
                 liveServerCalls.clear()
                 liveServerPreviewCall = null
                 liveServerPreviewCallId = -1L
+                liveServerSpeechChecks.clear()
             }
             runOnUiThread { updateLiveTerminalText() }
             liveThread = Thread { runLiveMicLoop() }.also { it.start() }
@@ -4524,6 +4528,9 @@ class RemoteSttActivity : AppCompatActivity() {
             .put("micFailed", liveServerMicFailed)
             .put("retainedPcmBytes", s.retainedPcmBytes)
             .put("peakRetainedPcmBytes", s.peakRetainedPcmBytes)
+            .put("nativeInstalled", NativeDependencyManager.isInstalled(this))
+            .put("sileroModelBytes", NativeDependencyManager.sileroModelFile(this).let { if (it.isFile) it.length() else 0L })
+            .put("speechChecks", synchronized(liveServerLock) { JSONArray(liveServerSpeechChecks) })
             .toString()
     }
 
@@ -4723,22 +4730,15 @@ class RemoteSttActivity : AppCompatActivity() {
         if (!wanted) return
         val result: LiveServerUploadResult = try {
             val text = sendLiveServerUpload(session, upload)
-            // INT-37 — a porta Silero só roda DEPOIS de resposta vazia de um
-            // definitivo, já fora da thread principal (estamos no executor de
-            // upload), com prazo. O áudio já foi enviado antes disto.
-            if (upload.kind == LiveServerUploadKind.FINAL && text.isBlank() &&
-                LiveServerSpeechProbe.saysNoSpeech(
-                    gate = liveServerSpeechGate(),
-                    pcm16le = upload.pcm,
-                    wsSample = upload.startMs * 16L,
-                    weSample = upload.endMs * 16L,
-                    timeoutMs = LIVE_SERVER_SPEECH_CHECK_TIMEOUT_MS,
-                )
-            ) {
-                LiveServerUploadResult.EmptyNoSpeech
-            } else {
-                LiveServerUploadResult.Success(text)
+            // INT-38 — a porta Silero só roda DEPOIS de resposta vazia de um
+            // definitivo, em pool assíncrono próprio. O envio do próximo
+            // trecho e o Cancelar não esperam a checagem. O áudio já foi
+            // enviado antes de o detector ser agendado.
+            if (upload.kind == LiveServerUploadKind.FINAL && text.isBlank()) {
+                scheduleLiveServerSpeechCheck(session, upload)
+                return
             }
+            LiveServerUploadResult.Success(text)
         } catch (e: Throwable) {
             Log.i(TAG, "live_server_upload id=${upload.id} kind=${upload.kind} attempt=${upload.attempt} falhou: ${e.javaClass.simpleName}")
             if (isLiveServerConnectionFailure(e)) {
@@ -4747,8 +4747,66 @@ class RemoteSttActivity : AppCompatActivity() {
                 LiveServerUploadResult.Failure
             }
         }
+        deliverLiveServerUploadResult(session, upload, result)
+    }
+
+    private fun deliverLiveServerUploadResult(
+        session: LiveServerLiveSession,
+        upload: LiveServerUpload,
+        result: LiveServerUploadResult,
+    ) {
         synchronized(liveServerLock) {
             if (session === liveServerSession) session.onUploadResult(upload.id, result)
+        }
+    }
+
+    private class LiveServerSpeechCheckKey(val session: LiveServerLiveSession, val blockIndex: Int)
+
+    private fun scheduleLiveServerSpeechCheck(session: LiveServerLiveSession, upload: LiveServerUpload) {
+        val key = LiveServerSpeechCheckKey(session, upload.blockIndex)
+        val gate = try { liveServerSpeechGate() } catch (_: Throwable) { null }
+        val started = LiveServerSpeechProbe.submit(
+            key = key,
+            gate = gate,
+            pcm16le = upload.pcm,
+            wsSample = upload.startMs * 16L,
+            weSample = upload.endMs * 16L,
+            timeoutMs = LIVE_SERVER_SPEECH_CHECK_TIMEOUT_MS,
+        ) { verdict, elapsedMs ->
+            val check = JSONObject()
+                .put("block", upload.blockIndex)
+                .put("attempt", upload.attempt)
+                .put("uploadId", upload.id)
+                .put("result", verdict.name)
+                .put("elapsedMs", elapsedMs)
+            synchronized(liveServerLock) { liveServerSpeechChecks.add(check) }
+            Log.i(
+                TAG,
+                "live_server_speech_check block=${upload.blockIndex} attempt=${upload.attempt} " +
+                    "id=${upload.id} result=${verdict.name} elapsed_ms=$elapsedMs",
+            )
+            val result = when (verdict) {
+                LiveServerSpeechVerdict.SPEECH -> LiveServerUploadResult.EmptySpeech
+                LiveServerSpeechVerdict.NO_SPEECH -> LiveServerUploadResult.EmptyNoSpeech
+                LiveServerSpeechVerdict.DOUBT -> LiveServerUploadResult.EmptyDoubt
+            }
+            deliverLiveServerUploadResult(session, upload, result)
+        }
+        if (!started) {
+            val check = JSONObject()
+                .put("block", upload.blockIndex)
+                .put("attempt", upload.attempt)
+                .put("uploadId", upload.id)
+                .put("result", LiveServerSpeechVerdict.DOUBT.name)
+                .put("elapsedMs", 0L)
+                .put("notStarted", true)
+            synchronized(liveServerLock) { liveServerSpeechChecks.add(check) }
+            Log.i(
+                TAG,
+                "live_server_speech_check block=${upload.blockIndex} attempt=${upload.attempt} " +
+                    "id=${upload.id} result=DOUBT elapsed_ms=0 not_started=true",
+            )
+            deliverLiveServerUploadResult(session, upload, LiveServerUploadResult.EmptyDoubt)
         }
     }
 
@@ -10282,7 +10340,7 @@ class RemoteSttActivity : AppCompatActivity() {
         /** INT-36 §2.5 — espera máxima pelo dreno do AudioRecord no Parar (fora da thread principal). */
         private const val LIVE_SERVER_STOP_DRAIN_TIMEOUT_MS = 500L
         /** INT-37 — prazo da porta Silero depois de resposta vazia; estourou = dúvida (avisa). */
-        private const val LIVE_SERVER_SPEECH_CHECK_TIMEOUT_MS = 1_500L
+    private const val LIVE_SERVER_SPEECH_CHECK_TIMEOUT_MS = 4_000L
         /** INT-36 §2.6 — aviso na tela depois de dois definitivos seguidos sem conexão. */
         private const val LIVE_SERVER_CONNECTION_WARNING =
             "Sem conexão com o servidor: trechos seguidos ficaram sem transcrição. A gravação continua."

@@ -215,6 +215,7 @@ class Int36LiveServerProofTest {
                 mock = s
                 prefs().edit().putString("remote_base", "http://127.0.0.1:${s.port}").commit()
                 rec.put("serverUrl", "MockWebServer local (200 vazio)")
+                rec.put("emptyResponseBody", "{\"text\":\"\"}")
             }
             "500" -> {
                 val s = MockWebServer()
@@ -552,7 +553,15 @@ class Int36LiveServerProofTest {
         val lenMs = args.getString("int36_len_ms")?.toLongOrNull()
             ?: error("int36_len_ms ausente (duração da sessão sintética tocada)")
         val tailMs = args.getString("int36_tail_ms")?.toLongOrNull() ?: 800L
+        val proxyOn = args.getString("int36_proxy") != "0"
         rec.put("sid", sid).put("auto", auto).put("leadMs", leadMs).put("lenMs", lenMs).put("tailMs", tailMs)
+            .put("proxyOn", proxyOn)
+        val p = if (proxyOn) ProofServer() else null
+        p?.start()
+        if (p != null) {
+            prefs().edit().putString("remote_base", p.baseUrl())
+                .putString("token", "int36-$out-${SystemClock.elapsedRealtime()}").commit()
+        }
         val started = startActivity()
         try {
             applyCleanUi(started)
@@ -602,11 +611,16 @@ class Int36LiveServerProofTest {
             rec.put("screenText", screenText)
             rec.put("receipt", JSONObject(started.liveServerReceiptJson()))
             rec.put("statusText", started.liveServerStatusTextForProof())
+            if (p != null) rec.put("proxy", p.snapshot())
             if (shots) screenshots.put(saveScreenshot(File(File(app.filesDir, "int36/screens"), "$out-conclusao.png")))
             copyRecorded(started, recordedDir, out, rec)
         } finally {
             try {
                 inst.runOnMainSync { started.finish() }
+            } catch (_: Throwable) {
+            }
+            try {
+                p?.server?.shutdown()
             } catch (_: Throwable) {
             }
         }
@@ -818,6 +832,7 @@ class Int36LiveServerProofTest {
                                 .put("finalLike", isFinal)
                                 .put("status", resp.code)
                                 .put("responseBytes", rbBody.size)
+                                .put("responseBody", rbBody.toString(Charsets.UTF_8))
                                 .put("ts", SystemClock.elapsedRealtime())
                             recorded.add(entry)
                             return MockResponse().setResponseCode(resp.code)

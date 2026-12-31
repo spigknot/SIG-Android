@@ -53,7 +53,7 @@ class Int37LiveServerContractTest {
         assertFalse("não depende de Whisper local", gate.contains("WhisperLocal"))
         assertTrue(
             "prazo da checagem explícito e curto",
-            src.contains("private const val LIVE_SERVER_SPEECH_CHECK_TIMEOUT_MS = 1_500L"),
+            src.contains("private const val LIVE_SERVER_SPEECH_CHECK_TIMEOUT_MS = 4_000L"),
         )
     }
 
@@ -62,7 +62,7 @@ class Int37LiveServerContractTest {
         val src = activitySource()
         val upload = bodyOf(src, "private fun runLiveServerUpload(", "private fun isLiveServerConnectionFailure(")
         val sendAt = upload.indexOf("sendLiveServerUpload(session, upload)")
-        val probeAt = upload.indexOf("LiveServerSpeechProbe.saysNoSpeech(")
+        val probeAt = upload.indexOf("LiveServerSpeechProbe.submit(")
         assertTrue("o áudio é enviado antes da checagem", sendAt >= 0 && probeAt > sendAt)
         assertTrue("só definitivo", upload.contains("upload.kind == LiveServerUploadKind.FINAL"))
         assertTrue("só depois de resposta vazia", upload.contains("text.isBlank()"))
@@ -78,7 +78,7 @@ class Int37LiveServerContractTest {
         assertEquals(
             "o probe só aparece no caminho de upload",
             1,
-            Regex("LiveServerSpeechProbe\\.saysNoSpeech\\(").findAll(src).count(),
+            Regex("LiveServerSpeechProbe\\.submit\\(").findAll(src).count(),
         )
         // O casamento com o read() do documento: o caminho de upload jamais é chamado direto da UI.
         assertFalse(upload.contains("runOnUiThread"))

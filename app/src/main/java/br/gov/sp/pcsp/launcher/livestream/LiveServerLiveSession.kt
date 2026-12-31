@@ -42,11 +42,16 @@ import java.io.ByteArrayOutputStream
  *   [connectionWarning] sem interromper a captura.
  * - **INT-37:** a Activity roda a porta Silero por bloco só depois de uma
  *   resposta vazia do definitivo. `NoSpeech` chega como
- *   [LiveServerUploadResult.EmptyNoSpeech]: sem prévia com texto e sem fala ou
- *   dúvida anterior no trecho, confirma vazio sem aviso. Com fala, prévia com
- *   texto ou detector ausente/falho/lento (dúvida) vale a regra da INT-36, e o
- *   aviso passa a dizer que o servidor não devolveu texto — "falha no servidor"
- *   fica só para erro real (HTTP/transporte).
+ *   [LiveServerUploadResult.EmptyNoSpeech]: sem prévia com texto e sem fala
+ *   anterior no trecho, confirma vazio sem aviso. Com fala ou prévia com
+ *   texto vale a regra da INT-36, e o aviso passa a dizer que o servidor não
+ *   devolveu texto — "falha no servidor" fica só para erro real
+ *   (HTTP/transporte).
+ * - **INT-38:** o detector tem três vereditos. Só [LiveServerSpeechVerdict.SPEECH]
+ *   marca o trecho; [LiveServerSpeechVerdict.DOUBT] continua contando tentativa
+ *   sem marcar fala. Dúvida seguida de `NoSpeech` confirmam vazio sem aviso;
+ *   duas dúvidas, dúvida→fala, fala→`NoSpeech` e fala→dúvida avisam que o
+ *   servidor não devolveu texto.
  */
 class LiveServerLiveSession(
     previewIntervalMs: Long = 1_000L,
@@ -211,19 +216,23 @@ class LiveServerLiveSession(
             is LiveServerUploadResult.Success -> {
                 val clean = result.text.trim()
                 if (clean.isEmpty()) {
-                    // Resposta 200 vazia sem veredito NoSpeech do detector:
-                    // fala, prévia com texto ou dúvida. Regra da INT-36.
-                    handleEmptyFinal(block, noSpeech = false)
+                    // Resposta 200 vazia sem veredito do detector: dúvida.
+                    handleEmptyFinal(block, LiveServerSpeechVerdict.DOUBT)
                 } else {
                     confirmFinal(block, clean)
                 }
                 changed = true
             }
             LiveServerUploadResult.EmptyNoSpeech -> {
-                // INT-37 — 200 vazio e a porta Silero (rodada depois da
-                // resposta) não encontrou fala: conclui vazio, sem aviso, se
-                // não há prévia com texto nem fala/dúvida anterior.
-                handleEmptyFinal(block, noSpeech = true)
+                handleEmptyFinal(block, LiveServerSpeechVerdict.NO_SPEECH)
+                changed = true
+            }
+            LiveServerUploadResult.EmptySpeech -> {
+                handleEmptyFinal(block, LiveServerSpeechVerdict.SPEECH)
+                changed = true
+            }
+            LiveServerUploadResult.EmptyDoubt -> {
+                handleEmptyFinal(block, LiveServerSpeechVerdict.DOUBT)
                 changed = true
             }
             LiveServerUploadResult.Failure, LiveServerUploadResult.ConnectionFailure -> {
@@ -249,15 +258,18 @@ class LiveServerLiveSession(
     }
 
     /**
-     * INT-37 — definitivo voltou vazio. Só confirma vazio sem aviso quando a
-     * porta Silero disse `NoSpeech` para o bloco, não há prévia com texto e
-     * este trecho não teve fala/dúvida anterior. Nos demais casos mantém a
-     * regra da INT-36: mais uma tentativa; persistindo vazia, fica
-     * `UNCONFIRMED` com o aviso próprio de resposta sem texto (não é falha do
-     * servidor), mantendo a prévia.
+     * INT-37/INT-38 — definitivo voltou vazio. Só confirma vazio sem aviso
+     * quando o veredito é `NO_SPEECH`, não há prévia com texto e este trecho
+     * nunca teve fala detectada. Só `SPEECH` marca o trecho; `DOUBT` não.
+     * Nos demais casos: mais uma tentativa; persistindo vazia, fica
+     * `UNCONFIRMED` com o aviso próprio de resposta sem texto (nunca "falha no
+     * servidor"), mantendo a prévia.
      */
-    private fun handleEmptyFinal(block: Block, noSpeech: Boolean) {
-        if (noSpeech && block.previewText.isNullOrBlank() && !block.speechSuspected) {
+    private fun handleEmptyFinal(block: Block, verdict: LiveServerSpeechVerdict) {
+        if (verdict == LiveServerSpeechVerdict.SPEECH) block.speechSuspected = true
+        if (verdict == LiveServerSpeechVerdict.NO_SPEECH &&
+            block.previewText.isNullOrBlank() && !block.speechSuspected
+        ) {
             block.state = LiveServerBlockState.CONFIRMED
             block.finalText = ""
             block.previewText = null
@@ -265,7 +277,6 @@ class LiveServerLiveSession(
             consecutiveConnectionFailures = 0
             return
         }
-        block.speechSuspected = true
         if (block.attempts < MAX_FINAL_ATTEMPTS) {
             block.attempts += 1
             emitFinal(block)
@@ -470,7 +481,7 @@ class LiveServerLiveSession(
         var silent: Boolean = false
         /** INT-37 — motivo do gap quando UNCONFIRMED (null = FAILURE_REASON). */
         var gapReason: String? = null
-        /** INT-37 — este trecho já teve fala/dúvida; `NoSpeech` posterior não o zera. */
+        /** INT-38 — este trecho já teve fala explícita; `NoSpeech` posterior não o zera. */
         var speechSuspected: Boolean = false
     }
 
@@ -517,6 +528,10 @@ sealed class LiveServerUploadResult {
      * rodada pela Activity só depois dessa resposta, disse `NoSpeech`.
      */
     data object EmptyNoSpeech : LiveServerUploadResult()
+    /** INT-38 — o detector encontrou fala explícita; marca o trecho (só este veredito marca). */
+    data object EmptySpeech : LiveServerUploadResult()
+    /** INT-38 — porta ausente, `Failure`, exceção ou prazo: não marca fala e mantém o aviso. */
+    data object EmptyDoubt : LiveServerUploadResult()
     /** Falta de conexão com o servidor (rede/timeout): conta no aviso de dois trechos seguidos. */
     object ConnectionFailure : LiveServerUploadResult()
     /** Qualquer outra falha (HTTP, resposta inválida, etc.). */

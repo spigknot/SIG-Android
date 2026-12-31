@@ -89,6 +89,15 @@ class Int37LiveServerSilenceTest {
         Class.forName("br.gov.sp.pcsp.launcher.livestream.LiveServerUploadResult\$EmptyNoSpeech")
             .getField("INSTANCE").get(null) as LiveServerUploadResult
 
+    /** INT-38 — vereditos explicitos de fala e duvida do detector. */
+    private fun emptySpeech(): LiveServerUploadResult =
+        Class.forName("br.gov.sp.pcsp.launcher.livestream.LiveServerUploadResult\$EmptySpeech")
+            .getField("INSTANCE").get(null) as LiveServerUploadResult
+
+    private fun emptyDoubt(): LiveServerUploadResult =
+        Class.forName("br.gov.sp.pcsp.launcher.livestream.LiveServerUploadResult\$EmptyDoubt")
+            .getField("INSTANCE").get(null) as LiveServerUploadResult
+
     // ------------------------------------------------------------- sinais
 
     /** Ruído de sala não digital: uniforme ±700 ≈ RMS −38 dBFS (o microfone real nunca dá zero). */
@@ -295,7 +304,7 @@ class Int37LiveServerSilenceTest {
     fun `fala baixa com resposta vazia tenta de novo e avisa que o servidor nao devolveu texto`() {
         val fake = Fake()
         val session = LiveServerLiveSession(30_000L, fake)
-        val runner = Runner(session, fake) { LiveServerUploadResult.Success("") }
+        val runner = Runner(session, fake) { emptySpeech() }
         val audio = lowSpeech(8_000)
 
         runner.feed(audio)
@@ -316,8 +325,8 @@ class Int37LiveServerSilenceTest {
         val fake = Fake()
         val session = LiveServerLiveSession(30_000L, fake)
         // Sem veredito NoSpeech do detector (ausente/falhou/lento), a Activity
-        // entrega Success("") — a dúvida conta como fala e avisa.
-        val runner = Runner(session, fake) { LiveServerUploadResult.Success("") }
+        // entrega EmptyDoubt — a dúvida mantém o aviso.
+        val runner = Runner(session, fake) { emptyDoubt() }
         val audio = roomNoise(8_000, seed = 23L)
 
         runner.feed(audio)
@@ -335,7 +344,7 @@ class Int37LiveServerSilenceTest {
         val fake = Fake()
         val session = LiveServerLiveSession(30_000L, fake)
         val runner = Runner(session, fake) { u ->
-            if (u.attempt == 1) LiveServerUploadResult.Success("") else emptyNoSpeech()
+            if (u.attempt == 1) emptySpeech() else emptyNoSpeech()
         }
 
         runner.feed(lowSpeech(8_000))
@@ -398,7 +407,7 @@ class Int37LiveServerSilenceTest {
 
         // Resultado atrasado do detector/servidor não muda nada e não reenvia.
         session.onUploadResult(pending.id, emptyNoSpeech())
-        session.onUploadResult(pending.id, LiveServerUploadResult.Success(""))
+        session.onUploadResult(pending.id, emptyDoubt())
         assertEquals(LiveServerPhase.CANCELLED, session.phase)
         assertEquals(1, fake.finals().size)
         assertEquals(0, fake.concluded)
