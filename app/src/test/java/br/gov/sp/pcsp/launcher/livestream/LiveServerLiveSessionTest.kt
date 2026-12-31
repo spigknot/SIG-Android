@@ -422,7 +422,11 @@ class LiveServerLiveSessionTest {
         session.onUploadResult(final.id, LiveServerUploadResult.Failure)
         assertEquals("cancelado não faz nova tentativa", 1, fake.finals().size)
         session.onUploadResult(final.id, LiveServerUploadResult.Success("NÃO PODE"))
-        assertEquals("", session.displayText)
+        // INT-36 §2.3 — o trecho pendente fica marcado com o intervalo; sem
+        // prévia recebida, o aviso é a única saída. Cancelar antes de parar
+        // continua sem marcar nada (teste seguinte).
+        assertEquals("(cancelado; sem transcrição 0-10000 ms)", session.displayText)
+        assertEquals(listOf(LiveServerGap(0L, 10_000L, "cancelado")), session.gaps)
         assertEquals(0, fake.concluded)
         session.stop()
         assertEquals(LiveServerPhase.CANCELLED, session.phase)

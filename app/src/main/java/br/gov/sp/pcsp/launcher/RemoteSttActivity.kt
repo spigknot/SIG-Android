@@ -408,6 +408,11 @@ class RemoteSttActivity : AppCompatActivity() {
     @Volatile private var liveServerReplay: ShortArray? = null
     @Volatile internal var liveServerReplaySamples = 0
         private set
+    /** INT-36 — a captura do microfone falhou nesta sessão; a tela precisa avisar. */
+    @Volatile private var liveServerMicFailed = false
+    @Volatile private var liveServerFileProofRunning = false
+    @Volatile private var liveServerFileProofDone = false
+    @Volatile private var liveServerFileProofText: String? = null
     @Volatile private var liveAudioRecord: AudioRecord? = null
     private var redAudio: RedMicAudio? = null
     private var refineButton: ImageButton? = null
@@ -854,7 +859,10 @@ class RemoteSttActivity : AppCompatActivity() {
             button.setOnClickListener { showBatchModelsDialog() }
         }
         buttonLiveMicStop?.setOnClickListener {
-            if (liveTranscribing) stopLiveMicTranscription() else startLiveMicWithOverwriteCheck()
+            // INT-36 — toque duplo em Parar durante a conclusão não reabre a captura.
+            if (liveFinalizing) {
+                status.text = "Ainda concluindo a transcrição ao vivo; use Cancelar para interromper."
+            } else if (liveTranscribing) stopLiveMicTranscription() else startLiveMicWithOverwriteCheck()
         }
         buttonLiveLanguage.setOnClickListener { showLiveLanguageMenu() }
         buttonLiveDiarizeHelp.setOnClickListener { showDiarizationHelp() }
@@ -3065,6 +3073,7 @@ class RemoteSttActivity : AppCompatActivity() {
             connectGrokLiveWebSocket()
         } else {
             liveServerReplaySamples = 0
+            liveServerMicFailed = false
             synchronized(liveServerLock) {
                 liveServerSession = LiveServerLiveSession(liveDraftIntervalMillis.toLong(), liveServerListener)
                 liveServerCalls.clear()
@@ -4309,9 +4318,20 @@ class RemoteSttActivity : AppCompatActivity() {
             runLiveServerReplayLoop(replay)
             return
         }
+        val session = liveServerSession ?: return
+        fun reportMicFailure(message: String) {
+            // INT-36 §2.4 — erro do microfone conclui com o que já foi gravado,
+            // como num Parar, e diz na tela que o microfone falhou.
+            runOnUiThread {
+                if (liveTranscribing && session === liveServerSession) {
+                    liveServerMicFailed = true
+                    status.text = message
+                    stopLiveMicTranscription(generateDefinitive = true)
+                }
+            }
+        }
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            runOnUiThread { status.text = "Permissão do microfone removida." }
-            stopLiveMicTranscription()
+            reportMicFailure("Erro no microfone ao vivo: permissão removida. Concluindo com o áudio já gravado...")
             return
         }
         val sampleRate = 16000
@@ -4319,51 +4339,96 @@ class RemoteSttActivity : AppCompatActivity() {
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBuffer = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
         if (minBuffer <= 0) {
-            runOnUiThread { status.text = "Microfone indisponível." }
-            stopLiveMicTranscription()
+            reportMicFailure("Erro no microfone ao vivo: aparelho indisponível. Concluindo com o áudio já gravado...")
             return
         }
         val recordBufferSize = maxOf(minBuffer * 2, sampleRate)
-        val readBuffer = ByteArray(minBuffer.coerceAtMost(sampleRate * 2))
+        // INT-36 §2.5 — fatias curtas (10 ms) para o Parar ser percebido sem
+        // atrasar o fechamento do último trecho.
+        val readBuffer = ByteArray(minOf(minBuffer.coerceAtMost(sampleRate * 2), 320).coerceAtLeast(320))
+        val capture = redAudio
         var recorder: AudioRecord? = null
         try {
-            val capture = redAudio
             recorder = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, channelConfig, encoding, recordBufferSize)
             liveAudioRecord = recorder
             recorder.startRecording()
-            while (liveTranscribing) {
+            while (true) {
+                if (!liveTranscribing) break
                 val read = recorder.read(readBuffer, 0, readBuffer.size)
+                if (read < 0) {
+                    if (liveTranscribing) throw IllegalStateException("Falha de leitura do microfone: $read")
+                    break
+                }
                 if (read <= 0) continue
                 if (livePaused) continue
-                if (!liveTranscribing) break
+                // A leitura que já estava em voo quando o Parar foi pedido ainda
+                // pertence ao áudio captado até o toque: é entregue e o laço
+                // encerra, sem emitir nova leitura de captura.
                 val bytes = read - (read and 1)
-                synchronized(liveServerLock) {
-                    val session = liveServerSession
-                    if (session != null && liveTranscribing) {
-                        capture?.append(readBuffer, bytes, false)
-                        session.feed(readBuffer, 0, bytes)
-                    }
-                }
+                if (bytes > 0) deliverLiveServerPcm(session, capture, readBuffer, bytes)
             }
         } catch (e: Throwable) {
             if (liveTranscribing) {
                 Log.e(TAG, "Live mic failed", e)
                 liveDiagnosticContext?.recordState("FAILED")
                 writeLiveFailureDiagnostics("microphone_capture_failure")
-                runOnUiThread {
-                    if (liveTranscribing) {
-                        status.text = "Erro no microfone ao vivo."
-                        stopLiveMicTranscription(generateDefinitive = false)
-                    }
-                }
+                reportMicFailure("Erro no microfone ao vivo. Concluindo com o áudio já gravado...")
             }
         } finally {
             try {
                 recorder?.stop()
             } catch (_: Throwable) {
             }
-            recorder?.release()
+            // INT-36 §2.5 — esvazia o que o AudioRecord já tinha capturado no
+            // instante do Parar (nada novo é captado depois do toque) e só então
+            // a thread de finalização fecha o último trecho. Roda na thread de
+            // captura, nunca na thread principal, com teto de 500 ms.
+            if (recorder != null && !livePaused) {
+                drainLiveServerMicBuffer(recorder, session, capture, readBuffer)
+            }
+            try {
+                recorder?.release()
+            } catch (_: Throwable) {
+            }
             liveAudioRecord = null
+        }
+    }
+
+    /** INT-36 — entrega PCM do microfone à sessão e ao áudio do refino. */
+    private fun deliverLiveServerPcm(
+        session: LiveServerLiveSession,
+        capture: RedMicAudio?,
+        buffer: ByteArray,
+        bytes: Int,
+    ) {
+        synchronized(liveServerLock) {
+            if (session !== liveServerSession || session.phase != LiveServerPhase.ACTIVE) return
+            capture?.append(buffer, bytes, false)
+            session.feed(buffer, 0, bytes)
+        }
+    }
+
+    /**
+     * INT-36 §2.5 — drena o buffer que o AudioRecord já tinha capturado com
+     * leitura não bloqueante, entregando na sessão e no áudio do refino, com
+     * teto de 500 ms. Chamada pela thread de captura (nunca a principal).
+     */
+    private fun drainLiveServerMicBuffer(
+        recorder: AudioRecord,
+        session: LiveServerLiveSession,
+        capture: RedMicAudio?,
+        buffer: ByteArray,
+    ) {
+        val deadline = SystemClock.elapsedRealtime() + LIVE_SERVER_STOP_DRAIN_TIMEOUT_MS
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val read = try {
+                recorder.read(buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
+            } catch (_: Throwable) {
+                break
+            }
+            if (read <= 0) break
+            val bytes = read - (read and 1)
+            if (bytes > 0) deliverLiveServerPcm(session, capture, buffer, bytes)
         }
     }
 
@@ -4452,10 +4517,85 @@ class RemoteSttActivity : AppCompatActivity() {
             .put("displayText", s.displayText)
             .put("blocks", blocks)
             .put("gaps", gaps)
+            .put("connectionWarning", s.connectionWarning)
+            .put("micFailed", liveServerMicFailed)
+            .put("retainedPcmBytes", s.retainedPcmBytes)
+            .put("peakRetainedPcmBytes", s.peakRetainedPcmBytes)
             .toString()
     }
 
     internal fun liveServerPhaseName(): String = liveServerSession?.phase?.name ?: "NONE"
+
+    // ---------------------- INT-36: instrumento só do APK de aceite (.asracceptance)
+
+    private fun liveProofAllowed(): Boolean =
+        AcceptanceSeams.liveServerReplayAllowed() && packageName.endsWith(".asracceptance")
+
+    internal fun liveServerStatusTextForProof(): String =
+        if (liveProofAllowed()) status.text?.toString().orEmpty() else ""
+
+    internal fun liveServerRefineVisibleForProof(): Boolean =
+        liveProofAllowed() && refineButton?.visibility == View.VISIBLE
+
+    /** WAV da gravação inteira desta sessão (áudio do "Refinar gravação"). */
+    internal fun liveServerRecordedAudioForProof(): File? =
+        if (liveProofAllowed()) redAudio?.finish() else null
+
+    /** Inicia o mesmo `startRefinement` do diálogo "Refinar pela internet?". Chamar na thread principal. */
+    internal fun liveServerStartRefineForProof(): Boolean {
+        check(liveProofAllowed()) { "somente no APK de aceite" }
+        if (refiningAudio) return false
+        val audio = redAudio ?: return false
+        val file = audio.finish() ?: return false
+        val id = currentSttState().restId
+        if (SttRoutePolicy.isLocalId(id)) return false
+        val config = TranscriptionModelStore.exactConfig(id) ?: return false
+        val options = captureOptions(config)
+        startRefinement(audio, file, id, config, options, id)
+        return true
+    }
+
+    internal fun liveServerRefiningForProof(): Boolean = refiningAudio
+
+    /**
+     * Transcrição de UM arquivo inteiro pelo mesmo `sendSingleToServer` do
+     * fluxo de arquivo (PreparedUpload montado como no refino de WAV).
+     * Chamar na thread principal; o texto sai em [liveServerFileForProofText].
+     */
+    internal fun liveServerStartFileForProof(file: File): Boolean {
+        check(liveProofAllowed()) { "somente no APK de aceite" }
+        if (liveServerFileProofRunning) return false
+        val id = currentSttState().restId
+        if (SttRoutePolicy.isLocalId(id)) return false
+        val config = TranscriptionModelStore.exactConfig(id) ?: return false
+        val options = captureOptions(config)
+        liveServerFileProofRunning = true
+        liveServerFileProofDone = false
+        liveServerFileProofText = null
+        Thread {
+            try {
+                val duration = ((file.length() - 44L) / 32L).coerceAtLeast(1L)
+                val item = MediaItem(Uri.fromFile(file), file.name, "audio/wav", duration)
+                val upload = UploadFile(file, item.mime, item.name)
+                val prepared = PreparedUpload(0, item, upload, duration, "WAV 16 kHz", "WAV 16 kHz")
+                val result = sendSingleToServer(
+                    prepared, 1, StringBuilder(), AtomicLong(), AtomicLong(),
+                    MutableTranscriptionRunTimings(), config, options
+                )
+                liveServerFileProofText = result.text
+            } catch (e: Throwable) {
+                liveServerFileProofText = "ERRO: ${e.javaClass.name}: ${e.message}"
+            } finally {
+                liveServerFileProofDone = true
+                liveServerFileProofRunning = false
+            }
+        }.start()
+        return true
+    }
+
+    internal fun liveServerFileForProofDone(): Boolean = liveServerFileProofDone
+
+    internal fun liveServerFileForProofText(): String = liveServerFileProofText.orEmpty()
 
     private val liveServerListener = object : LiveServerLiveSession.Listener {
         override fun onChanged(session: LiveServerLiveSession) {
@@ -4479,7 +4619,15 @@ class RemoteSttActivity : AppCompatActivity() {
             liveDraftText = ""
         }
         runOnUiThread {
-            if (session === liveServerSession && !isFinishing && !isDestroyed) updateLiveTerminalText()
+            if (session !== liveServerSession || isFinishing || isDestroyed) return@runOnUiThread
+            updateLiveTerminalText()
+            // INT-36 §2.6 — dois definitivos seguidos sem conexão avisam na tela
+            // sem interromper a captura.
+            if (session.phase == LiveServerPhase.ACTIVE && session.connectionWarning &&
+                liveTranscribing && !livePaused
+            ) {
+                status.text = LIVE_SERVER_CONNECTION_WARNING
+            }
         }
     }
 
@@ -4555,12 +4703,19 @@ class RemoteSttActivity : AppCompatActivity() {
             LiveServerUploadResult.Success(sendLiveServerUpload(session, upload))
         } catch (e: Throwable) {
             Log.i(TAG, "live_server_upload id=${upload.id} kind=${upload.kind} attempt=${upload.attempt} falhou: ${e.javaClass.simpleName}")
-            LiveServerUploadResult.Failure
+            if (isLiveServerConnectionFailure(e)) {
+                LiveServerUploadResult.ConnectionFailure
+            } else {
+                LiveServerUploadResult.Failure
+            }
         }
         synchronized(liveServerLock) {
             if (session === liveServerSession) session.onUploadResult(upload.id, result)
         }
     }
+
+    /** INT-36 — falta de conexão (rede/timeout do OkHttp) é diferente de o servidor responder erro. */
+    private fun isLiveServerConnectionFailure(e: Throwable): Boolean = e is IOException
 
     private fun sendLiveServerUpload(session: LiveServerLiveSession, upload: LiveServerUpload): String {
         val config = checkNotNull(liveRemoteConfig)
@@ -4629,27 +4784,25 @@ class RemoteSttActivity : AppCompatActivity() {
         val session = liveServerSession ?: return
         when (session.phase) {
             LiveServerPhase.ACTIVE -> {
+                if (!generateDefinitive && liveFinalizing) {
+                    // INT-36 — Cancelar durante o dreno do Parar (ou já na
+                    // conclusão): preserva o áudio já gravado e o refino.
+                    cancelLiveServerFinalization(session)
+                    return
+                }
                 activeMicChannel = null
                 liveDiagnosticContext?.recordState(if (generateDefinitive) "FINALIZING" else "STOPPED")
                 liveTranscribing = false
                 updateTextEditorsLock()
-                livePaused = false
-                livePausedAt = 0L
                 val recordingThread = liveThread
                 liveThread = null
-                synchronized(liveServerLock) {
-                    if (session === liveServerSession) {
-                        if (generateDefinitive) session.stop() else session.cancel()
-                    }
-                }
-                if (generateDefinitive) offerRefinement(redAudio, recordingThread) else resetRedAudio()
-                recordingThread?.interrupt()
-                try {
-                    liveAudioRecord?.stop()
-                } catch (_: Throwable) {
-                }
+                val captureAudio = redAudio
                 handler.removeCallbacks(recordingTicker)
                 if (generateDefinitive) {
+                    // INT-36 §2.5 — o Parar NÃO fecha o último trecho enquanto a
+                    // thread de captura não devolver o que o AudioRecord já tinha
+                    // capturado. A espera é limitada a 500 ms, fora da thread
+                    // principal; o dreno entrega na sessão e no áudio do refino.
                     progressPhase = ProgressPhase.TRANSCRIPTION
                     transcriptionTaskState = AssistantTaskState.DONE
                     refiningTaskState = AssistantTaskState.RUNNING
@@ -4660,7 +4813,25 @@ class RemoteSttActivity : AppCompatActivity() {
                     liveFinalizing = true
                     showConclusionCancelButton()
                     updateTextEditorsLock()
+                    offerRefinement(captureAudio, recordingThread)
+                    Thread {
+                        try {
+                            recordingThread?.join(LIVE_SERVER_STOP_DRAIN_TIMEOUT_MS)
+                        } catch (_: InterruptedException) {
+                        }
+                        synchronized(liveServerLock) {
+                            if (session === liveServerSession && session.phase == LiveServerPhase.ACTIVE) {
+                                session.stop()
+                            }
+                        }
+                    }.start()
                 } else {
+                    livePaused = false
+                    livePausedAt = 0L
+                    synchronized(liveServerLock) {
+                        if (session === liveServerSession) session.cancel()
+                    }
+                    resetRedAudio()
                     cancelLiveServerCalls()
                     shutdownLiveServerExecutors()
                     liveFinalizing = false
@@ -4691,17 +4862,25 @@ class RemoteSttActivity : AppCompatActivity() {
         cancelLiveServerCalls()
         shutdownLiveServerExecutors()
         liveFinalizing = false
+        livePaused = false
+        livePausedAt = 0L
         liveServerReplay = null
-        resetRedAudio()
+        // INT-36 §2.3 — o texto confirmado, as prévias e o áudio gravado ficam;
+        // o botão de refinar continua disponível (nada de resetRedAudio aqui).
+        offerRefinement(redAudio)
         resetLiveMicButtons()
         updateTextEditorsLock()
         liveDiagnosticContext?.recordState("STOPPED")
-        status.text = "Transcrição ao vivo encerrada."
+        if (!isFinishing && !isDestroyed) {
+            status.text = "Transcrição cancelada; trechos pendentes ficaram sem transcrição. " +
+                "O áudio foi mantido para refinar."
+        }
     }
 
     private fun onLiveServerConcluded(session: LiveServerLiveSession) {
         if (session !== liveServerSession) return
         if (isFinishing || isDestroyed) return
+        val micFailed = liveServerMicFailed
         val text = session.displayText
         synchronized(liveTranscriptText) {
             liveTranscriptText.clear()
@@ -4711,23 +4890,28 @@ class RemoteSttActivity : AppCompatActivity() {
         updateLiveTerminalText()
         shutdownLiveServerExecutors()
         liveFinalizing = false
+        livePaused = false
+        livePausedAt = 0L
         liveServerReplay = null
         resetLiveMicButtons()
         updateTextEditorsLock()
         if (text.isBlank()) {
             liveDiagnosticContext?.recordState("FAILED")
             writeLiveFailureDiagnostics("missing_audio")
-            status.text = "Nenhum áudio foi gravado."
-            finishLiveTranscriptOutput(null)
+            val emptyStatus = if (micFailed) LIVE_SERVER_MIC_FAILED_EMPTY_STATUS else "Nenhum áudio foi gravado."
+            status.text = emptyStatus
+            finishLiveTranscriptOutput(null, blankStatus = emptyStatus)
             return
         }
         liveDiagnosticContext?.recordState("DONE")
         refiningTaskState = AssistantTaskState.DONE
         renderLiveProgress()
-        val finalStatus = if (session.gaps.isNotEmpty()) {
-            "Transcrição concluída com trecho(s) sem confirmação do servidor."
-        } else {
-            ""
+        val finalStatus = buildString {
+            if (micFailed) append(LIVE_SERVER_MIC_FAILED_STATUS)
+            if (session.gaps.isNotEmpty()) {
+                if (isNotEmpty()) append(' ')
+                append("Transcrição concluída com trecho(s) sem confirmação do servidor.")
+            }
         }
         status.text = finalStatus
         finishLiveTranscriptOutput(null, finalStatus)
@@ -5932,6 +6116,7 @@ class RemoteSttActivity : AppCompatActivity() {
     private fun finishLiveTranscriptOutput(
         executor: ExecutorService?,
         finalStatus: String = "",
+        blankStatus: String = "Transcrição ao vivo encerrada.",
     ) {
         Thread {
             executor?.awaitTermination(12, TimeUnit.SECONDS)
@@ -5948,7 +6133,7 @@ class RemoteSttActivity : AppCompatActivity() {
             }
             runOnUiThread {
                 if (text.isBlank()) {
-                    status.text = "Transcrição ao vivo encerrada."
+                    status.text = blankStatus
                     return@runOnUiThread
                 }
                 try {
@@ -10056,6 +10241,16 @@ class RemoteSttActivity : AppCompatActivity() {
         private const val LIVE_UPLOAD_WORKERS = 1
         private const val LIVE_SAMPLE_RATE = 16_000
         private const val DEFAULT_LIVE_DRAFT_INTERVAL_MILLIS = 1000
+        /** INT-36 §2.5 — espera máxima pelo dreno do AudioRecord no Parar (fora da thread principal). */
+        private const val LIVE_SERVER_STOP_DRAIN_TIMEOUT_MS = 500L
+        /** INT-36 §2.6 — aviso na tela depois de dois definitivos seguidos sem conexão. */
+        private const val LIVE_SERVER_CONNECTION_WARNING =
+            "Sem conexão com o servidor: trechos seguidos ficaram sem transcrição. A gravação continua."
+        /** INT-36 §2.4 — a conclusão avisa que o microfone falhou. */
+        private const val LIVE_SERVER_MIC_FAILED_STATUS =
+            "O microfone falhou; a transcrição foi concluída com o áudio já gravado."
+        private const val LIVE_SERVER_MIC_FAILED_EMPTY_STATUS =
+            "O microfone falhou e nenhum áudio foi gravado."
 
         /** Validade do modelo lido em `/health` antes de um envio: evita uma
          *  consulta por arquivo/fatia sem ficar cego a uma troca de motor. */

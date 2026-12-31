@@ -32,6 +32,14 @@ import java.io.ByteArrayOutputStream
  * - **Silêncio:** trecho provadamente silêncio digital (todas as amostras
  *   zero; ring de 36 s para o bloco de 30 s) vira confirmado vazio, sem
  *   pedido ao servidor.
+ * - **INT-36:** o PCM do trecho é liberado assim que ele confirma ou esgota as
+ *   tentativas, e a sessão inteira ao concluir ou cancelar. Resposta vazia num
+ *   trecho com fala (não provadamente silencioso, ou com prévia com texto) tem
+ *   mais uma tentativa; se continuar vazia vira `UNCONFIRMED`, mantém a prévia e
+ *   avisa o intervalo. Cancelar (inclusive na conclusão) marca os pendentes e o
+ *   trecho aberto como `CANCELLED` com o intervalo, mantendo texto confirmado e
+ *   prévias. Dois definitivos seguidos que falham por falta de conexão ligam
+ *   [connectionWarning] sem interromper a captura.
  */
 class LiveServerLiveSession(
     previewIntervalMs: Long = 1_000L,
@@ -58,6 +66,16 @@ class LiveServerLiveSession(
     private var lastPreviewBucketMs = 0L
     private var _phase: LiveServerPhase = LiveServerPhase.ACTIVE
     private var concludedEmitted = false
+    private var consecutiveConnectionFailures = 0
+
+    /**
+     * INT-36 §2.6 — dois trechos definitivos seguidos falharam por falta de
+     * conexão (cada um esgotou as tentativas). Uma confirmação ou uma falha que
+     * não seja de conexão zera a sequência; o aviso já dado fica ligado até o
+     * fim da sessão (os intervalos perdidos continuam sem texto).
+     */
+    @Volatile var connectionWarning: Boolean = false
+        private set
 
     val phase: LiveServerPhase get() = _phase
 
@@ -67,15 +85,32 @@ class LiveServerLiveSession(
     val pendingFinalCount: Int
         get() = pendingUploads.values.count { it.kind == LiveServerUploadKind.FINAL }
 
-    /** Intervalos de áudio cujo definitivo falhou nas duas tentativas. */
+    /** PCM ainda retido pela sessão (trechos fechados + trecho aberto). */
+    val retainedPcmBytes: Long
+        get() = blocks.sumOf { (it.pcm?.size ?: 0).toLong() } + openPcm.size()
+
+    /** Maior valor de [retainedPcmBytes] observado durante a sessão (recibo). */
+    var peakRetainedPcmBytes: Long = 0L
+        private set
+
+    /**
+     * Intervalos de áudio sem transcrição: definitivo que falhou nas duas
+     * tentativas (`falha no servidor`) ou trecho cancelado (`cancelado`).
+     */
     val gaps: List<LiveServerGap>
-        get() = blocks.filter { it.state == LiveServerBlockState.UNCONFIRMED }.map { b ->
-            LiveServerGap(
-                startMs = b.startSample * 1000L / SAMPLE_RATE,
-                endMs = (b.endSample ?: b.startSample) * 1000L / SAMPLE_RATE,
-                reason = FAILURE_REASON,
-            )
+        get() = blocks.mapNotNull { b ->
+            when (b.state) {
+                LiveServerBlockState.UNCONFIRMED -> gapOf(b, FAILURE_REASON)
+                LiveServerBlockState.CANCELLED -> gapOf(b, CANCELLED_REASON)
+                else -> null
+            }
         }
+
+    private fun gapOf(b: Block, reason: String): LiveServerGap = LiveServerGap(
+        startMs = b.startSample * 1000L / SAMPLE_RATE,
+        endMs = (b.endSample ?: b.startSample) * 1000L / SAMPLE_RATE,
+        reason = reason,
+    )
 
     /**
      * Texto que a tela mostra e que vai para o arquivo: por trecho, na ordem
@@ -125,6 +160,7 @@ class LiveServerLiveSession(
             if (closeWindow(w)) changed = true
         }
         if (maybePreview()) changed = true
+        if (retainedPcmBytes > peakRetainedPcmBytes) peakRetainedPcmBytes = retainedPcmBytes
         if (changed) listener.onChanged(this)
     }
 
@@ -164,17 +200,41 @@ class LiveServerLiveSession(
         if (block.state != LiveServerBlockState.FINAL_PENDING || block.pendingFinalUploadId != id) return
         when (result) {
             is LiveServerUploadResult.Success -> {
-                block.state = LiveServerBlockState.CONFIRMED
-                block.finalText = result.text.trim()
-                block.previewText = null
+                val clean = result.text.trim()
+                if (clean.isEmpty() && blockHasSpeech(block)) {
+                    // Resposta 200 vazia num trecho com fala: não é sucesso.
+                    // Tenta mais uma vez; se continuar vazia, mantém a prévia
+                    // (se houver) e o aviso do intervalo.
+                    if (block.attempts < MAX_FINAL_ATTEMPTS) {
+                        block.attempts += 1
+                        emitFinal(block)
+                    } else {
+                        block.state = LiveServerBlockState.UNCONFIRMED
+                        block.pcm = null
+                        consecutiveConnectionFailures = 0
+                    }
+                } else {
+                    block.state = LiveServerBlockState.CONFIRMED
+                    block.finalText = clean
+                    block.previewText = null
+                    block.pcm = null
+                    consecutiveConnectionFailures = 0
+                }
                 changed = true
             }
-            LiveServerUploadResult.Failure -> {
+            LiveServerUploadResult.Failure, LiveServerUploadResult.ConnectionFailure -> {
                 if (block.attempts < MAX_FINAL_ATTEMPTS) {
                     block.attempts += 1
                     emitFinal(block)
                 } else {
                     block.state = LiveServerBlockState.UNCONFIRMED
+                    block.pcm = null
+                    if (result === LiveServerUploadResult.ConnectionFailure) {
+                        consecutiveConnectionFailures += 1
+                        if (consecutiveConnectionFailures >= 2) connectionWarning = true
+                    } else {
+                        consecutiveConnectionFailures = 0
+                    }
                 }
                 changed = true
             }
@@ -196,11 +256,35 @@ class LiveServerLiveSession(
         if (pendingFinalCount == 0) conclude()
     }
 
-    /** Cancelar: não grava, não conclui com texto, não repete nada. */
+    /**
+     * Cancelar: para os envios na hora, não conclui com texto e ignora
+     * resultados atrasados. O trecho aberto e os definitivos pendentes ficam
+     * `CANCELLED` com o intervalo avisado; texto confirmado e prévias são
+     * mantidos. O PCM inteiro é liberado.
+     */
     fun cancel() {
         if (_phase == LiveServerPhase.CANCELLED || _phase == LiveServerPhase.CONCLUDED) return
         _phase = LiveServerPhase.CANCELLED
         pendingUploads.clear()
+        val open = openBlock
+        if (open != null) {
+            val end = openStartSample + openPcm.size() / 2
+            if (end > open.startSample) {
+                open.endSample = end
+                open.state = LiveServerBlockState.CANCELLED
+            } else if (open.state == LiveServerBlockState.OPEN) {
+                blocks.remove(open)
+            }
+        }
+        openBlock = null
+        for (b in blocks) {
+            if (b.state == LiveServerBlockState.FINAL_PENDING || b.state == LiveServerBlockState.OPEN) {
+                b.state = LiveServerBlockState.CANCELLED
+            }
+            b.pcm = null
+            b.pendingFinalUploadId = -1L
+        }
+        openPcm.reset()
         listener.onChanged(this)
     }
 
@@ -236,6 +320,7 @@ class LiveServerLiveSession(
             block.silent = true
             block.state = LiveServerBlockState.CONFIRMED
             block.finalText = ""
+            block.pcm = null
             return true
         }
         block.attempts = 1
@@ -306,18 +391,31 @@ class LiveServerLiveSession(
         if (_phase != LiveServerPhase.STOPPING || concludedEmitted) return
         _phase = LiveServerPhase.CONCLUDED
         concludedEmitted = true
+        releaseAllPcm()
         listener.onConcluded(this)
+    }
+
+    private fun blockHasSpeech(block: Block): Boolean =
+        !block.silent || !block.previewText.isNullOrBlank()
+
+    private fun releaseAllPcm() {
+        for (b in blocks) b.pcm = null
+        openPcm.reset()
+        openBlock = null
     }
 
     private fun render(b: Block): String? = when (b.state) {
         LiveServerBlockState.CONFIRMED -> b.finalText?.trim()?.takeIf { it.isNotEmpty() }
-        LiveServerBlockState.UNCONFIRMED -> {
-            val warning = "($FAILURE_REASON; sem transcrição " +
-                "${b.startSample * 1000L / SAMPLE_RATE}-${(b.endSample ?: b.startSample) * 1000L / SAMPLE_RATE} ms)"
-            val preview = b.previewText?.trim().orEmpty()
-            if (preview.isEmpty()) warning else "$preview\n$warning"
-        }
+        LiveServerBlockState.UNCONFIRMED -> renderGap(b, FAILURE_REASON)
+        LiveServerBlockState.CANCELLED -> renderGap(b, CANCELLED_REASON)
         else -> b.previewText?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun renderGap(b: Block, reason: String): String {
+        val warning = "($reason; sem transcrição " +
+            "${b.startSample * 1000L / SAMPLE_RATE}-${(b.endSample ?: b.startSample) * 1000L / SAMPLE_RATE} ms)"
+        val preview = b.previewText?.trim().orEmpty()
+        return if (preview.isEmpty()) warning else "$preview\n$warning"
     }
 
     private class Block(val index: Int, val startSample: Long) {
@@ -339,6 +437,7 @@ class LiveServerLiveSession(
         const val SAMPLE_RATE: Long = 16_000L
         const val MAX_FINAL_ATTEMPTS: Int = 2
         const val FAILURE_REASON: String = "falha no servidor"
+        const val CANCELLED_REASON: String = "cancelado"
         /** Teto do trecho definitivo do ao vivo pelo servidor (30 s). */
         const val LIVE_FINAL_CHUNK_MILLIS: Long = 30_000L
     }
@@ -348,7 +447,7 @@ enum class LiveServerPhase { ACTIVE, STOPPING, CONCLUDED, CANCELLED }
 
 enum class LiveServerUploadKind { FINAL, PREVIEW }
 
-enum class LiveServerBlockState { OPEN, FINAL_PENDING, CONFIRMED, UNCONFIRMED }
+enum class LiveServerBlockState { OPEN, FINAL_PENDING, CONFIRMED, UNCONFIRMED, CANCELLED }
 
 /** Pedido de transcrição de um trecho (definitivo) ou da prévia do trecho aberto. */
 class LiveServerUpload(
@@ -368,6 +467,9 @@ class LiveServerUpload(
 
 sealed class LiveServerUploadResult {
     data class Success(val text: String) : LiveServerUploadResult()
+    /** Falta de conexão com o servidor (rede/timeout): conta no aviso de dois trechos seguidos. */
+    object ConnectionFailure : LiveServerUploadResult()
+    /** Qualquer outra falha (HTTP, resposta inválida, etc.). */
     object Failure : LiveServerUploadResult()
 }
 
