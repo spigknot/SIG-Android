@@ -43,6 +43,13 @@ import kotlin.math.min
  * uma vez, produz a MESMA segmentação (prova em `Asw7aPreviewBlocksReplayTest`).
  *
  * Sem Android, sem I/O e sem relógio: a classe é pura e determinística.
+ *
+ * INT-35 — `lookbackMs` é o tamanho do ring de dBFS/estado (default 24 s, o
+ * suficiente para o teto de 20 s do modo prévia). O ao vivo pelo servidor usa
+ * teto de 30 s e pede 36 s: a busca do teto (10 s) e a de energia (2 s) são
+ * relativas ao ponto do teto, mas `isProvablySilent`/`speechFramesIn` olham o
+ * bloco inteiro e precisam de memória para 30 s. O default não muda: o Whisper
+ * e os demais modelos locais continuam com os mesmos 24 s.
  */
 class PreviewBlockSegmenter(
     val ceilingSamples: Long = CEILING_MS * 16L,
@@ -55,11 +62,16 @@ class PreviewBlockSegmenter(
     },
     val noiseDeltaDb: Double = DEFAULT_NOISE_DELTA_DB,
     val noiseHysteresisDb: Double = DEFAULT_NOISE_HYSTERESIS_DB,
+    val lookbackMs: Long = LOOKBACK_MS,
 ) {
     private val frameSamples: Int = FRAME_SAMPLES
     private val p10Frames: Int = 600
     private val probeFrames: Int = 12
-    private val lookbackFrames: Int = (LOOKBACK_MS * 16L / frameSamples).toInt()
+    private val lookbackFrames: Int = (lookbackMs * 16L / frameSamples).toInt()
+
+    init {
+        require(lookbackMs >= MIN_LOOKBACK_MS) { "lookbackMs precisa cobrir ao menos $MIN_LOOKBACK_MS ms" }
+    }
 
     /** Ring de dBFS por índice absoluto de quadro (mantém >20 s para o corte do Parar). */
     private val ring = DoubleArray(lookbackFrames)
@@ -491,6 +503,8 @@ class PreviewBlockSegmenter(
         const val CEILING_LOOKBACK_MS: Long = 2_000L
         /** Ring de dBFS suficiente para um bloco de 20 s (e o corte do Parar). */
         const val LOOKBACK_MS: Long = 24_000L
+        /** Menor ring aceito: cobre o teto de 20 s e a busca de 2 s do teto. */
+        const val MIN_LOOKBACK_MS: Long = 22_000L
         /** ASW7A2 §2.1 — corrida mínima de quadros-de-fala para o bloco ter fala (240 ms). */
         const val SPEECH_RUN_FRAMES: Int = 12
         /** ASW7A2 §2.1 — piso absoluto do quadro-de-fala (dBFS), o mesmo teto do limiar adaptativo. */

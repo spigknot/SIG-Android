@@ -18,6 +18,13 @@ object AcceptanceSeams {
     fun install(app: Context) {}
 
     /**
+     * INT-35 — só a variante de aceite aceita replay do ao vivo pelo servidor
+     * local (sem microfone). No APK de produção é sempre false: o ponto de
+     * entrada `injectLiveServerReplay` da Activity lança e nada é exposto.
+     */
+    fun liveServerReplayAllowed(): Boolean = false
+
+    /**
      * INT-4B §3 — ponto de aceite do cliente HTTP/WebSocket. No APK de
      * produção é INERTE: devolve o builder intacto, sem interceptador, sem
      * estado e sem servidor. Só a variante de aceite redireciona os provedores

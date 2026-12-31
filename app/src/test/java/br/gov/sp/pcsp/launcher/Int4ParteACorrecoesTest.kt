@@ -29,19 +29,35 @@ class Int4ParteACorrecoesTest {
     }
 
     @Test
-    fun item1_remotos_naoSaoAfetadosPeloCancelarDaConclusao() {
+    fun item1_cancelarDaConclusaoExisteNoWhisperLocalENoLiveDoServidorLocal() {
         val src = launcherFile("RemoteSttActivity.kt")
         val stop = bodyOf(src, "private fun stopLiveMicTranscription(", "private fun resetLiveMicButtons(")
         assertFalse(
-            "o fluxo remoto não pode trocar o microfone vermelho por um Cancelar de conclusão",
+            "o fluxo remoto (WebSocket) não pode trocar o microfone vermelho por um Cancelar de conclusão",
             stop.contains("showConclusionCancelButton("),
         )
+        // INT-35 §2.3: no ao vivo pelo servidor local (Granite/Nemotron) o
+        // Parar espera os definitivos pendentes e o Cancelar precisa funcionar
+        // nessa conclusão. A invariante "só o Whisper local" da INT-4 passa a
+        // valer para os dois caminhos, não para o remoto/WebSocket.
         val calls = Regex("""(?<!fun )showConclusionCancelButton\(\)""").findAll(src).count()
-        assertEqualsPrint("o Cancelar da conclusão existe só no Whisper local (chamadas=$calls)", 1, calls)
+        assertEqualsPrint(
+            "o Cancelar da conclusão existe no Whisper local e no ao vivo pelo servidor local (chamadas=$calls)",
+            2, calls,
+        )
         val stopLocal = bodyOf(src, "private fun stopLocalLiveMicTranscription(", "private fun whisperLiveSink(")
         assertTrue(
             "o Cancelar da conclusão continua no Whisper local",
             stopLocal.contains("showConclusionCancelButton()"),
+        )
+        val stopServer = bodyOf(src, "private fun stopLiveServerLive(", "private fun cancelLiveServerFinalization(")
+        assertTrue(
+            "INT-35: o ao vivo pelo servidor local mostra o Cancelar na conclusão",
+            stopServer.contains("showConclusionCancelButton()"),
+        )
+        assertTrue(
+            "INT-35: o Cancelar da conclusão do servidor local cancela de verdade",
+            stopServer.contains("if (!generateDefinitive) cancelLiveServerFinalization(session)"),
         )
     }
 

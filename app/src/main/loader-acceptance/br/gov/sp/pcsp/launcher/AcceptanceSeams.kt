@@ -23,6 +23,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object AcceptanceSeams {
 
+    /**
+     * INT-35 — a variante de aceite (`-PlocalAsrAcceptance=true`) aceita o
+     * replay do ao vivo pelo servidor local sem microfone, só pela entrada
+     * interna da Activity (`injectLiveServerReplay`), que exige o pacote
+     * `.asracceptance`. O APK de produção não compila este arquivo.
+     */
+    fun liveServerReplayAllowed(): Boolean = true
+
     private const val PREFS = "acceptance_int3a"
     private val lock = Any()
     private var token: String = ""
