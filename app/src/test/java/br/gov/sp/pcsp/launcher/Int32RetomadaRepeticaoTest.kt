@@ -338,13 +338,15 @@ class Int32RetomadaRepeticaoTest {
     // ------------------------------------------------------------------ retomada limitada
 
     /**
-     * A repetição volta sempre no mesmo ponto: depois de MAX_TENTATIVAS_REGIAO
-     * (3, fixado antes de medir) retomadas a partir da cobertura, a próxima
-     * passagem sai da região pela próxima pausa e o aviso traz o intervalo
-     * REAL que ficou sem transcrição — nada de laço nem de SUCCESS silencioso.
+     * INT-33 — repetição insistente na MESMA região (a cobertura não avança):
+     * no primeiro ponto o início ainda avança até a cobertura; depois, sem
+     * avanço, a janela encurta até uma pausa; esgotadas as entradas
+     * diferentes, sai pela próxima pausa com o aviso do intervalo REAL. O
+     * teste usa um backend que nunca devolve bloco limpo para provar que o
+     * laço termina em tempo limitado.
      */
     @Test(timeout = 120_000)
-    fun `repeticao insistente avanca de forma limitada e avisa o intervalo real`() {
+    fun `repeticao insistente na mesma regiao termina com avisos reais`() {
         val wav = File(temp.root, "insistente.wav")
         val total = 60 * 16_000
         val h = ByteArray(44)
@@ -376,10 +378,16 @@ class Int32RetomadaRepeticaoTest {
             override val params: Map<String, Any?> = mapOf("rota" to "fake")
             override fun transcribeChunk(pcm: FloatArray, cancel: () -> Boolean, onPartialText: (String) -> Unit): WhisperOfflineChunk {
                 chamadas += pcm.size
-                return if (chamadas.size <= 4) {
-                    WhisperOfflineChunk.Text("", "fake", partial = true, coveredSamples = 5 * 16_000, partialReason = "loop repetido")
+                return if (chamadas.size == 1) {
+                    WhisperOfflineChunk.Text(
+                        "", "fake", partial = true, coveredSamples = 5 * 16_000,
+                        partialReason = "loop repetido", loopAbortado = true,
+                    )
                 } else {
-                    WhisperOfflineChunk.Text("fim", "fake")
+                    WhisperOfflineChunk.Text(
+                        "", "fake", partial = true, coveredSamples = 0,
+                        partialReason = "loop repetido", loopAbortado = true,
+                    )
                 }
             }
             override fun close() {}
@@ -387,17 +395,21 @@ class Int32RetomadaRepeticaoTest {
         val engine = WhisperOfflineEngine("m", PreviewBlockRoute.ORT_CPU, "pt", fake)
         val out = engine.transcribe(wav, { false }, {})
         println("INT32DBG [insistente] chamadas=${chamadas.joinToString(",")} status=${out.status} partial=${out.partial} msg='${out.message}' texto='${out.text}'")
-        assertEquals("5 chamadas: 4 parciais (3 retomadas + fallback) e a final", 5, chamadas.size)
         assertEquals(
-            "retomadas: +5s, +10s, +15s e depois a pausa (31,0s)",
-            listOf(960_000, 880_000, 800_000, 720_000, 464_000), chamadas,
+            "início avança até 5 s, encurta até 26 s e depois sai para a pausa em 31 s",
+            listOf(960_000, 880_000, 416_000, 464_000), chamadas,
         )
+        assertEquals("cada tentativa usa entrada diferente", 4, chamadas.toSet().size)
         assertTrue("parcial mantido: '${out.message}'", out.partial)
         assertEquals(TranscriptionOutcome.Status.SUCCESS, out.status)
-        assertEquals("fim", out.text)
+        assertEquals("", out.text)
         assertTrue(
-            "intervalo real no aviso: '${out.message}'",
-            out.message.contains("sem transcrição 20000-31000 ms"),
+            "primeiro intervalo real: '${out.message}'",
+            out.message.contains("sem transcrição 5000-31000 ms"),
+        )
+        assertTrue(
+            "segundo intervalo real: '${out.message}'",
+            out.message.contains("sem transcrição 31000-60000 ms"),
         )
         assertTrue("motivo no aviso: '${out.message}'", out.message.contains("loop repetido"))
     }

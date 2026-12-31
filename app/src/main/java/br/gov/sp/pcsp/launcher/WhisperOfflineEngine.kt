@@ -97,6 +97,21 @@ internal sealed class WhisperOfflineChunk {
     data class Cancelled(val reason: String = "") : WhisperOfflineChunk()
 }
 
+/**
+ * INT-33 — intervalo de áudio ainda não coberto por texto depois de uma
+ * repetição cortada (`LOOP_ABORTED`). A pendência só some quando uma janela
+ * posterior reapresenta todo o intervalo (ou quando uma nova janela confirma
+ * que o restante é apenas silêncio); não vira aviso enquanto está sendo
+ * recuperada.
+ */
+private data class WhisperOfflinePendenciaLoop(
+    var inicioAbs: Long,
+    var fimAbs: Long,
+    val motivo: String,
+    val rota: String,
+    val trecho: Int,
+)
+
 /** Diagnóstico do motor (tempos sem texto) preenchido pelo backend. */
 data class WhisperOfflineDiagnostics(
     val segments: List<WhisperOfflineSegment> = emptyList(),
@@ -263,9 +278,26 @@ class WhisperOfflineEngine internal constructor(
         val total = info.samples
         val partialNotes = ArrayList<String>()
         var hadPartial = false
-        // INT-32 — quantas retomadas seguidas um parcial já provocou sem um
-        // bloco limpo no meio. Número MÁXIMO fixado antes de medir: 3.
+        // INT-33 — o teto vale por região de cobertura: avança `coveredAbs`,
+        // zera. O NÚMERO MÁXIMO continua 3 (fixado antes de medir).
         var retomadasRegiao = 0
+        var regiaoCobertaAbs = -1L
+        // Teto opcional para a próxima janela (o mesmo início, janela menor
+        // terminando numa pausa). Só é usado quando não houve avanço.
+        var limiteJanelaAbs: Long? = null
+        var pendenciaLoop: WhisperOfflinePendenciaLoop? = null
+
+        fun notaPendenciaLoop(p: WhisperOfflinePendenciaLoop): String {
+            val ini = p.inicioAbs * 1000L / 16_000L
+            val fim = p.fimAbs * 1000L / 16_000L
+            return if (p.fimAbs > p.inicioAbs) {
+                "trecho ${p.trecho} parcial na rota ${p.rota} " +
+                    "(${p.motivo}; sem transcrição $ini-$fim ms)"
+            } else {
+                "trecho ${p.trecho} parcial na rota ${p.rota} (${p.motivo})"
+            }
+        }
+
         try {
             while (start < total) {
                 if (cancel()) return TranscriptionOutcome.cancelled()
@@ -287,6 +319,11 @@ class WhisperOfflineEngine internal constructor(
                         forcedCuts++
                         cutNotes += "${chunks + 1}: bloco curto (${readCount / 16_000} s); corte no limite"
                     }
+                }
+                limiteJanelaAbs?.let { limite ->
+                    limiteJanelaAbs = null
+                    val rel = (limite - start).toInt()
+                    if (rel in 1 until cut) cut = rel
                 }
                 val chunk = if (cut == readCount) pcm else pcm.copyOf(cut)
                 chunks++
@@ -326,52 +363,171 @@ class WhisperOfflineEngine internal constructor(
                             capacityNotes += "trecho $chunks: $motivo"
                         }
                         decisions += WhisperOfflineChunkDecision(chunks, result.route, result.replay)
+                        val winStart = start
+                        val winEnd = start + cut
+                        val covRel = if (result.partial) {
+                            (result.coveredSamples ?: cut).coerceIn(0, cut)
+                        } else {
+                            cut
+                        }
+                        val covAbs = winStart + covRel
+                        // A cobertura desta janela primeiro paga o que já estava
+                        // pendente de uma repetição anterior.
+                        pendenciaLoop?.let { p ->
+                            if (covAbs >= p.fimAbs) {
+                                pendenciaLoop = null
+                            } else if (covAbs > p.inicioAbs) {
+                                p.inicioAbs = covAbs
+                            }
+                        }
                         var advance = cut
-                        if (!result.partial) retomadasRegiao = 0
                         if (result.partial) {
-                            val covered = (result.coveredSamples ?: cut).coerceIn(0, cut)
                             val motivo = result.partialReason?.takeIf { it.isNotBlank() } ?: "resultado parcial"
-                            if (covered < cut) {
-                                // INT-32 — cobertura verdadeira: retoma em nova janela
-                                // NESSE ponto (fim do último tempo fechado), não no fim
-                                // da janela. Se o ponto cai numa pausa, vai ao fim dela
-                                // (atrás só fica silêncio).
-                                var resume = WhisperSilenceCut.resumeAfterPause(chunk, covered)
-                                var forcado = false
-                                if (retomadasRegiao >= MAX_TENTATIVAS_REGIAO) {
-                                    // a repetição voltou vezes demais: sai da região pela
-                                    // próxima pausa (ou pelo fim do bloco) e avisa o
-                                    // intervalo que de fato ficou sem transcrição.
-                                    val proxima = WhisperSilenceCut.nextPauseEnd(chunk, covered) ?: cut
-                                    resume = if (proxima in (covered + 1)..cut) proxima else cut
-                                    retomadasRegiao = 0
-                                    forcado = true
+                            if (covAbs > regiaoCobertaAbs) {
+                                regiaoCobertaAbs = covAbs
+                                retomadasRegiao = 0
+                            }
+                            // INT-33 — só a repetição cortada é recuperável. Os
+                            // outros motivos têm o aviso da base preservado mesmo
+                            // quando a retomada reexamina todo o áudio.
+                            if (!result.loopAbortado) {
+                                hadPartial = true
+                                if (covRel < cut) {
+                                    val baseFim = WhisperSilenceCut.nextPauseEnd(chunk, covRel) ?: cut
+                                    val fimRel = if (baseFim in (covRel + 1)..cut) baseFim else cut
+                                    val iniMs = covAbs * 1000L / 16_000L
+                                    val fimMs = (winStart + fimRel) * 1000L / 16_000L
+                                    partialNotes += "trecho $chunks parcial na rota ${result.route} " +
+                                        "($motivo; sem transcrição $iniMs-$fimMs ms)"
                                 } else {
-                                    retomadasRegiao++
+                                    partialNotes += "trecho $chunks parcial na rota ${result.route} ($motivo)"
                                 }
-                                advance = resume
-                                if (resume > covered) {
-                                    // Saltar só a pausa até o seu fim (retomada de uma
-                                    // repetição cortada) não deixa fala para trás:
-                                    // silêncio não é perda. Qualquer outro salto — ou a
-                                    // saída forçada depois do teto de tentativas — é
-                                    // avisado com o intervalo REAL.
-                                    val soSilencio = result.loopAbortado && !forcado
-                                    if (!soSilencio) {
+                            }
+                            if (covRel < cut) {
+                                // Cobertura verdadeira: retoma nesse ponto. Se o
+                                // ponto cai numa pausa, vai ao fim dela (atrás só
+                                // fica silêncio).
+                                val resumeRel = WhisperSilenceCut.resumeAfterPause(chunk, covRel)
+                                val resumeAbs = winStart + resumeRel
+                                // O trecho saltado por estar inteiramente numa pausa
+                                // não contém fala que precise ser reapresentada.
+                                pendenciaLoop?.let { p ->
+                                    if (resumeAbs > p.inicioAbs) {
+                                        p.inicioAbs = minOf(resumeAbs, p.fimAbs)
+                                    }
+                                    if (p.inicioAbs >= p.fimAbs) pendenciaLoop = null
+                                }
+                                val restoSilencio = resumeRel >= cut ||
+                                    WhisperSilenceCut.isOnlySilence(chunk, resumeRel, cut)
+                                if (restoSilencio) {
+                                    // INT-33 §4 — um resto só de silêncio não é
+                                    // transcrito de novo. Para a repetição, não há
+                                    // fala a recuperar; para outros motivos o aviso
+                                    // da base já foi acrescentado acima.
+                                    pendenciaLoop?.let { p ->
+                                        if (winEnd >= p.fimAbs) {
+                                            pendenciaLoop = null
+                                        } else if (winEnd > p.inicioAbs) {
+                                            p.inicioAbs = winEnd
+                                        }
+                                    }
+                                    advance = cut
+                                } else {
+                                    // Sem avanço de início, a próxima tentativa TEM
+                                    // de ser outra entrada: o mesmo início com uma
+                                    // janela menor, terminando numa pausa. Procura
+                                    // uma pausa anterior ao fim atual da janela.
+                                    var podeTentar = retomadasRegiao < MAX_TENTATIVAS_REGIAO
+                                    var janelaMenor: Int? = null
+                                    if (podeTentar && resumeRel == 0) {
+                                        janelaMenor = WhisperSilenceCut.shorterPauseEnd(
+                                            chunk, fromSample = 0, beforeSample = cut,
+                                        )
+                                        if (janelaMenor == null) podeTentar = false
+                                    }
+                                    if (podeTentar) {
+                                        retomadasRegiao++
+                                        if (resumeRel > 0) {
+                                            advance = resumeRel
+                                        } else {
+                                            limiteJanelaAbs = winStart + janelaMenor!!
+                                            advance = 0
+                                        }
+                                        if (result.loopAbortado) {
+                                            // Dívida recuperável: só a repetição
+                                            // cortada pode deixar de ser parcial,
+                                            // e só quando uma janela posterior
+                                            // cobrir todo este intervalo.
+                                            val existente = pendenciaLoop
+                                            if (existente == null) {
+                                                pendenciaLoop = WhisperOfflinePendenciaLoop(
+                                                    inicioAbs = resumeAbs,
+                                                    fimAbs = winEnd,
+                                                    motivo = motivo,
+                                                    rota = result.route,
+                                                    trecho = chunks,
+                                                )
+                                            } else {
+                                                existente.inicioAbs = minOf(existente.inicioAbs, resumeAbs)
+                                                existente.fimAbs = maxOf(existente.fimAbs, winEnd)
+                                            }
+                                        }
+                                    } else {
+                                        // Esgotou as três retomadas (ou não há pausa
+                                        // anterior para uma entrada diferente): sai
+                                        // pela próxima pausa/fim do bloco e avisa o
+                                        // intervalo REAL que ficou sem transcrição.
+                                        val proxima = WhisperSilenceCut.nextPauseEnd(chunk, covRel) ?: cut
+                                        val skipRel = if (proxima in (covRel + 1)..cut) proxima else cut
+                                        val skipAbs = winStart + skipRel
+                                        val iniMs = covAbs * 1000L / 16_000L
+                                        val fimMs = skipAbs * 1000L / 16_000L
+                                        partialNotes += if (skipRel > covRel) {
+                                            "trecho $chunks parcial na rota ${result.route} " +
+                                                "($motivo; sem transcrição $iniMs-$fimMs ms)"
+                                        } else {
+                                            "trecho $chunks parcial na rota ${result.route} ($motivo)"
+                                        }
                                         hadPartial = true
-                                        val iniMs = (start + covered) * 1000L / 16_000L
-                                        val fimMs = (start + resume) * 1000L / 16_000L
-                                        partialNotes += "trecho $chunks parcial na rota ${result.route} " +
-                                            "($motivo; sem transcrição $iniMs-$fimMs ms)"
+                                        pendenciaLoop?.let { p ->
+                                            if (skipAbs >= p.fimAbs) {
+                                                pendenciaLoop = null
+                                            } else if (skipAbs > p.inicioAbs) {
+                                                p.inicioAbs = skipAbs
+                                            }
+                                        }
+                                        if (result.loopAbortado && skipRel < cut &&
+                                            !WhisperSilenceCut.isOnlySilence(chunk, skipRel, cut)
+                                        ) {
+                                            val existente = pendenciaLoop
+                                            if (existente == null) {
+                                                pendenciaLoop = WhisperOfflinePendenciaLoop(
+                                                    inicioAbs = skipAbs,
+                                                    fimAbs = winEnd,
+                                                    motivo = motivo,
+                                                    rota = result.route,
+                                                    trecho = chunks,
+                                                )
+                                            } else {
+                                                existente.inicioAbs = minOf(existente.inicioAbs, skipAbs)
+                                                existente.fimAbs = maxOf(existente.fimAbs, winEnd)
+                                            }
+                                        }
+                                        advance = skipRel
+                                        retomadasRegiao = 0
+                                        regiaoCobertaAbs = -1L
                                     }
                                 }
-                                // resume == covered: nada ficou de fora — a janela nova
-                                // reexamina o áudio a partir da cobertura. Se a fala for
-                                // recuperada, o resultado NÃO é marcado como incompleto.
                             } else {
-                                hadPartial = true
-                                partialNotes += "trecho $chunks parcial na rota ${result.route} ($motivo)"
+                                // covered == cut: a janela inteira está coberta.
+                                // Para a repetição não há áudio a reapresentar; para
+                                // outro motivo o aviso da base já ficou registrado.
+                                advance = cut
                             }
+                        } else {
+                            retomadasRegiao = 0
+                            regiaoCobertaAbs = -1L
+                            advance = cut
                         }
                         emit(accumulated.toString(), committed = true)
                         start += advance
@@ -394,6 +550,13 @@ class WhisperOfflineEngine internal constructor(
         if (cancel()) return TranscriptionOutcome.cancelled()
         emitProgress(100)
         val finalText = accumulated.toString().trim()
+        pendenciaLoop?.let { p ->
+            if (p.fimAbs > p.inicioAbs) {
+                hadPartial = true
+                partialNotes += notaPendenciaLoop(p)
+                pendenciaLoop = null
+            }
+        }
         if (hadPartial) {
             val msg = buildString {
                 append(partialNotes.joinToString("; "))
@@ -585,6 +748,66 @@ internal object WhisperSilenceCut {
             return fromSample
         }
         return fromSample
+    }
+
+    /**
+     * INT-33 — fim da última pausa (>=300 ms) que termina estritamente antes
+     * de [beforeSample] e depois de [fromSample]. Serve para encurtar a janela
+     * de uma nova tentativa sem trocar o início: o corte continua numa pausa,
+     * nunca no meio de fala. `null` quando não existe pausa menor disponível.
+     */
+    fun shorterPauseEnd(pcm: FloatArray, fromSample: Int, beforeSample: Int): Int? {
+        val totalFrames = pcm.size / FRAME
+        val endFrame = minOf(totalFrames, beforeSample / FRAME)
+        val startFrame = (fromSample / FRAME).coerceIn(0, endFrame)
+        if (endFrame - startFrame < MIN_PAUSE_FRAMES) return null
+        val dbs = frameDbs(pcm, startFrame, endFrame)
+        val thr = limiar(dbs)
+        val quiet = BooleanArray(dbs.size) { dbs[it] <= thr }
+        var achado: Int? = null
+        for (r in runs(quiet, MIN_PAUSE_FRAMES)) {
+            val fim = (startFrame + r[1]) * FRAME
+            if (fim > fromSample && fim < beforeSample) achado = fim
+        }
+        return achado
+    }
+
+    /**
+     * INT-33 — true quando [fromSample,toSample) é apenas silêncio: digital
+     * (pico abaixo de 1e-4, como em `WhisperOrtPcm`) ou todos os quadros
+     * classificados como quietos pelo limiar adaptativo do bloco inteiro.
+     * O limiar no bloco inteiro evita o falso "tem fala" de um resto
+     * inteiramente silencioso isolado do restante do áudio.
+     */
+    fun isOnlySilence(pcm: FloatArray, fromSample: Int, toSample: Int): Boolean {
+        val ini = fromSample.coerceIn(0, pcm.size)
+        val fim = toSample.coerceIn(ini, pcm.size)
+        if (fim <= ini) return true
+        var pico = 0f
+        for (i in ini until fim) {
+            val v = kotlin.math.abs(pcm[i])
+            if (v > pico) pico = v
+        }
+        if (pico < 1e-4f) return true
+        val totalFrames = pcm.size / FRAME
+        if (totalFrames <= 0) return false
+        val dbs = frameDbs(pcm, 0, totalFrames)
+        val thr = limiar(dbs)
+        val primeiro = ini / FRAME
+        val ultimo = minOf(fim / FRAME, totalFrames)
+        for (f in primeiro until ultimo) {
+            if (dbs[f] > thr) return false
+        }
+        // Cauda menor que um quadro: qualquer amostra relevante é conservadoramente fala.
+        if (fim > ultimo * FRAME) {
+            var picoCauda = 0f
+            for (i in maxOf(ultimo * FRAME, ini) until fim) {
+                val v = kotlin.math.abs(pcm[i])
+                if (v > picoCauda) picoCauda = v
+            }
+            if (picoCauda >= 1e-4f) return false
+        }
+        return true
     }
 }
 
