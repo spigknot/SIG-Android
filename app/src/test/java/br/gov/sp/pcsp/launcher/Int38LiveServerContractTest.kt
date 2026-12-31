@@ -78,4 +78,21 @@ class Int38LiveServerContractTest {
             session.contains("if (verdict == LiveServerSpeechVerdict.SPEECH) block.speechSuspected = true"),
         )
     }
+
+    @Test
+    fun `silencio confirmado sem texto nao vira missing audio falso`() {
+        val body = bodyOf(
+            activitySource(),
+            "private fun onLiveServerConcluded(",
+            "private fun buildMultipartBody(",
+        )
+        assertTrue(
+            "texto vazio so e falha quando falta bloco/audio ou o microfone falhou",
+            body.contains("if (text.isBlank() && (micFailed || session.blocksInfo.isEmpty())) {"),
+        )
+        assertFalse(
+            "silencio confirmado nao pode entrar no ramo que grava missing_audio",
+            Regex("if \\(text\\.isBlank\\(\\)\\) \\{").containsMatchIn(body),
+        )
+    }
 }

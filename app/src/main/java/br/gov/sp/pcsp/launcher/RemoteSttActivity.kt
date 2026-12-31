@@ -4991,7 +4991,10 @@ class RemoteSttActivity : AppCompatActivity() {
         liveServerReplay = null
         resetLiveMicButtons()
         updateTextEditorsLock()
-        if (text.isBlank()) {
+        // INT-38 — silêncio legítimo confirmado pelo detector também conclui
+        // sem texto; só é "sem áudio" quando nenhum bloco/amostra foi gravado
+        // ou quando o microfone falhou (aí o status próprio de falha fica).
+        if (text.isBlank() && (micFailed || session.blocksInfo.isEmpty())) {
             liveDiagnosticContext?.recordState("FAILED")
             writeLiveFailureDiagnostics("missing_audio")
             val emptyStatus = if (micFailed) LIVE_SERVER_MIC_FAILED_EMPTY_STATUS else "Nenhum áudio foi gravado."
