@@ -65,6 +65,9 @@ import br.gov.sp.pcsp.launcher.livestream.LiveServerPhase
 import br.gov.sp.pcsp.launcher.livestream.LiveServerUpload
 import br.gov.sp.pcsp.launcher.livestream.LiveServerUploadKind
 import br.gov.sp.pcsp.launcher.livestream.LiveServerUploadResult
+import br.gov.sp.pcsp.launcher.livestream.LiveServerSpeechProbe
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockFilterVadGate
+import br.gov.sp.pcsp.launcher.livestream.PreviewBlockSpeechGate
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -4694,13 +4697,48 @@ class RemoteSttActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * INT-37 — porta Silero por bloco do ao vivo pelo servidor, a MESMA do ao
+     * vivo local: `PreviewBlockFilterVadGate` sobre `WhisperNative.filterVad`
+     * (modo 1 = Silero CPU, nível 1). O modelo vem do pacote de componentes
+     * nativos (`NativeDependencyManager.sileroModelFile`), não de um modelo
+     * local do Whisper. Sem o pacote/modelo a porta devolve Failure e o probe
+     * trata como dúvida (avisa), sem descartar nem deixar de enviar áudio.
+     */
+    private fun liveServerSpeechGate(): PreviewBlockSpeechGate = PreviewBlockFilterVadGate(
+        modelPath = {
+            NativeDependencyManager.sileroModelFile(applicationContext)
+                .takeIf { it.isFile && it.length() > 100_000L }?.absolutePath
+        },
+        filterVad = { input, output, modelPath, mode, level ->
+            WhisperNative.filterVad(input, output, modelPath, mode, level)
+        },
+        tempDir = File(cacheDir, "live-server-vad").also { it.mkdirs() },
+    )
+
     private fun runLiveServerUpload(session: LiveServerLiveSession, upload: LiveServerUpload) {
         val wanted = synchronized(liveServerLock) {
             session === liveServerSession && session.isUploadWanted(upload.id)
         }
         if (!wanted) return
         val result: LiveServerUploadResult = try {
-            LiveServerUploadResult.Success(sendLiveServerUpload(session, upload))
+            val text = sendLiveServerUpload(session, upload)
+            // INT-37 — a porta Silero só roda DEPOIS de resposta vazia de um
+            // definitivo, já fora da thread principal (estamos no executor de
+            // upload), com prazo. O áudio já foi enviado antes disto.
+            if (upload.kind == LiveServerUploadKind.FINAL && text.isBlank() &&
+                LiveServerSpeechProbe.saysNoSpeech(
+                    gate = liveServerSpeechGate(),
+                    pcm16le = upload.pcm,
+                    wsSample = upload.startMs * 16L,
+                    weSample = upload.endMs * 16L,
+                    timeoutMs = LIVE_SERVER_SPEECH_CHECK_TIMEOUT_MS,
+                )
+            ) {
+                LiveServerUploadResult.EmptyNoSpeech
+            } else {
+                LiveServerUploadResult.Success(text)
+            }
         } catch (e: Throwable) {
             Log.i(TAG, "live_server_upload id=${upload.id} kind=${upload.kind} attempt=${upload.attempt} falhou: ${e.javaClass.simpleName}")
             if (isLiveServerConnectionFailure(e)) {
@@ -10243,6 +10281,8 @@ class RemoteSttActivity : AppCompatActivity() {
         private const val DEFAULT_LIVE_DRAFT_INTERVAL_MILLIS = 1000
         /** INT-36 §2.5 — espera máxima pelo dreno do AudioRecord no Parar (fora da thread principal). */
         private const val LIVE_SERVER_STOP_DRAIN_TIMEOUT_MS = 500L
+        /** INT-37 — prazo da porta Silero depois de resposta vazia; estourou = dúvida (avisa). */
+        private const val LIVE_SERVER_SPEECH_CHECK_TIMEOUT_MS = 1_500L
         /** INT-36 §2.6 — aviso na tela depois de dois definitivos seguidos sem conexão. */
         private const val LIVE_SERVER_CONNECTION_WARNING =
             "Sem conexão com o servidor: trechos seguidos ficaram sem transcrição. A gravação continua."

@@ -239,10 +239,12 @@ class Int36LiveServerLiveSessionTest {
         val gap = session.gaps.single()
         assertEquals(0L, gap.startMs)
         assertEquals(21_000L, gap.endMs)
-        assertEquals("falha no servidor", gap.reason)
+        // INT-37 — resposta vazia não é falha do servidor: a frase diz que ele
+        // não devolveu texto (o erro real continua "falha no servidor").
+        assertEquals("o servidor não devolveu texto", gap.reason)
         val text = session.displayText
         assertTrue("prévia mantida: '$text'", text.contains("PRÉVIA DO TRECHO"))
-        assertTrue("intervalo avisado: '$text'", text.contains("(falha no servidor; sem transcrição 0-21000 ms)"))
+        assertTrue("intervalo avisado: '$text'", text.contains("(o servidor não devolveu texto; sem transcrição 0-21000 ms)"))
         assertEquals("UNCONFIRMED", session.blocksInfo.single().state.name)
         assertEquals(0L, retainedPcmBytes(session))
         assertEquals(1, fake.concluded)
@@ -263,9 +265,9 @@ class Int36LiveServerLiveSessionTest {
         session.onUploadResult(retry.id, LiveServerUploadResult.Success(""))
         assertEquals(LiveServerPhase.CONCLUDED, session.phase)
         assertEquals(
-            "(falha no servidor; sem transcrição 0-10000 ms)", session.displayText,
+            "(o servidor não devolveu texto; sem transcrição 0-10000 ms)", session.displayText,
         )
-        assertEquals(listOf(LiveServerGap(0L, 10_000L, "falha no servidor")), session.gaps)
+        assertEquals(listOf(LiveServerGap(0L, 10_000L, "o servidor não devolveu texto")), session.gaps)
     }
 
     @Test

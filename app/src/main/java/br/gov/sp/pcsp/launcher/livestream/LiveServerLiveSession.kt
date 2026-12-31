@@ -40,6 +40,13 @@ import java.io.ByteArrayOutputStream
  *   trecho aberto como `CANCELLED` com o intervalo, mantendo texto confirmado e
  *   prévias. Dois definitivos seguidos que falham por falta de conexão ligam
  *   [connectionWarning] sem interromper a captura.
+ * - **INT-37:** a Activity roda a porta Silero por bloco só depois de uma
+ *   resposta vazia do definitivo. `NoSpeech` chega como
+ *   [LiveServerUploadResult.EmptyNoSpeech]: sem prévia com texto e sem fala ou
+ *   dúvida anterior no trecho, confirma vazio sem aviso. Com fala, prévia com
+ *   texto ou detector ausente/falho/lento (dúvida) vale a regra da INT-36, e o
+ *   aviso passa a dizer que o servidor não devolveu texto — "falha no servidor"
+ *   fica só para erro real (HTTP/transporte).
  */
 class LiveServerLiveSession(
     previewIntervalMs: Long = 1_000L,
@@ -95,12 +102,14 @@ class LiveServerLiveSession(
 
     /**
      * Intervalos de áudio sem transcrição: definitivo que falhou nas duas
-     * tentativas (`falha no servidor`) ou trecho cancelado (`cancelado`).
+     * tentativas (`falha no servidor`, só erro real), definitivo com fala e
+     * resposta vazia (`o servidor não devolveu texto`) ou trecho cancelado
+     * (`cancelado`).
      */
     val gaps: List<LiveServerGap>
         get() = blocks.mapNotNull { b ->
             when (b.state) {
-                LiveServerBlockState.UNCONFIRMED -> gapOf(b, FAILURE_REASON)
+                LiveServerBlockState.UNCONFIRMED -> gapOf(b, b.gapReason ?: FAILURE_REASON)
                 LiveServerBlockState.CANCELLED -> gapOf(b, CANCELLED_REASON)
                 else -> null
             }
@@ -201,25 +210,20 @@ class LiveServerLiveSession(
         when (result) {
             is LiveServerUploadResult.Success -> {
                 val clean = result.text.trim()
-                if (clean.isEmpty() && blockHasSpeech(block)) {
-                    // Resposta 200 vazia num trecho com fala: não é sucesso.
-                    // Tenta mais uma vez; se continuar vazia, mantém a prévia
-                    // (se houver) e o aviso do intervalo.
-                    if (block.attempts < MAX_FINAL_ATTEMPTS) {
-                        block.attempts += 1
-                        emitFinal(block)
-                    } else {
-                        block.state = LiveServerBlockState.UNCONFIRMED
-                        block.pcm = null
-                        consecutiveConnectionFailures = 0
-                    }
+                if (clean.isEmpty()) {
+                    // Resposta 200 vazia sem veredito NoSpeech do detector:
+                    // fala, prévia com texto ou dúvida. Regra da INT-36.
+                    handleEmptyFinal(block, noSpeech = false)
                 } else {
-                    block.state = LiveServerBlockState.CONFIRMED
-                    block.finalText = clean
-                    block.previewText = null
-                    block.pcm = null
-                    consecutiveConnectionFailures = 0
+                    confirmFinal(block, clean)
                 }
+                changed = true
+            }
+            LiveServerUploadResult.EmptyNoSpeech -> {
+                // INT-37 — 200 vazio e a porta Silero (rodada depois da
+                // resposta) não encontrou fala: conclui vazio, sem aviso, se
+                // não há prévia com texto nem fala/dúvida anterior.
+                handleEmptyFinal(block, noSpeech = true)
                 changed = true
             }
             LiveServerUploadResult.Failure, LiveServerUploadResult.ConnectionFailure -> {
@@ -228,6 +232,7 @@ class LiveServerLiveSession(
                     emitFinal(block)
                 } else {
                     block.state = LiveServerBlockState.UNCONFIRMED
+                    block.gapReason = FAILURE_REASON
                     block.pcm = null
                     if (result === LiveServerUploadResult.ConnectionFailure) {
                         consecutiveConnectionFailures += 1
@@ -241,6 +246,43 @@ class LiveServerLiveSession(
         }
         if (changed) listener.onChanged(this)
         if (_phase == LiveServerPhase.STOPPING && pendingFinalCount == 0) conclude()
+    }
+
+    /**
+     * INT-37 — definitivo voltou vazio. Só confirma vazio sem aviso quando a
+     * porta Silero disse `NoSpeech` para o bloco, não há prévia com texto e
+     * este trecho não teve fala/dúvida anterior. Nos demais casos mantém a
+     * regra da INT-36: mais uma tentativa; persistindo vazia, fica
+     * `UNCONFIRMED` com o aviso próprio de resposta sem texto (não é falha do
+     * servidor), mantendo a prévia.
+     */
+    private fun handleEmptyFinal(block: Block, noSpeech: Boolean) {
+        if (noSpeech && block.previewText.isNullOrBlank() && !block.speechSuspected) {
+            block.state = LiveServerBlockState.CONFIRMED
+            block.finalText = ""
+            block.previewText = null
+            block.pcm = null
+            consecutiveConnectionFailures = 0
+            return
+        }
+        block.speechSuspected = true
+        if (block.attempts < MAX_FINAL_ATTEMPTS) {
+            block.attempts += 1
+            emitFinal(block)
+        } else {
+            block.state = LiveServerBlockState.UNCONFIRMED
+            block.gapReason = EMPTY_RESPONSE_REASON
+            block.pcm = null
+            consecutiveConnectionFailures = 0
+        }
+    }
+
+    private fun confirmFinal(block: Block, clean: String) {
+        block.state = LiveServerBlockState.CONFIRMED
+        block.finalText = clean
+        block.previewText = null
+        block.pcm = null
+        consecutiveConnectionFailures = 0
     }
 
     /**
@@ -395,9 +437,6 @@ class LiveServerLiveSession(
         listener.onConcluded(this)
     }
 
-    private fun blockHasSpeech(block: Block): Boolean =
-        !block.silent || !block.previewText.isNullOrBlank()
-
     private fun releaseAllPcm() {
         for (b in blocks) b.pcm = null
         openPcm.reset()
@@ -406,7 +445,7 @@ class LiveServerLiveSession(
 
     private fun render(b: Block): String? = when (b.state) {
         LiveServerBlockState.CONFIRMED -> b.finalText?.trim()?.takeIf { it.isNotEmpty() }
-        LiveServerBlockState.UNCONFIRMED -> renderGap(b, FAILURE_REASON)
+        LiveServerBlockState.UNCONFIRMED -> renderGap(b, b.gapReason ?: FAILURE_REASON)
         LiveServerBlockState.CANCELLED -> renderGap(b, CANCELLED_REASON)
         else -> b.previewText?.trim()?.takeIf { it.isNotEmpty() }
     }
@@ -429,6 +468,10 @@ class LiveServerLiveSession(
         var lastPreviewRequestId: Long = -1L
         var pendingFinalUploadId: Long = -1L
         var silent: Boolean = false
+        /** INT-37 — motivo do gap quando UNCONFIRMED (null = FAILURE_REASON). */
+        var gapReason: String? = null
+        /** INT-37 — este trecho já teve fala/dúvida; `NoSpeech` posterior não o zera. */
+        var speechSuspected: Boolean = false
     }
 
     private class PendingUpload(val blockIndex: Int, val kind: LiveServerUploadKind)
@@ -437,6 +480,8 @@ class LiveServerLiveSession(
         const val SAMPLE_RATE: Long = 16_000L
         const val MAX_FINAL_ATTEMPTS: Int = 2
         const val FAILURE_REASON: String = "falha no servidor"
+        /** INT-37 — resposta vazia em trecho com fala (ou em dúvida do detector). */
+        const val EMPTY_RESPONSE_REASON: String = "o servidor não devolveu texto"
         const val CANCELLED_REASON: String = "cancelado"
         /** Teto do trecho definitivo do ao vivo pelo servidor (30 s). */
         const val LIVE_FINAL_CHUNK_MILLIS: Long = 30_000L
@@ -467,6 +512,11 @@ class LiveServerUpload(
 
 sealed class LiveServerUploadResult {
     data class Success(val text: String) : LiveServerUploadResult()
+    /**
+     * INT-37 — o servidor devolveu 200 sem texto e a porta Silero por bloco,
+     * rodada pela Activity só depois dessa resposta, disse `NoSpeech`.
+     */
+    data object EmptyNoSpeech : LiveServerUploadResult()
     /** Falta de conexão com o servidor (rede/timeout): conta no aviso de dois trechos seguidos. */
     object ConnectionFailure : LiveServerUploadResult()
     /** Qualquer outra falha (HTTP, resposta inválida, etc.). */
