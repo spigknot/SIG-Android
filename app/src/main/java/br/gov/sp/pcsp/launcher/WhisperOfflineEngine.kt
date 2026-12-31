@@ -435,8 +435,10 @@ class WhisperOfflineEngine internal constructor(
                                 } else {
                                     // Sem avanço de início, a próxima tentativa TEM
                                     // de ser outra entrada: o mesmo início com uma
-                                    // janela menor, terminando numa pausa. Procura
-                                    // uma pausa anterior ao fim atual da janela.
+                                    // janela menor, terminando na primeira pausa
+                                    // depois do início (antes do fim atual). Assim
+                                    // a janela não volta a atravessar o trecho em
+                                    // que o modelo acabou de repetir.
                                     var podeTentar = retomadasRegiao < MAX_TENTATIVAS_REGIAO
                                     var janelaMenor: Int? = null
                                     if (podeTentar && resumeRel == 0) {
@@ -751,10 +753,11 @@ internal object WhisperSilenceCut {
     }
 
     /**
-     * INT-33 — fim da última pausa (>=300 ms) que termina estritamente antes
+     * INT-33 — fim da primeira pausa (>=300 ms) que termina estritamente antes
      * de [beforeSample] e depois de [fromSample]. Serve para encurtar a janela
      * de uma nova tentativa sem trocar o início: o corte continua numa pausa,
-     * nunca no meio de fala. `null` quando não existe pausa menor disponível.
+     * nunca no meio de fala, e a janela deixa de atravessar o trecho em que a
+     * repetição anterior terminou. `null` quando não existe pausa menor.
      */
     fun shorterPauseEnd(pcm: FloatArray, fromSample: Int, beforeSample: Int): Int? {
         val totalFrames = pcm.size / FRAME
@@ -767,7 +770,10 @@ internal object WhisperSilenceCut {
         var achado: Int? = null
         for (r in runs(quiet, MIN_PAUSE_FRAMES)) {
             val fim = (startFrame + r[1]) * FRAME
-            if (fim > fromSample && fim < beforeSample) achado = fim
+            if (fim > fromSample && fim < beforeSample) {
+                achado = fim
+                break
+            }
         }
         return achado
     }

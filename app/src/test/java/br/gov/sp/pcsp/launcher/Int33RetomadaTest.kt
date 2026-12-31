@@ -199,7 +199,7 @@ class Int33RetomadaTest {
     }
 
     @Test(timeout = 60_000)
-    fun `repeticao insistente encurta janelas distintas e so salta depois de tres retomadas`() {
+    fun `repeticao insistente usa janela menor e termina com avisos reais`() {
         val arquivo = wav(
             "insistente", 20,
             listOf(4.0 to 4.5, 8.0 to 8.5, 14.0 to 14.5, 18.0 to 18.5),
@@ -215,12 +215,15 @@ class Int33RetomadaTest {
         assertTrue("depois do teto o resultado continua parcial", out.partial)
         assertEquals("fim", out.text)
         assertEquals(
-            listOf(20.0, 18.5, 14.5, 8.5, 15.5).map { (it * 16_000).toInt() },
+            // 20 s -> mesma início, janela até a PRIMEIRA pausa (4,5 s);
+            // ao insistir, salta para 4,5 s; o resto termina em 8,5 s.
+            listOf(20.0, 4.5, 15.5, 4.0, 11.5).map { (it * 16_000).toInt() },
             fake.sizes,
         )
         assertEquals("as quatro tentativas usam entradas diferentes", 5, fake.hashes.toSet().size)
-        assertTrue("salto só depois das três retomadas", fake.calls == 5)
-        assertTrue("intervalo real do salto: '${out.message}'", out.message.contains("sem transcrição 0-4500 ms"))
+        assertTrue("intervalos reais dos saltos: '${out.message}'",
+            out.message.contains("sem transcrição 0-4500 ms") &&
+                out.message.contains("sem transcrição 4500-8500 ms"))
         assertTrue("motivo repetição no aviso", out.message.contains("loop repetido"))
     }
 
