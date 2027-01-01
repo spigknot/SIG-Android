@@ -4512,7 +4512,10 @@ class RemoteSttActivity : AppCompatActivity() {
                 .put("close", b.close?.name ?: JSONObject.NULL)
                 .put("silent", b.silent)
                 .put("finalText", b.finalText ?: JSONObject.NULL)
-                .put("previewText", b.previewText ?: JSONObject.NULL))
+                .put("previewText", b.previewText ?: JSONObject.NULL)
+                .put("speechVerdict", b.speechVerdict?.name ?: JSONObject.NULL)
+                .put("speechElapsedMs", b.speechElapsedMs ?: JSONObject.NULL)
+                .put("speechMarked", b.speechMarked))
         }
         val gaps = JSONArray()
         for (g in s.gaps) {
@@ -4531,6 +4534,8 @@ class RemoteSttActivity : AppCompatActivity() {
             .put("nativeInstalled", NativeDependencyManager.isInstalled(this))
             .put("sileroModelBytes", NativeDependencyManager.sileroModelFile(this).let { if (it.isFile) it.length() else 0L })
             .put("speechChecks", synchronized(liveServerLock) { JSONArray(liveServerSpeechChecks) })
+            .put("pendingSpeechChecks", s.pendingSpeechCheckCount)
+            .put("speechMarkedCount", s.speechMarkedCount)
             .toString()
     }
 
@@ -4730,12 +4735,25 @@ class RemoteSttActivity : AppCompatActivity() {
         if (!wanted) return
         val result: LiveServerUploadResult = try {
             val text = sendLiveServerUpload(session, upload)
-            // INT-38 — a porta Silero só roda DEPOIS de resposta vazia de um
-            // definitivo, em pool assíncrono próprio. O envio do próximo
-            // trecho e o Cancelar não esperam a checagem. O áudio já foi
-            // enviado antes de o detector ser agendado.
-            if (upload.kind == LiveServerUploadKind.FINAL && text.isBlank()) {
-                scheduleLiveServerSpeechCheck(session, upload)
+            // INT-38 — resposta vazia: a porta Silero continua sendo a que
+            // decide o desfecho do definitivo, em pool assíncrono próprio.
+            // INT-40 — definitivo com texto: o texto é confirmado e mostrado
+            // na hora e a MESMA checagem roda em paralelo; o veredito só pode
+            // acrescentar a marca de conferência. O envio do próximo trecho e
+            // o Cancelar não esperam o detector.
+            if (upload.kind == LiveServerUploadKind.FINAL) {
+                if (text.isBlank()) {
+                    scheduleLiveServerSpeechCheck(session, upload, textFinal = false)
+                    return
+                }
+                // A espera é registrada ANTES de o texto ser confirmado: Parar
+                // não pode concluir no intervalo entre mostrar o texto e
+                // receber o veredito (cada checagem tem o prazo de 4 s).
+                val textFinalCheck = synchronized(liveServerLock) {
+                    session === liveServerSession && session.expectSpeechCheckForTextFinal(upload.id)
+                }
+                deliverLiveServerUploadResult(session, upload, LiveServerUploadResult.Success(text))
+                if (textFinalCheck) scheduleLiveServerSpeechCheck(session, upload, textFinal = true)
                 return
             }
             LiveServerUploadResult.Success(text)
@@ -4760,9 +4778,51 @@ class RemoteSttActivity : AppCompatActivity() {
         }
     }
 
+    private fun deliverLiveServerSpeechVerdict(
+        session: LiveServerLiveSession,
+        upload: LiveServerUpload,
+        verdict: LiveServerSpeechVerdict,
+        elapsedMs: Long,
+    ) {
+        synchronized(liveServerLock) {
+            if (session === liveServerSession) {
+                session.onTextSpeechCheckResult(upload.id, verdict, elapsedMs)
+            }
+        }
+    }
+
+    /**
+     * INT-40 — recibo de uma checagem do detector: veredito, tempo de parede e
+     * intervalo do trecho. Não inclui o texto transcrito (o log comum também
+     * não o guarda).
+     */
+    private fun speechCheckJson(
+        upload: LiveServerUpload,
+        verdict: LiveServerSpeechVerdict,
+        elapsedMs: Long,
+        textFinal: Boolean,
+        notStarted: Boolean,
+    ): JSONObject {
+        val check = JSONObject()
+            .put("block", upload.blockIndex)
+            .put("attempt", upload.attempt)
+            .put("uploadId", upload.id)
+            .put("result", verdict.name)
+            .put("elapsedMs", elapsedMs)
+            .put("startMs", upload.startMs)
+            .put("endMs", upload.endMs)
+            .put("source", if (textFinal) "text_final" else "empty_final")
+        if (notStarted) check.put("notStarted", true)
+        return check
+    }
+
     private class LiveServerSpeechCheckKey(val session: LiveServerLiveSession, val blockIndex: Int)
 
-    private fun scheduleLiveServerSpeechCheck(session: LiveServerLiveSession, upload: LiveServerUpload) {
+    private fun scheduleLiveServerSpeechCheck(
+        session: LiveServerLiveSession,
+        upload: LiveServerUpload,
+        textFinal: Boolean,
+    ) {
         val key = LiveServerSpeechCheckKey(session, upload.blockIndex)
         val gate = try { liveServerSpeechGate() } catch (_: Throwable) { null }
         val started = LiveServerSpeechProbe.submit(
@@ -4773,40 +4833,45 @@ class RemoteSttActivity : AppCompatActivity() {
             weSample = upload.endMs * 16L,
             timeoutMs = LIVE_SERVER_SPEECH_CHECK_TIMEOUT_MS,
         ) { verdict, elapsedMs ->
-            val check = JSONObject()
-                .put("block", upload.blockIndex)
-                .put("attempt", upload.attempt)
-                .put("uploadId", upload.id)
-                .put("result", verdict.name)
-                .put("elapsedMs", elapsedMs)
+            val check = speechCheckJson(upload, verdict, elapsedMs, textFinal, notStarted = false)
             synchronized(liveServerLock) { liveServerSpeechChecks.add(check) }
             Log.i(
                 TAG,
                 "live_server_speech_check block=${upload.blockIndex} attempt=${upload.attempt} " +
-                    "id=${upload.id} result=${verdict.name} elapsed_ms=$elapsedMs",
+                    "id=${upload.id} result=${verdict.name} elapsed_ms=$elapsedMs " +
+                    "start_ms=${upload.startMs} end_ms=${upload.endMs} source=${check.optString("source")}",
             )
-            val result = when (verdict) {
-                LiveServerSpeechVerdict.SPEECH -> LiveServerUploadResult.EmptySpeech
-                LiveServerSpeechVerdict.NO_SPEECH -> LiveServerUploadResult.EmptyNoSpeech
-                LiveServerSpeechVerdict.DOUBT -> LiveServerUploadResult.EmptyDoubt
+            if (textFinal) {
+                // INT-40 — definitivo já confirmado com texto: o veredito só
+                // decide se a linha de conferência aparece; nunca apaga texto.
+                deliverLiveServerSpeechVerdict(session, upload, verdict, elapsedMs)
+            } else {
+                val result = when (verdict) {
+                    LiveServerSpeechVerdict.SPEECH -> LiveServerUploadResult.EmptySpeech
+                    LiveServerSpeechVerdict.NO_SPEECH -> LiveServerUploadResult.EmptyNoSpeech
+                    LiveServerSpeechVerdict.DOUBT -> LiveServerUploadResult.EmptyDoubt
+                }
+                deliverLiveServerUploadResult(session, upload, result)
             }
-            deliverLiveServerUploadResult(session, upload, result)
         }
         if (!started) {
-            val check = JSONObject()
-                .put("block", upload.blockIndex)
-                .put("attempt", upload.attempt)
-                .put("uploadId", upload.id)
-                .put("result", LiveServerSpeechVerdict.DOUBT.name)
-                .put("elapsedMs", 0L)
-                .put("notStarted", true)
+            val check = speechCheckJson(
+                upload, LiveServerSpeechVerdict.DOUBT, 0L, textFinal, notStarted = true,
+            )
             synchronized(liveServerLock) { liveServerSpeechChecks.add(check) }
             Log.i(
                 TAG,
                 "live_server_speech_check block=${upload.blockIndex} attempt=${upload.attempt} " +
-                    "id=${upload.id} result=DOUBT elapsed_ms=0 not_started=true",
+                    "id=${upload.id} result=DOUBT elapsed_ms=0 not_started=true " +
+                    "start_ms=${upload.startMs} end_ms=${upload.endMs} source=${check.optString("source")}",
             )
-            deliverLiveServerUploadResult(session, upload, LiveServerUploadResult.EmptyDoubt)
+            if (textFinal) {
+                deliverLiveServerSpeechVerdict(
+                    session, upload, LiveServerSpeechVerdict.DOUBT, 0L,
+                )
+            } else {
+                deliverLiveServerUploadResult(session, upload, LiveServerUploadResult.EmptyDoubt)
+            }
         }
     }
 
@@ -5010,6 +5075,10 @@ class RemoteSttActivity : AppCompatActivity() {
             if (session.gaps.isNotEmpty()) {
                 if (isNotEmpty()) append(' ')
                 append("Transcrição concluída com trecho(s) sem confirmação do servidor.")
+            }
+            if (session.speechMarkedCount > 0) {
+                if (isNotEmpty()) append(' ')
+                append(LIVE_SERVER_SPEECH_MARKED_STATUS)
             }
         }
         status.text = finalStatus
@@ -10343,7 +10412,10 @@ class RemoteSttActivity : AppCompatActivity() {
         /** INT-36 §2.5 — espera máxima pelo dreno do AudioRecord no Parar (fora da thread principal). */
         private const val LIVE_SERVER_STOP_DRAIN_TIMEOUT_MS = 500L
         /** INT-37 — prazo da porta Silero depois de resposta vazia; estourou = dúvida (avisa). */
-    private const val LIVE_SERVER_SPEECH_CHECK_TIMEOUT_MS = 4_000L
+        private const val LIVE_SERVER_SPEECH_CHECK_TIMEOUT_MS = 4_000L
+        /** INT-40 — status final quando o detector disse "sem fala" em trecho com texto. */
+        private const val LIVE_SERVER_SPEECH_MARKED_STATUS =
+            "Há trecho(s) para conferir: o app não detectou fala em parte do áudio transcrito."
         /** INT-36 §2.6 — aviso na tela depois de dois definitivos seguidos sem conexão. */
         private const val LIVE_SERVER_CONNECTION_WARNING =
             "Sem conexão com o servidor: trechos seguidos ficaram sem transcrição. A gravação continua."

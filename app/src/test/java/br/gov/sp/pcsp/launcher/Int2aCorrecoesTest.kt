@@ -496,6 +496,15 @@ class Int2aCorrecoesTest {
         val falhou = build(arquivo, true, Dec())
         falhou.session.start()
         try {
+            // INT-40 — a espera começa quando o worker da segunda sessão
+            // demonstra que começou a rodar (primeiro log do controller). Sob
+            // carga da CI, o thread pode demorar mais de 8 s só para ser
+            // agendado; o aviso da falha é emitido logo em seguida. A
+            // verificação continua sendo a mensagem exata abaixo.
+            assertTrue(
+                "worker da segunda sessão iniciou: ${falhou.logs}",
+                ate(15_000) { falhou.logs.any { it.startsWith("I:live_spool_orphans origem=sessao") } },
+            )
             assertTrue(
                 "log da falha de abertura dos blocos: ${falhou.logs}",
                 ate(8_000) { falhou.logs.any { it.startsWith("W:ASW7A: não foi possível abrir a sessão de blocos") } },

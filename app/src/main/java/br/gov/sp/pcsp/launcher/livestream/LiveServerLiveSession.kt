@@ -1,6 +1,7 @@
 package br.gov.sp.pcsp.launcher.livestream
 
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 
 /**
  * INT-35 — estado puro do ao vivo do microfone vermelho pelo servidor local
@@ -52,6 +53,12 @@ import java.io.ByteArrayOutputStream
  *   sem marcar fala. Dúvida seguida de `NoSpeech` confirmam vazio sem aviso;
  *   duas dúvidas, dúvida→fala, fala→`NoSpeech` e fala→dúvida avisam que o
  *   servidor não devolveu texto.
+ * - **INT-40:** definitivo com texto é confirmado e mostrado na hora; em
+ *   paralelo a Activity roda o detector de fala. Só `NO_SPEECH` acrescenta, na
+ *   linha seguinte, `(confira: o app não detectou fala entre MM:SS e MM:SS)`
+ *   (ou `H:MM:SS` a partir de uma hora) — o texto do servidor fica inteiro e
+ *   sem alteração. Fala, dúvida, erro, prazo esgotado e componentes ausentes
+ *   não marcam. Parar espera os vereditos pendentes; Cancelar os descarta.
  */
 class LiveServerLiveSession(
     previewIntervalMs: Long = 1_000L,
@@ -79,6 +86,8 @@ class LiveServerLiveSession(
     private var _phase: LiveServerPhase = LiveServerPhase.ACTIVE
     private var concludedEmitted = false
     private var consecutiveConnectionFailures = 0
+    /** INT-40 — índices de trechos confirmados com texto que ainda esperam o detector. */
+    private val pendingTextSpeechChecks = HashSet<Int>()
 
     /**
      * INT-36 §2.6 — dois trechos definitivos seguidos falharam por falta de
@@ -96,6 +105,14 @@ class LiveServerLiveSession(
 
     val pendingFinalCount: Int
         get() = pendingUploads.values.count { it.kind == LiveServerUploadKind.FINAL }
+
+    /** INT-40 — vereditos do detector ainda pendentes para definitivos com texto. */
+    val pendingSpeechCheckCount: Int
+        get() = pendingTextSpeechChecks.size
+
+    /** INT-40 — trechos confirmados com texto que receberam a marca de conferência. */
+    val speechMarkedCount: Int
+        get() = blocks.count { it.speechMarked }
 
     /** PCM ainda retido pela sessão (trechos fechados + trecho aberto). */
     val retainedPcmBytes: Long
@@ -155,6 +172,9 @@ class LiveServerLiveSession(
                 previewText = b.previewText,
                 close = b.close,
                 silent = b.silent,
+                speechVerdict = b.speechVerdict,
+                speechElapsedMs = b.speechElapsedMs,
+                speechMarked = b.speechMarked,
             )
         }
 
@@ -254,7 +274,9 @@ class LiveServerLiveSession(
             }
         }
         if (changed) listener.onChanged(this)
-        if (_phase == LiveServerPhase.STOPPING && pendingFinalCount == 0) conclude()
+        if (_phase == LiveServerPhase.STOPPING && pendingFinalCount == 0 &&
+            pendingTextSpeechChecks.isEmpty()
+        ) conclude()
     }
 
     /**
@@ -297,6 +319,52 @@ class LiveServerLiveSession(
     }
 
     /**
+     * INT-40 — o definitivo [uploadId] (ainda FINAL_PENDING) vai voltar com
+     * texto e terá o detector de fala consultado em segundo plano pela
+     * Activity. Registra a espera ANTES de o texto ser confirmado: assim
+     * Parar não conclui entre mostrar o texto e receber o veredito. Cancelar
+     * limpa os pendentes e ignora o resultado atrasado.
+     */
+    fun expectSpeechCheckForTextFinal(uploadId: Long): Boolean {
+        if (_phase == LiveServerPhase.CANCELLED || _phase == LiveServerPhase.CONCLUDED) return false
+        val block = blocks.firstOrNull {
+            it.state == LiveServerBlockState.FINAL_PENDING && it.pendingFinalUploadId == uploadId
+        } ?: return false
+        if (!pendingTextSpeechChecks.add(block.index)) return false
+        block.speechCheckUploadId = uploadId
+        block.speechCheckPending = true
+        return true
+    }
+
+    /**
+     * INT-40 — veredito do detector para um definitivo que veio com texto. Só
+     * [LiveServerSpeechVerdict.NO_SPEECH] marca o trecho; `SPEECH` e `DOUBT`
+     * (inclusive erro, prazo ou porta/nativos ausentes) mantêm o texto como
+     * veio. O veredito e o tempo ficam no bloco para o recibo; quando o último
+     * pendente resolve, o Parar conclui.
+     */
+    fun onTextSpeechCheckResult(
+        uploadId: Long,
+        verdict: LiveServerSpeechVerdict,
+        elapsedMs: Long,
+    ): Boolean {
+        if (_phase == LiveServerPhase.CANCELLED || _phase == LiveServerPhase.CONCLUDED) return false
+        val block = blocks.firstOrNull {
+            it.speechCheckPending && it.speechCheckUploadId == uploadId
+        } ?: return false
+        block.speechCheckPending = false
+        block.speechVerdict = verdict
+        block.speechElapsedMs = elapsedMs
+        pendingTextSpeechChecks.remove(block.index)
+        if (verdict == LiveServerSpeechVerdict.NO_SPEECH) block.speechMarked = true
+        listener.onChanged(this)
+        if (_phase == LiveServerPhase.STOPPING && pendingFinalCount == 0 &&
+            pendingTextSpeechChecks.isEmpty()
+        ) conclude()
+        return true
+    }
+
+    /**
      * Parar definitivo: fecha o trecho aberto (o resto do áudio vira um
      * definitivo), mantém os pendentes e só conclui quando todos resolverem.
      * Idempotente: um toque duplo não gera outro envio.
@@ -306,7 +374,7 @@ class LiveServerLiveSession(
         _phase = LiveServerPhase.STOPPING
         val windows = segmenter.finish(kind = PreviewBlockClose.STOP)
         for (w in windows) closeWindow(w)
-        if (pendingFinalCount == 0) conclude()
+        if (pendingFinalCount == 0 && pendingTextSpeechChecks.isEmpty()) conclude()
     }
 
     /**
@@ -319,6 +387,7 @@ class LiveServerLiveSession(
         if (_phase == LiveServerPhase.CANCELLED || _phase == LiveServerPhase.CONCLUDED) return
         _phase = LiveServerPhase.CANCELLED
         pendingUploads.clear()
+        pendingTextSpeechChecks.clear()
         val open = openBlock
         if (open != null) {
             val end = openStartSample + openPcm.size() / 2
@@ -336,6 +405,7 @@ class LiveServerLiveSession(
             }
             b.pcm = null
             b.pendingFinalUploadId = -1L
+            b.speechCheckPending = false
         }
         openPcm.reset()
         listener.onChanged(this)
@@ -455,7 +525,14 @@ class LiveServerLiveSession(
     }
 
     private fun render(b: Block): String? = when (b.state) {
-        LiveServerBlockState.CONFIRMED -> b.finalText?.trim()?.takeIf { it.isNotEmpty() }
+        LiveServerBlockState.CONFIRMED -> {
+            val text = b.finalText?.trim()?.takeIf { it.isNotEmpty() }
+            if (text != null && b.speechMarked) {
+                val startMs = b.startSample * 1000L / SAMPLE_RATE
+                val endMs = (b.endSample ?: b.startSample) * 1000L / SAMPLE_RATE
+                "$text\n${liveServerSpeechMark(startMs, endMs)}"
+            } else text
+        }
         LiveServerBlockState.UNCONFIRMED -> renderGap(b, b.gapReason ?: FAILURE_REASON)
         LiveServerBlockState.CANCELLED -> renderGap(b, CANCELLED_REASON)
         else -> b.previewText?.trim()?.takeIf { it.isNotEmpty() }
@@ -483,6 +560,12 @@ class LiveServerLiveSession(
         var gapReason: String? = null
         /** INT-38 — este trecho já teve fala explícita; `NoSpeech` posterior não o zera. */
         var speechSuspected: Boolean = false
+        /** INT-40 — definitivo com texto que espera/teve o veredito do detector. */
+        var speechCheckUploadId: Long = -1L
+        var speechCheckPending: Boolean = false
+        var speechVerdict: LiveServerSpeechVerdict? = null
+        var speechElapsedMs: Long? = null
+        var speechMarked: Boolean = false
     }
 
     private class PendingUpload(val blockIndex: Int, val kind: LiveServerUploadKind)
@@ -554,7 +637,36 @@ data class LiveServerBlockInfo(
     val previewText: String?,
     val close: PreviewBlockClose?,
     val silent: Boolean,
+    /** INT-40 — veredito do detector de fala do definitivo com texto (null = não checou). */
+    val speechVerdict: LiveServerSpeechVerdict? = null,
+    /** INT-40 — tempo de parede da checagem do detector, em ms. */
+    val speechElapsedMs: Long? = null,
+    /** INT-40 — o texto deste trecho recebeu a marca de conferência. */
+    val speechMarked: Boolean = false,
 )
+
+/**
+ * INT-40 — relógio do aviso de conferência: `MM:SS` (segundos truncados do
+ * áudio gravado) até uma hora e `H:MM:SS` a partir de uma hora.
+ */
+fun liveServerMarkClock(ms: Long): String {
+    val totalSeconds = ms.coerceAtLeast(0L) / 1000L
+    val h = totalSeconds / 3600L
+    val m = (totalSeconds % 3600L) / 60L
+    val sec = totalSeconds % 60L
+    return if (h >= 1L) {
+        String.format(Locale.US, "%d:%02d:%02d", h, m, sec)
+    } else {
+        String.format(Locale.US, "%02d:%02d", m, sec)
+    }
+}
+
+/**
+ * INT-40 — linha que acompanha, na linha seguinte, o texto do servidor quando
+ * o detector de fala disse `NO_SPEECH`. O texto transcrito não é incluído.
+ */
+fun liveServerSpeechMark(startMs: Long, endMs: Long): String =
+    "(confira: o app não detectou fala entre ${liveServerMarkClock(startMs)} e ${liveServerMarkClock(endMs)})"
 
 /** INT-35 — valores fixados do corte do ao vivo pelo servidor local. */
 object LiveServerCut {
