@@ -27,6 +27,9 @@ class Int40LiveServerContractTest {
     private fun sessionSource(): String =
         source("src/main/java/br/gov/sp/pcsp/launcher/livestream/LiveServerLiveSession.kt")
 
+    private fun reviewSource(): String =
+        source("src/main/java/br/gov/sp/pcsp/launcher/TranscriptReviewWarnings.kt")
+
     private fun bodyOf(src: String, startMarker: String, endMarker: String): String {
         val i = src.indexOf(startMarker)
         assertTrue("marcador inicial ausente: $startMarker", i >= 0)
@@ -96,7 +99,9 @@ class Int40LiveServerContractTest {
             src.contains("if (verdict == LiveServerSpeechVerdict.NO_SPEECH) block.speechMarked = true"),
         )
         assertTrue("renderiza a marca ao lado do texto do trecho", src.contains("liveServerSpeechMark("))
-        assertTrue("relógio de uma hora para cima usa H:MM:SS", src.contains("\"%d:%02d:%02d\""))
+        // INT-41: o formato do relógio passou ao seam compartilhado com o detector.
+        assertTrue("relógio de uma hora para cima usa H:MM:SS", reviewSource().contains("\"%d:%02d:%02d\""))
+        assertTrue("o relógio da sessão vem do seam", src.contains("TranscriptReviewWarnings.markClock("))
         assertTrue("tempo da sessão espera a checagem de texto", src.contains("pendingTextSpeechChecks"))
     }
 

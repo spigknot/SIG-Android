@@ -613,6 +613,11 @@ class RemoteSttActivity : AppCompatActivity() {
     private var namesRequestModel: String? = null
     private var statementRequestModel: String? = null
     private var assistantNames: List<String> = emptyList()
+    /** INT-41 — caminho que aguarda a resposta do diálogo de trecho a conferir. */
+    private enum class AssistantReviewRequest { HISTORY, STATEMENT, PARTS }
+    private var assistantReviewDialog: AlertDialog? = null
+    private var assistantReviewRequest: AssistantReviewRequest? = null
+    private var assistantReviewToken: Long = 0L
     private var progressPhase = ProgressPhase.TRANSCRIPTION
     private var transcriptionTaskState = AssistantTaskState.IDLE
     private var refiningTaskState = AssistantTaskState.IDLE
@@ -1000,6 +1005,7 @@ class RemoteSttActivity : AppCompatActivity() {
             restoreInMemoryDraft()
         }
         ensureNativeDependenciesPrompt()
+        restorePendingAssistantReview(savedInstanceState)
     }
 
     /** Na abertura do app: oferece o download dos componentes nativos quando
@@ -1119,6 +1125,11 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // INT-41 — sair da tela descarta a pergunta pendente; nada é enviado sem resposta.
+        assistantReviewToken += 1
+        assistantReviewRequest = null
+        assistantReviewDialog?.dismiss()
+        assistantReviewDialog = null
         assistantRequestGeneration += 1
         cancelRequested = true
         whiteLocalCancel.set(true)
@@ -1139,6 +1150,15 @@ class RemoteSttActivity : AppCompatActivity() {
         previewSurface?.release()
         previewSurface = null
         super.onDestroy()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // INT-41 — a pergunta pendente sobrevive à recriação (fonte grande, etc.);
+        // quem responde continua sendo o usuário: restaurar não envia nada.
+        if (assistantReviewDialog?.isShowing == true) {
+            assistantReviewRequest?.let { outState.putString(ASSISTANT_REVIEW_PENDING_KEY, it.name) }
+        }
     }
 
     private fun hasRunningTaskForExit(): Boolean {
@@ -9324,7 +9344,103 @@ class RemoteSttActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * INT-41 — portão dos três caminhos de IA (Histórico, Oitiva e Partes).
+     * Devolve true quando o texto atual da caixa não tem aviso e o fluxo segue
+     * exatamente como hoje. Com aviso, mostra o diálogo e devolve false: só
+     * "Gerar assim mesmo" chama [proceed]; "Conferir" só leva o cursor ao
+     * primeiro trecho. Diálogo já aberto ignora novos toques, e a tela saindo
+     * não abre nem envia nada.
+     */
+    private fun ensureTranscriptReviewed(
+        request: AssistantReviewRequest,
+        proceed: () -> Unit,
+    ): Boolean {
+        if (isFinishing || isDestroyed) return false
+        if (assistantReviewDialog?.isShowing == true) return false
+        val review = TranscriptReviewWarnings.review(liveTranscriptTextView.text?.toString().orEmpty())
+        if (!review.needsReview) return true
+        showAssistantReviewDialog(request, review, proceed)
+        return false
+    }
+
+    private fun showAssistantReviewDialog(
+        request: AssistantReviewRequest,
+        review: TranscriptReviewWarnings.Review,
+        proceed: () -> Unit,
+    ) {
+        if (isFinishing || isDestroyed) return
+        if (assistantReviewDialog?.isShowing == true) return
+        val token = ++assistantReviewToken
+        assistantReviewRequest = request
+        val dialog = AlertDialog.Builder(this)
+            .setMessage(TranscriptReviewWarnings.message(review))
+            .setPositiveButton("Gerar assim mesmo") { _, _ ->
+                if (!consumeAssistantReview(token)) return@setPositiveButton
+                proceed()
+            }
+            .setNegativeButton("Conferir") { _, _ ->
+                if (!consumeAssistantReview(token)) return@setNegativeButton
+                focusFirstTranscriptReview()
+            }
+            .setOnCancelListener { consumeAssistantReview(token) }
+            .create()
+        dialog.setOnDismissListener {
+            if (assistantReviewDialog === dialog) assistantReviewDialog = null
+            if (token == assistantReviewToken) {
+                assistantReviewToken += 1
+                assistantReviewRequest = null
+            }
+        }
+        assistantReviewDialog = dialog
+        dialog.show()
+    }
+
+    private fun consumeAssistantReview(token: Long): Boolean {
+        if (isFinishing || isDestroyed) return false
+        if (token != assistantReviewToken) return false
+        assistantReviewToken += 1
+        assistantReviewRequest = null
+        return true
+    }
+
+    private fun focusFirstTranscriptReview() {
+        if (isFinishing || isDestroyed) return
+        val text = liveTranscriptTextView.text?.toString().orEmpty()
+        val review = TranscriptReviewWarnings.review(text)
+        if (!review.needsReview) return
+        val offset = review.firstOffset.coerceIn(0, text.length)
+        liveTranscriptTextView.requestFocus()
+        liveTranscriptTextView.setSelection(offset)
+        liveTranscriptTextView.bringPointIntoView(offset)
+    }
+
+    private fun restorePendingAssistantReview(state: Bundle?) {
+        val saved = state?.getString(ASSISTANT_REVIEW_PENDING_KEY) ?: return
+        val request = AssistantReviewRequest.entries.firstOrNull { it.name == saved } ?: return
+        handler.post {
+            if (isFinishing || isDestroyed) return@post
+            val review = TranscriptReviewWarnings.review(liveTranscriptTextView.text?.toString().orEmpty())
+            // Sem aviso no texto restaurado não há pergunta pendente: não envia nada.
+            if (!review.needsReview) return@post
+            showAssistantReviewDialog(request, review) { performAssistantReviewRequest(request) }
+        }
+    }
+
+    private fun performAssistantReviewRequest(request: AssistantReviewRequest) {
+        when (request) {
+            AssistantReviewRequest.HISTORY -> requestHistoryAfterReview()
+            AssistantReviewRequest.STATEMENT -> requestStatementAfterReview()
+            AssistantReviewRequest.PARTS -> detectPartsFromCurrentHistoryAfterReview()
+        }
+    }
+
     private fun requestHistory() {
+        if (!ensureTranscriptReviewed(AssistantReviewRequest.HISTORY) { requestHistoryAfterReview() }) return
+        requestHistoryAfterReview()
+    }
+
+    private fun requestHistoryAfterReview() {
         beginOtherTaskProgress()
         val transcript = plainTranscriptForRequests()
         if (transcript.isBlank()) {
@@ -9391,6 +9507,11 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun requestStatement() {
+        if (!ensureTranscriptReviewed(AssistantReviewRequest.STATEMENT) { requestStatementAfterReview() }) return
+        requestStatementAfterReview()
+    }
+
+    private fun requestStatementAfterReview() {
         beginOtherTaskProgress()
         val material = historyTextView?.text?.toString()?.trim()
             ?.takeIf { it.isNotBlank() }
@@ -9606,6 +9727,14 @@ class RemoteSttActivity : AppCompatActivity() {
     }
 
     private fun detectPartsFromCurrentHistory() {
+        val currentHistory = historyTextView?.text?.toString()?.trim().orEmpty()
+        if (currentHistory.isNotBlank() &&
+            !ensureTranscriptReviewed(AssistantReviewRequest.PARTS) { detectPartsFromCurrentHistoryAfterReview() }
+        ) return
+        detectPartsFromCurrentHistoryAfterReview()
+    }
+
+    private fun detectPartsFromCurrentHistoryAfterReview() {
         beginOtherTaskProgress()
         val history = historyTextView?.text?.toString()?.trim().orEmpty()
         if (history.isBlank()) {
@@ -10424,6 +10553,8 @@ class RemoteSttActivity : AppCompatActivity() {
             "O microfone falhou; a transcrição foi concluída com o áudio já gravado."
         private const val LIVE_SERVER_MIC_FAILED_EMPTY_STATUS =
             "O microfone falhou e nenhum áudio foi gravado."
+        /** INT-41 — pergunta pendente do diálogo de trecho a conferir (onSaveInstanceState). */
+        private const val ASSISTANT_REVIEW_PENDING_KEY = "int41_assistant_review_pending"
 
         /** Validade do modelo lido em `/health` antes de um envio: evita uma
          *  consulta por arquivo/fatia sem ficar cego a uma troca de motor. */

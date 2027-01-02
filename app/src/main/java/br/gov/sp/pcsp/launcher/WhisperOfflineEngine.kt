@@ -304,8 +304,9 @@ class WhisperOfflineEngine internal constructor(
             val ini = p.inicioAbs * 1000L / 16_000L
             val fim = p.fimAbs * 1000L / 16_000L
             return if (p.fimAbs > p.inicioAbs) {
-                "trecho ${p.trecho} parcial na rota ${p.rota} " +
-                    "(${p.motivo}; sem transcrição $ini-$fim ms)"
+                TranscriptReviewWarnings.whisperMissingRangeNote(
+                    p.trecho, p.rota, p.motivo, ini, fim,
+                )
             } else {
                 "trecho ${p.trecho} parcial na rota ${p.rota} (${p.motivo})"
             }
@@ -442,8 +443,9 @@ class WhisperOfflineEngine internal constructor(
                                     val fimRel = if (baseFim in (covRel + 1)..cut) baseFim else cut
                                     val iniMs = covAbs * 1000L / 16_000L
                                     val fimMs = (winStart + fimRel) * 1000L / 16_000L
-                                    partialNotes += "trecho $chunks parcial na rota ${result.route} " +
-                                        "($motivo; sem transcrição $iniMs-$fimMs ms)"
+                                    partialNotes += TranscriptReviewWarnings.whisperMissingRangeNote(
+                                        chunks, result.route, motivo, iniMs, fimMs,
+                                    )
                                 } else {
                                     partialNotes += "trecho $chunks parcial na rota ${result.route} ($motivo)"
                                 }
@@ -530,8 +532,9 @@ class WhisperOfflineEngine internal constructor(
                                         val iniMs = covAbs * 1000L / 16_000L
                                         val fimMs = skipAbs * 1000L / 16_000L
                                         partialNotes += if (skipRel > covRel) {
-                                            "trecho $chunks parcial na rota ${result.route} " +
-                                                "($motivo; sem transcrição $iniMs-$fimMs ms)"
+                                            TranscriptReviewWarnings.whisperMissingRangeNote(
+                                                chunks, result.route, motivo, iniMs, fimMs,
+                                            )
                                         } else {
                                             "trecho $chunks parcial na rota ${result.route} ($motivo)"
                                         }

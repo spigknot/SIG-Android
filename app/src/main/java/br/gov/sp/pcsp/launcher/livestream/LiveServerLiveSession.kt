@@ -1,7 +1,7 @@
 package br.gov.sp.pcsp.launcher.livestream
 
+import br.gov.sp.pcsp.launcher.TranscriptReviewWarnings
 import java.io.ByteArrayOutputStream
-import java.util.Locale
 
 /**
  * INT-35 — estado puro do ao vivo do microfone vermelho pelo servidor local
@@ -539,8 +539,11 @@ class LiveServerLiveSession(
     }
 
     private fun renderGap(b: Block, reason: String): String {
-        val warning = "($reason; sem transcrição " +
-            "${b.startSample * 1000L / SAMPLE_RATE}-${(b.endSample ?: b.startSample) * 1000L / SAMPLE_RATE} ms)"
+        val warning = TranscriptReviewWarnings.liveServerMissingRange(
+            reason,
+            b.startSample * 1000L / SAMPLE_RATE,
+            (b.endSample ?: b.startSample) * 1000L / SAMPLE_RATE,
+        )
         val preview = b.previewText?.trim().orEmpty()
         return if (preview.isEmpty()) warning else "$preview\n$warning"
     }
@@ -573,10 +576,10 @@ class LiveServerLiveSession(
     companion object {
         const val SAMPLE_RATE: Long = 16_000L
         const val MAX_FINAL_ATTEMPTS: Int = 2
-        const val FAILURE_REASON: String = "falha no servidor"
+        const val FAILURE_REASON: String = TranscriptReviewWarnings.LIVE_SERVER_FAILURE_REASON
         /** INT-37 — resposta vazia em trecho com fala (ou em dúvida do detector). */
-        const val EMPTY_RESPONSE_REASON: String = "o servidor não devolveu texto"
-        const val CANCELLED_REASON: String = "cancelado"
+        const val EMPTY_RESPONSE_REASON: String = TranscriptReviewWarnings.LIVE_SERVER_EMPTY_REASON
+        const val CANCELLED_REASON: String = TranscriptReviewWarnings.LIVE_SERVER_CANCELLED_REASON
         /** Teto do trecho definitivo do ao vivo pelo servidor (30 s). */
         const val LIVE_FINAL_CHUNK_MILLIS: Long = 30_000L
     }
@@ -650,15 +653,7 @@ data class LiveServerBlockInfo(
  * áudio gravado) até uma hora e `H:MM:SS` a partir de uma hora.
  */
 fun liveServerMarkClock(ms: Long): String {
-    val totalSeconds = ms.coerceAtLeast(0L) / 1000L
-    val h = totalSeconds / 3600L
-    val m = (totalSeconds % 3600L) / 60L
-    val sec = totalSeconds % 60L
-    return if (h >= 1L) {
-        String.format(Locale.US, "%d:%02d:%02d", h, m, sec)
-    } else {
-        String.format(Locale.US, "%02d:%02d", m, sec)
-    }
+    return TranscriptReviewWarnings.markClock(ms)
 }
 
 /**
@@ -666,7 +661,7 @@ fun liveServerMarkClock(ms: Long): String {
  * o detector de fala disse `NO_SPEECH`. O texto transcrito não é incluído.
  */
 fun liveServerSpeechMark(startMs: Long, endMs: Long): String =
-    "(confira: o app não detectou fala entre ${liveServerMarkClock(startMs)} e ${liveServerMarkClock(endMs)})"
+    TranscriptReviewWarnings.speechMark(startMs, endMs)
 
 /** INT-35 — valores fixados do corte do ao vivo pelo servidor local. */
 object LiveServerCut {

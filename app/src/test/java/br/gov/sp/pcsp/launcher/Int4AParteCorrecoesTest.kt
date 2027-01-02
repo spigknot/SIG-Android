@@ -60,9 +60,13 @@ class Int4AParteCorrecoesTest {
             "private fun startServerTranscription(",
             "private fun startBatchTranscription(",
             "private fun startLiveMicTranscription(",
-            "private fun requestHistory(",
-            "private fun requestStatement(",
-            "private fun detectPartsFromCurrentHistory(",
+            // INT-41: os três caminhos de IA ganharam o portão do aviso antes
+            // de qualquer efeito; o trabalho antigo (que limpa o indicador)
+            // mora no corpo *AfterReview, só alcançado sem aviso ou depois
+            // de "Gerar assim mesmo". O corpo do portão não é tarefa.
+            "private fun requestHistoryAfterReview(",
+            "private fun requestStatementAfterReview(",
+            "private fun detectPartsFromCurrentHistoryAfterReview(",
         )
         for (marker in otherTasks) {
             val body = bodyOf(src, marker, "\n    private fun ")
